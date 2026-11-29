@@ -261,7 +261,7 @@ state of each argument, as of this document:
 | Argument | State | Blocker |
 | --- | --- | --- |
 | 1 Quantity | **Supported** | Semantic pinned to the most limiting series element's continuous rating, with a required `limiting_element`; the binding amendment and its regenerated corpus are unmerged |
-| 2 Measurement | **Open** | The adapter now requires `sensitivity_v_per_amp` and `mains_frequency_hz` and reduces a frequency-aligned window to an RMS current, so the quantity is no longer an uncalibrated instantaneous sample. What remains open is target validation: measured accuracy on the supported hardware, adequacy of the window geometry, clipping behaviour at and above the declared range, and the hardware population the result covers ([ori-runtime#398](https://github.com/ori-platform/ori-runtime/issues/398)) |
+| 2 Measurement | **Open** | The adapter now requires `sensitivity_v_per_amp` and `mains_frequency_hz` and reduces a frequency-aligned window to an RMS current, so the quantity is no longer an uncalibrated instantaneous sample. What remains open is target validation: measured accuracy on the supported hardware, adequacy of the window geometry, clipping behaviour at and above the declared range, and the hardware population the result covers (owned by `ori-runtime`) |
 | 3 Trip point | **Open** | `2.0` was chosen for equivalence with the legacy trip point and observability on the documented sensor. Neither is a protection or discrimination argument. Whether an instantaneous characteristic suffices is undecided |
 | 4 Latency | **Open** | No measured latency exists on the target. Requires qualification sessions, which require the fixture, which requires its ceilings |
 | 5 Failure modes | **Open** | Not stated for any load class |
