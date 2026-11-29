@@ -69,7 +69,7 @@ explicit as well as hooked, because the workflow's hygiene step carries a `SKIP`
 list and a corpus gate should not be one edit away from silently not running.
 
 Parses the required-case list out of
-[`schema-descriptor/v1.md`](../../schema-descriptor/v1.md) and maps each
+[`schema-descriptor/v2.md`](../../schema-descriptor/v2.md) and maps each
 requirement to the cases discharging it, then checks that no manifest carries a
 defect other than the one its case names. Both halves exist because both were
 got wrong by hand first: an audit compared against a transcription whose reading
@@ -108,6 +108,10 @@ or `bypass_llm` — because prohibiting something is not the same as leaving the
 prohibition untested. A rule with no vector is one an implementation can omit
 while claiming conformance.
 
-**An infinity as a value.** `Infinity` is not JSON. The one case needing it
-carries its declaration as `schema_text` instead, so a strict reader is not
-taken down by a single case.
+**An infinity or an overflowing number as a value.** `Infinity` is not JSON,
+and a strict reader cannot hold `1e400` or a 401-digit integer. A case needing
+one carries its declaration as `schema_text`, or its config as `config_text`,
+the source text of `config_schema` or `config`, which may spell a value JSON
+cannot, in place of the parsed member, so a strict reader is not taken down by a single case. The checker
+proves only that these cases exist under the descriptor core's requirements;
+it does not evaluate them.

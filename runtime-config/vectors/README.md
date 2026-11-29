@@ -8,7 +8,7 @@ Three files.
 | `schema-load.json` | Descriptor fragments in, `loaded` or `schema_error` out | Proves it refuses a bad declaration at schema load, before any document exists |
 | `documents.json` | Documents in, `accepted`, `legacy_document`, or `refused:<verdict>` out | Proves its loader closes the surface, types without coercion, and refuses retired paths with the right verdict |
 
-`schema.json` is normative data. It adopts `schema-descriptor/v1` and adds
+`schema.json` is normative data. It adopts `schema-descriptor/v2` and adds
 `description`, `pattern`, `exclusive_minimum`, `entries`, `delegate` and the
 schema-level `retired` table; the contract defines each.
 
@@ -16,9 +16,17 @@ A schema-load fragment may carry `{"non_finite": "nan" | "+inf" | "-inf"}`
 where a bound is expected, which the consumer converts to the IEEE value
 before loading, because JSON cannot carry those values directly.
 
+A value JSON can write but a strict reader cannot hold, such as `1e400` or a
+401-digit integer, is carried as source text: a case then has
+`document_text` in place of `document`, or a schema-load fragment
+`descriptor_text` in place of `descriptor`, holding the JSON text, which the
+consumer reads and then checks for a value with no finite double, so that one
+case cannot take the whole file down for a reader that refuses it.
+
 ## Reading a case
 
-Every case has a `name`, unique within the file, a `note`, a `document`, and
+Every case has a `name`, unique within the file, a `note`, a `document` (or
+its `document_text`), and
 `expect`. A refused case also carries `must_name`: full paths and words the
 refusal must contain, so a consumer proves it names the boundary rather than
 the leaf. Each refused case carries exactly one defect, and the checker refuses
