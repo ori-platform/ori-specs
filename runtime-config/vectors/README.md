@@ -16,6 +16,13 @@ A schema-load fragment may carry `{"non_finite": "nan" | "+inf" | "-inf"}`
 where a bound is expected, which the consumer converts to the IEEE value
 before loading, because JSON cannot carry those values directly.
 
+A value JSON can write but a strict reader cannot hold, such as `1e400` or a
+401-digit integer, is carried as source text: a case then has
+`document_text` in place of `document`, or a schema-load fragment
+`descriptor_text` in place of `descriptor`, holding the JSON text the consumer
+parses with a reader that keeps such a number, so that one case cannot take
+the whole file down for a reader that refuses it.
+
 ## Reading a case
 
 Every case has a `name`, unique within the file, a `note`, a `document`, and
