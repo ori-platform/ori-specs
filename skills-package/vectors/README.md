@@ -69,7 +69,7 @@ explicit as well as hooked, because the workflow's hygiene step carries a `SKIP`
 list and a corpus gate should not be one edit away from silently not running.
 
 Parses the required-case list out of
-[`schema-descriptor/v1.md`](../../schema-descriptor/v1.md) and maps each
+[`schema-descriptor/v2.md`](../../schema-descriptor/v2.md) and maps each
 requirement to the cases discharging it, then checks that no manifest carries a
 defect other than the one its case names. Both halves exist because both were
 got wrong by hand first: an audit compared against a transcription whose reading

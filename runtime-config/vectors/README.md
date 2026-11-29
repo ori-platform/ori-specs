@@ -8,7 +8,7 @@ Three files.
 | `schema-load.json` | Descriptor fragments in, `loaded` or `schema_error` out | Proves it refuses a bad declaration at schema load, before any document exists |
 | `documents.json` | Documents in, `accepted`, `legacy_document`, or `refused:<verdict>` out | Proves its loader closes the surface, types without coercion, and refuses retired paths with the right verdict |
 
-`schema.json` is normative data. It adopts `schema-descriptor/v1` and adds
+`schema.json` is normative data. It adopts `schema-descriptor/v2` and adds
 `description`, `pattern`, `exclusive_minimum`, `entries`, `delegate` and the
 schema-level `retired` table; the contract defines each.
 
