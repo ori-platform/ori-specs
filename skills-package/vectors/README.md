@@ -111,7 +111,7 @@ while claiming conformance.
 **An infinity or an overflowing number as a value.** `Infinity` is not JSON,
 and a strict reader cannot hold `1e400` or a 401-digit integer. A case needing
 one carries its declaration as `schema_text`, or its config as `config_text`,
-the JSON source text of `config_schema` or `config`, in place of the parsed
-member, so a strict reader is not taken down by a single case. The checker
+the source text of `config_schema` or `config`, which may spell a value JSON
+cannot, in place of the parsed member, so a strict reader is not taken down by a single case. The checker
 proves only that these cases exist under the descriptor core's requirements;
 it does not evaluate them.

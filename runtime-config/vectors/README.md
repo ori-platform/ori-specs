@@ -19,13 +19,14 @@ before loading, because JSON cannot carry those values directly.
 A value JSON can write but a strict reader cannot hold, such as `1e400` or a
 401-digit integer, is carried as source text: a case then has
 `document_text` in place of `document`, or a schema-load fragment
-`descriptor_text` in place of `descriptor`, holding the JSON text the consumer
-parses with a reader that keeps such a number, so that one case cannot take
-the whole file down for a reader that refuses it.
+`descriptor_text` in place of `descriptor`, holding the JSON text, which the
+consumer reads and then checks for a value with no finite double, so that one
+case cannot take the whole file down for a reader that refuses it.
 
 ## Reading a case
 
-Every case has a `name`, unique within the file, a `note`, a `document`, and
+Every case has a `name`, unique within the file, a `note`, a `document` (or
+its `document_text`), and
 `expect`. A refused case also carries `must_name`: full paths and words the
 refusal must contain, so a consumer proves it names the boundary rather than
 the leaf. Each refused case carries exactly one defect, and the checker refuses
