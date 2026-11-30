@@ -34,7 +34,7 @@ the corpus if a second one is present — a document refusable for a reason
 other than the one it names reports coverage that does not exist.
 
 Delegated subtrees follow the contract's rule for a consumer without the
-delegate: sensor protocol keys pass through (`sensor-configuration/v1` is
+delegate: sensor protocol keys pass through (`sensor-configuration/v2` is
 implemented wherever v2 is). A skill entry declares no `config`, so
 `skills[i].config` is refused by its full path in any form, `{}` included.
 
