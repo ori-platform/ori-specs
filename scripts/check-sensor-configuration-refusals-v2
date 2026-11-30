@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Check sensor-configuration/v2's refusals corpus against the contract's own sentences.
+
+Each case is evaluated against an illustrative declaration by a second implementation of the rules the
+contract states: the declaration's type, `required`, `required_unless`, `enum` and inclusive bounds, a finite
+`number` (schema-descriptor/v2), and the three rules every adapter shares. An accepted case must break no
+rule. A refused case must break its declared rule, on exactly the keys it names, and no other rule: a case
+refused for some other reason reports coverage that does not exist. The corpus is hand-authored, and this
+checker shares no code with any implementation. `--mutations` proves each check fires on an edited copy.
+
+Limits: the declarations are illustrative, not an adapter's; which keys rules 2 and 3 cover is read from
+each case's `key_roles`, as the corpus states it, not derived from any adapter. The pins prove the rule
+sentences are unchanged, not that this implementation is a derivation of their text.
+"""
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "sensor-configuration" / "v2.md"
+CORPUS = ROOT / "sensor-configuration" / "vectors" / "refusals-v2.json"
+RULES = ("declared_vocabulary", "required_not_blank", "subscription_literal", "device_path_absolute", "finite_number")
+ROLES = {"subscription", "device", "device_or_url"}
+PINS = [
+    "refused when it is empty after trimming.",
+    "an MQTT subscription topic is refused when the value contains `+` or `#`\n   anywhere.",
+    "local device, or passes to a tool as one, is refused unless it is an\n   absolute path.",
+    "value containing `://`; this version does not constrain that URL further.",
+    "exactly a closed vocabulary or an inclusive numeric bound, the declaration MUST\nstate it",
+]
+TYPES = {
+    "string": lambda v: isinstance(v, str),
+    "boolean": lambda v: isinstance(v, bool),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "object": lambda v: isinstance(v, dict),
+    "array": lambda v: isinstance(v, list),
+}
+
+
+def load_document(case: dict) -> dict:
+    if "document_text" in case:
+        # Keep a number too large for a double as Python reads it: a float overflows to infinity.
+        return json.loads(case["document_text"])
+    return case["document"]
+
+
+def breaks(schema: dict, doc: dict, roles: dict, prefix: str = "") -> dict[str, set[str]]:
+    """Map each broken rule to the set of key paths that break it. Type errors are a separate class."""
+    out: dict[str, set[str]] = {}
+
+    def add(rule: str, key: str) -> None:
+        out.setdefault(rule, set()).add(prefix + key)
+
+    for key, value in doc.items():
+        if key not in schema:
+            add("undeclared", key)
+            continue
+        desc = schema[key]
+        if not TYPES[desc["type"]](value):
+            add("type", key)
+            continue
+        if desc["type"] == "number" and not math.isfinite(float(value)):
+            add("finite_number", key)
+            continue
+        if "enum" in desc and value not in desc["enum"]:
+            add("declared_vocabulary", key)
+        if "minimum" in desc and value < desc["minimum"]:
+            add("declared_vocabulary", key)
+        if "maximum" in desc and value > desc["maximum"]:
+            add("declared_vocabulary", key)
+        if desc["type"] == "object":
+            for rule, keys in breaks(desc["properties"], value, roles, prefix + key + ".").items():
+                out.setdefault(rule, set()).update(keys)
+        role = roles.get(key)
+        if role == "subscription" and isinstance(value, str) and ("+" in value or "#" in value):
+            add("subscription_literal", key)
+        if role in ("device", "device_or_url") and isinstance(value, str) and value:
+            url_ok = role == "device_or_url" and "://" in value
+            if not url_ok and not value.startswith("/"):
+                add("device_path_absolute", key)
+
+    resolved = {k: d["default"] for k, d in schema.items() if "default" in d and k not in doc}
+    resolved.update(doc)
+    for key, desc in schema.items():
+        required = desc.get("required", False)
+        cond = desc.get("required_unless")
+        if cond:
+            (sib, want), = cond.items()
+            required = resolved.get(sib) != want
+        if not required:
+            continue
+        if key not in doc:
+            add("missing", key)
+        elif desc["type"] == "string" and isinstance(doc[key], str) and not doc[key].strip():
+            add("required_not_blank", key)
+    return out
+
+
+def check(contract: str, corpus: dict) -> list[str]:
+    errors: list[str] = []
+    flat = re.sub(r"\s+", " ", contract)
+    for pin in PINS:
+        if re.sub(r"\s+", " ", pin) not in flat:
+            errors.append(f"contract sentence no longer present: {pin!r}")
+    if corpus.get("contract") != "sensor-configuration/v2":
+        errors.append("corpus does not name sensor-configuration/v2")
+    names = set()
+    seen_rules = set()
+    for case in corpus["cases"]:
+        name = case["name"]
+        if name in names:
+            errors.append(f"{name}: duplicate case name")
+        names.add(name)
+        roles = case.get("key_roles", {})
+        if not set(roles.values()) <= ROLES:
+            errors.append(f"{name}: unknown key role")
+        got = breaks(case["schema"], load_document(case), roles)
+        if case["expect"] == "accepted":
+            if got:
+                errors.append(f"{name}: accepted case breaks {sorted(got)}")
+        elif case["expect"] == "refused":
+            rule = case.get("rule")
+            if rule not in RULES:
+                errors.append(f"{name}: refused case declares no known rule")
+                continue
+            seen_rules.add(rule)
+            if set(got) != {rule}:
+                errors.append(f"{name}: refused for {sorted(got)}, declares {rule}")
+            elif got[rule] != set(case["must_name"]):
+                errors.append(f"{name}: {rule} names {sorted(got[rule])}, case names {case['must_name']}")
+        else:
+            errors.append(f"{name}: expect is neither accepted nor refused")
+    for rule in RULES:
+        if rule not in seen_rules:
+            errors.append(f"no refused case exercises {rule}")
+    return errors
+
+
+def mutations(contract: str, corpus: dict) -> list[str]:
+    """Each edit must make the check fail."""
+    failures: list[str] = []
+
+    def must_fail(label: str, c: str, k: dict) -> None:
+        if not check(c, k):
+            failures.append(f"mutation not detected: {label}")
+
+    must_fail("pinned sentence edited", contract.replace("`+` or `#`", "`+`"), corpus)
+    for i, case in enumerate(corpus["cases"]):
+        k = copy.deepcopy(corpus)
+        k["cases"][i]["expect"] = "refused" if case["expect"] == "accepted" else "accepted"
+        if case["expect"] == "accepted":
+            k["cases"][i]["rule"] = "required_not_blank"
+            k["cases"][i]["must_name"] = []
+        must_fail(f"{case['name']}: expectation flipped", contract, k)
+        if case["expect"] == "refused":
+            k = copy.deepcopy(corpus)
+            k["cases"][i]["must_name"] = case["must_name"] + ["extra"]
+            must_fail(f"{case['name']}: must_name widened", contract, k)
+            k = copy.deepcopy(corpus)
+            k["cases"][i]["rule"] = next(r for r in RULES if r != case["rule"])
+            must_fail(f"{case['name']}: rule swapped", contract, k)
+        if case.get("key_roles"):
+            k = copy.deepcopy(corpus)
+            del k["cases"][i]["key_roles"]
+            if case["expect"] == "refused" and case["rule"] in ("subscription_literal", "device_path_absolute"):
+                must_fail(f"{case['name']}: key_roles dropped", contract, k)
+    k = copy.deepcopy(corpus)
+    k["cases"] = [c for c in k["cases"] if c.get("rule") != "subscription_literal"]
+    must_fail("every subscription case removed", contract, k)
+    return failures
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--mutations", action="store_true", help="prove each check fires on an edited copy")
+    args = parser.parse_args()
+    contract = CONTRACT.read_text(encoding="utf-8")
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    errors = check(contract, corpus)
+    if args.mutations and not errors:
+        errors = mutations(contract, corpus)
+    for e in errors:
+        print(f"sensor-configuration/v2 refusals: {e}", file=sys.stderr)
+    if errors:
+        return 1
+    print(f"sensor-configuration/v2 refusals: {len(corpus['cases'])} cases agree with the contract"
+          + (", and every mutation was detected" if args.mutations else ""))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
