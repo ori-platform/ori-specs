@@ -163,12 +163,19 @@ resolve to exactly one source location in the audit environment.
 Existing citations remain `repository-root`; they do not require migration
 merely because the evidence authority uses `component-root`.
 
-`scripts/check-contract-status` checks this structurally, and only for the
-forms it lists: relative paths, no `..`, no absolute or local paths, and a
-component that is a logical identifier. The check is not complete. It does not
-detect private names, and known forms pass it: `file:///`, `https://`, `$HOME/`
-and `%2e%2e/` paths, and any path written into a free-text field such as
-`notes` or `assessment.method`.
+No text in a status record, free text such as `notes` and
+`assessment.method` included, discloses a local filesystem location. A public
+HTTPS link is not one.
+
+`scripts/check-contract-status` checks both rules structurally. A citation or
+implementation path must be relative to its base: it carries no URI scheme,
+leading separator, `~`, drive letter, `$` expansion, empty segment or `..`
+segment, percent-encoded `..` included. A component must be a logical
+identifier. No string in a record may carry a `file:` URI, a `/Users/` or
+`/home/` directory, a drive-letter path, `~/`, `$HOME`, `${...}` or `%2e%2e`.
+The check is not complete. It does not detect private names, and a local path
+spelled another way passes it, such as `/root/` or a relative path into a
+checkout.
 
 `baseline_audit.issue` is the only issue reference a status record, a
 generated status paragraph or row, `README.md`, `VERSIONING.md` or
