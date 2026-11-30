@@ -169,8 +169,9 @@ HTTPS link is not one.
 
 `scripts/check-contract-status` checks both rules structurally. A citation or
 implementation path must be relative to its base: it carries no URI scheme,
-leading separator, `~`, drive letter, `$` expansion, empty segment or `..`
-segment, percent-encoded `..` included. A component must be a logical
+leading separator, `~`, drive letter, `$` expansion, empty segment (a
+directory's one trailing separator aside) or `..` segment, percent-encoded `..`
+included. A component must be a logical
 identifier. No string in a record may carry a `file:` URI, a `/Users/` or
 `/home/` directory, a drive-letter path, `~/`, `$HOME`, `${...}` or `%2e%2e`.
 The check is not complete. It does not detect private names, and a local path
