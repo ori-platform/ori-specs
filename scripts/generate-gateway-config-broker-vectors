@@ -1,0 +1,720 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the gateway-config/v2 Broker connection load-rule corpus.
+
+Nothing here is shared with scripts/check-gateway-config-broker-vectors, which
+reads the load rules from the contract and decides every case itself.
+
+Each case below states by hand the outcome it was built for, and for an order
+case the later rule it also breaks. The generator decides every case from the
+rules and refuses to write a corpus in which the two disagree. It also refuses
+to decide an input whose outcome the text leaves open, so such a case cannot be
+added by accident.
+
+    python3 scripts/generate-gateway-config-broker-vectors          # write
+    python3 scripts/generate-gateway-config-broker-vectors --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "gateway-config" / "vectors" / "broker-connection-v2.json"
+
+NOTE = (
+    "Each case is a `gateway` section as written, `device_ids` always holding one valid ID "
+    "and every key outside the Broker connection rules holding a valid value, and "
+    "`secret_envs`, the variable names written in this file for the other secrets of rule "
+    "`password_env_shared` that live outside the `gateway` section, keyed by their dotted "
+    "names. Secrets named inside the `gateway` section (`gateway.auth.*`, "
+    "`gateway.custody.secret_env`) appear in it as written. A valid case names `effective`: "
+    "the endpoint's scheme, its host as written without IPv6 brackets, its port, whether the "
+    "host is loopback, whether both credential keys are present, and the trimmed "
+    "`gateway.tls.ca_certfile`, null when absent. A refused case names in `refusal` the "
+    "first load rule it breaks, in the contract's order: `unknown_gateway_key`, "
+    "`credentials_in_endpoint`, `malformed_endpoint`, `credentials_incomplete`, "
+    "`malformed_password_env`, `password_env_shared`, `plaintext_to_remote`, "
+    "`anonymous_to_remote`, `ca_without_tls`, `malformed_ca_path`. A case whose name says it "
+    "also breaks a later rule shows that order. Startup rules are not load rules and are not "
+    "represented."
+)
+
+RULES = (
+    "unknown_gateway_key",
+    "credentials_in_endpoint",
+    "malformed_endpoint",
+    "credentials_incomplete",
+    "malformed_password_env",
+    "password_env_shared",
+    "plaintext_to_remote",
+    "anonymous_to_remote",
+    "ca_without_tls",
+    "malformed_ca_path",
+)
+
+# Unicode White_Space, as Unicode's PropList.txt lists it: the definition of
+# `gateway.state_directory` that the Broker connection load rules trim by.
+WHITE_SPACE = (
+    "\u0009\u000a\u000b\u000c\u000d \u0085  "
+    "           "
+    "    　"
+)
+ASCII_WHITE_SPACE = "\u0009\u000a\u000b\u000c\u000d "
+
+DEFINED = {
+    None: {
+        "broker_url", "broker_username", "broker_password_env", "device_ids",
+        "heartbeat_interval_s", "state_directory", "auth", "encryption", "custody", "tls",
+    },
+    "auth": {"enabled", "shared_secret_env", "previous_shared_secret_env"},
+    "encryption": {"enabled"},
+    "custody": {"secret_env"},
+    "tls": {"ca_certfile"},
+}
+
+OUTSIDE_SECRETS = (
+    "evidence.secret_env",
+    "provider.cloud_llm.api_key_env",
+    "reporting.gemini.api_key_env",
+    "reporting.weekly_report.delivery.cloud.auth_env",
+    "webhook_bridge.runtime_token_env",
+    "webhook_bridge.hmac_secret_env",
+    "alert_delivery.secret_env",
+)
+
+# Variable names some rule-6 keys take by default. Whether an absent key's
+# default counts as a name "this file names" is left open by the text, so no
+# case may name one of these as the broker password variable.
+DEFAULT_NAMES = {"GATEWAY_SHARED_SECRET", "ORI_SMS_WEBHOOK_TOKEN", "ORI_SMS_WEBHOOK_HMAC_SECRET"}
+
+DEVICE = "site-a-edge-01"
+PW = "ORI_GATEWAY_BROKER_PASSWORD"
+USER = "ori-gateway"
+CA = "/etc/ori-gateway/broker-ca.pem"
+STATE = "/var/lib/ori-gateway/state"
+REMOTE = "mqtts://broker.site.example:8883"
+
+
+class Ambiguous(Exception):
+    """An input the text does not decide; a case must not hold one."""
+
+
+def trim(value: str) -> str:
+    return value.strip(WHITE_SPACE)
+
+
+def dotted_quad(name: str) -> ipaddress.IPv4Address | None:
+    parts = name.split(".")
+    if len(parts) != 4 or not all(re.fullmatch(r"[0-9]{1,3}", p) for p in parts):
+        return None
+    if any(len(p) > 1 and p[0] == "0" for p in parts):
+        raise Ambiguous(f"leading zero in a dotted quad: {name!r}")
+    if any(int(p) > 255 for p in parts):
+        return None
+    return ipaddress.IPv4Address(name)
+
+
+def ipv6(literal: str) -> ipaddress.IPv6Address | None:
+    if "%" in literal:
+        return None  # a zone identifier
+    if not re.fullmatch(r"[0-9A-Fa-f:.]+", literal):
+        return None
+    tail = literal.rsplit(":", 1)[-1]
+    if "." in tail and any(len(p) > 1 and p[0] == "0" for p in tail.split(".")):
+        raise Ambiguous(f"leading zero in an embedded IPv4 part: {literal!r}")
+    try:
+        return ipaddress.IPv6Address(literal)
+    except ValueError:
+        return None
+
+
+MAPPED_127 = ipaddress.IPv6Network("::ffff:127.0.0.0/104")
+
+
+def parse(url: str) -> dict | None:
+    if any(ch.isdigit() and not ("0" <= ch <= "9") for ch in url):
+        raise Ambiguous(f"a non-ASCII digit in {url!r}")
+    m = re.fullmatch(r"(tcp|mqtts|mqtt)://(.*)", url, flags=re.DOTALL)
+    if not m:
+        return None
+    scheme, rest = m.group(1), m.group(2)
+    if rest.startswith("["):
+        m = re.fullmatch(r"\[([^\]]*)\]:(.*)", rest, flags=re.DOTALL)
+        if not m:
+            return None
+        address = ipv6(m.group(1))
+        if address is None:
+            return None
+        host, port = m.group(1), m.group(2)
+        loopback = address == ipaddress.IPv6Address("::1") or address in MAPPED_127
+    else:
+        m = re.fullmatch(r"([A-Za-z0-9.-]+):(.*)", rest, flags=re.DOTALL)
+        if not m:
+            return None
+        host, port = m.group(1), m.group(2)
+        if not re.search(r"[A-Za-z0-9]", host):
+            raise Ambiguous(f"a name of only dots and hyphens: {host!r}")
+        quad = dotted_quad(host)
+        if quad is not None:
+            loopback = quad in ipaddress.IPv4Network("127.0.0.0/8")
+        else:
+            loopback = host.lower() == "localhost"
+    if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535:
+        return None
+    return {"scheme": scheme, "host": host, "port": int(port), "loopback": loopback}
+
+
+def clean_absolute(path: str) -> bool:
+    if path == "/":
+        raise Ambiguous("the root as a CA file")
+    if not path.startswith("/") or path.startswith("//"):
+        return False
+    return all(part not in ("", ".", "..") for part in path[1:].split("/"))
+
+
+def broken(gateway: dict, secret_envs: dict) -> tuple[list[str], dict]:
+    """Every load rule the case breaks, in order, and the effective connection."""
+    out: list[str] = []
+
+    for section, keys in DEFINED.items():
+        held = gateway if section is None else gateway.get(section, {})
+        assert isinstance(held, dict), section
+        if set(held) - keys:
+            out.append("unknown_gateway_key")
+            break
+
+    raw_url = gateway["broker_url"]
+    assert isinstance(raw_url, str)
+    url = trim(raw_url)
+    if url == "":
+        raise Ambiguous("an absent broker_url")
+    if "@" in url:
+        out.append("credentials_in_endpoint")
+    endpoint = parse(url)
+    if endpoint is None:
+        out.append("malformed_endpoint")
+
+    username = gateway.get("broker_username", "")
+    assert isinstance(username, str)
+    if username and not username.strip(WHITE_SPACE):
+        raise Ambiguous("a user name of whitespace alone")
+    password_env = trim(gateway.get("broker_password_env", ""))
+    has_user, has_pw = username != "", password_env != ""
+    if has_user != has_pw:
+        out.append("credentials_incomplete")
+
+    if has_pw:
+        if any(ch in WHITE_SPACE and ch not in ASCII_WHITE_SPACE for ch in password_env):
+            raise Ambiguous("non-ASCII whitespace inside the password variable name")
+        if any(ch in ASCII_WHITE_SPACE for ch in password_env) or "=" in password_env:
+            out.append("malformed_password_env")
+
+        assert set(secret_envs) <= set(OUTSIDE_SECRETS), secret_envs
+        others = list(secret_envs.values())
+        others += [gateway.get("auth", {}).get(k) for k in ("shared_secret_env", "previous_shared_secret_env")]
+        others.append(gateway.get("custody", {}).get("secret_env"))
+        others = [o for o in others if o is not None]
+        for other in others:
+            assert other == trim(other) and other, other
+            if other != password_env and other.lower() == password_env.lower():
+                raise Ambiguous("names that differ only in letter case")
+        if password_env in DEFAULT_NAMES:
+            raise Ambiguous("a default variable name as the password variable")
+        if password_env in others:
+            out.append("password_env_shared")
+
+    ca = trim(gateway.get("tls", {}).get("ca_certfile", "")) or None
+
+    if endpoint is not None:
+        if endpoint["scheme"] in ("tcp", "mqtt") and not endpoint["loopback"]:
+            out.append("plaintext_to_remote")
+        if not has_user and not has_pw and not endpoint["loopback"]:
+            out.append("anonymous_to_remote")
+        if ca is not None and endpoint["scheme"] in ("tcp", "mqtt"):
+            out.append("ca_without_tls")
+    if ca is not None and not clean_absolute(ca):
+        out.append("malformed_ca_path")
+
+    effective = None
+    if endpoint is not None:
+        effective = dict(endpoint, credentials=has_user and has_pw, ca_certfile=ca)
+    return out, effective
+
+
+def gw(url: str, **keys) -> dict:
+    section = {"broker_url": url, "device_ids": [DEVICE]}
+    section.update(keys)
+    return section
+
+
+def creds(**keys) -> dict:
+    return dict({"broker_username": USER, "broker_password_env": PW}, **keys)
+
+
+VALID = None
+
+# (name, gateway section, secret_envs, the outcome it was built for, a later rule it also breaks)
+CASES: list[tuple[str, dict, dict, str | None, str | None]] = [
+    # Valid connections.
+    ("loopback anonymous plaintext over tcp", gw("tcp://localhost:1883"), {}, VALID, None),
+    ("loopback anonymous plaintext over mqtt to 127.0.0.1", gw("mqtt://127.0.0.1:1883"), {}, VALID, None),
+    ("loopback plaintext with credentials", gw("tcp://localhost:1883", **creds()), {}, VALID, None),
+    ("loopback anonymous over mqtts", gw("mqtts://localhost:8883"), {}, VALID, None),
+    ("remote mqtts with credentials and the platform trust store", gw(REMOTE, **creds()), {}, VALID, None),
+    (
+        "remote mqtts with credentials and a private CA bundle",
+        gw(REMOTE, tls={"ca_certfile": CA}, **creds()),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "remote mqtts to an IPv4 literal with credentials",
+        gw("mqtts://192.0.2.10:8883", **creds()),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "remote mqtts to a bracketed IPv6 literal with credentials",
+        gw("mqtts://[2001:db8::10]:8883", **creds()),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "a full gateway section with every other key valid",
+        gw(
+            REMOTE,
+            heartbeat_interval_s=30,
+            state_directory=STATE,
+            auth={"enabled": True, "shared_secret_env": "ORI_GATEWAY_ENVELOPE_SECRET",
+                  "previous_shared_secret_env": "ORI_GATEWAY_ENVELOPE_SECRET_PREVIOUS"},
+            encryption={"enabled": True},
+            custody={"secret_env": "ORI_GATEWAY_CUSTODY_SECRET"},
+            tls={"ca_certfile": CA},
+            **creds(),
+        ),
+        {
+            "evidence.secret_env": "ORI_EVIDENCE_INGEST_SECRET",
+            "provider.cloud_llm.api_key_env": "ORI_CLOUD_LLM_API_KEY",
+            "reporting.gemini.api_key_env": "GEMINI_API_KEY",
+            "reporting.weekly_report.delivery.cloud.auth_env": "ORI_CLOUD_API_KEY",
+            "webhook_bridge.runtime_token_env": "ORI_WEBHOOK_TOKEN",
+            "webhook_bridge.hmac_secret_env": "ORI_WEBHOOK_HMAC_SECRET",
+            "alert_delivery.secret_env": "ORI_ALERT_FORWARD_SECRET",
+        },
+        VALID,
+        None,
+    ),
+    ("an empty tls section", gw("tcp://localhost:1883", tls={}), {}, VALID, None),
+    # Ports.
+    ("port 1, the lowest", gw("tcp://localhost:1"), {}, VALID, None),
+    ("port 65535, the highest", gw(REMOTE.replace("8883", "65535"), **creds()), {}, VALID, None),
+    ("port 0", gw("tcp://localhost:0"), {}, "malformed_endpoint", None),
+    ("port 65536", gw("tcp://localhost:65536"), {}, "malformed_endpoint", None),
+    ("port 99999, five digits above the range", gw("tcp://localhost:99999"), {}, "malformed_endpoint", None),
+    ("a port with a leading zero", gw("tcp://localhost:01883"), {}, "malformed_endpoint", None),
+    ("a port of six digits", gw("tcp://localhost:188300"), {}, "malformed_endpoint", None),
+    ("a port with a plus sign", gw("tcp://localhost:+1883"), {}, "malformed_endpoint", None),
+    ("an empty port", gw("tcp://localhost:"), {}, "malformed_endpoint", None),
+    ("no port", gw("tcp://localhost"), {}, "malformed_endpoint", None),
+    ("a port with internal whitespace", gw("tcp://localhost: 1883"), {}, "malformed_endpoint", None),
+    # Schemes.
+    ("an upper-case TCP scheme", gw("TCP://localhost:1883"), {}, "malformed_endpoint", None),
+    ("a mixed-case Mqtts scheme", gw("Mqtts://broker.site.example:8883", **creds()), {}, "malformed_endpoint", None),
+    ("an ssl:// scheme", gw("ssl://broker.site.example:8883", **creds()), {}, "malformed_endpoint", None),
+    ("a ws:// scheme", gw("ws://localhost:1883"), {}, "malformed_endpoint", None),
+    ("a wss:// scheme", gw("wss://broker.site.example:443", **creds()), {}, "malformed_endpoint", None),
+    ("an mqtt+ssl:// scheme", gw("mqtt+ssl://broker.site.example:8883", **creds()), {}, "malformed_endpoint", None),
+    ("no scheme", gw("localhost:1883"), {}, "malformed_endpoint", None),
+    ("a scheme with one slash", gw("tcp:/localhost:1883"), {}, "malformed_endpoint", None),
+    # Anything after the port.
+    ("a trailing slash", gw("tcp://localhost:1883/"), {}, "malformed_endpoint", None),
+    ("a path", gw("mqtts://broker.site.example:8883/mqtt", **creds()), {}, "malformed_endpoint", None),
+    ("a query", gw("tcp://localhost:1883?clean=true"), {}, "malformed_endpoint", None),
+    ("a fragment", gw("tcp://localhost:1883#main"), {}, "malformed_endpoint", None),
+    # Hosts.
+    ("an empty host", gw("tcp://:1883"), {}, "malformed_endpoint", None),
+    ("an underscore in the host", gw("mqtts://site_broker:8883", **creds()), {}, "malformed_endpoint", None),
+    ("a non-ASCII letter in the host", gw("mqtts://bröker.example:8883", **creds()), {}, "malformed_endpoint", None),
+    ("internal whitespace in the host", gw("tcp://local host:1883"), {}, "malformed_endpoint", None),
+    ("a percent-encoded host is not decoded", gw("tcp://user%40localhost:1883"), {}, "malformed_endpoint", None),
+    ("an unbracketed IPv6 literal", gw("tcp://::1:1883"), {}, "malformed_endpoint", None),
+    ("an IPv6 literal with a zone identifier", gw("mqtts://[fe80::1%eth0]:8883", **creds()), {}, "malformed_endpoint", None),
+    (
+        "an IPv6 literal with a percent-encoded zone identifier",
+        gw("mqtts://[fe80::1%25eth0]:8883", **creds()),
+        {},
+        "malformed_endpoint",
+        None,
+    ),
+    ("an invalid IPv6 literal with two double colons", gw("tcp://[::1::]:1883"), {}, "malformed_endpoint", None),
+    ("an invalid IPv6 literal with a five-digit group", gw("tcp://[12345::1]:1883"), {}, "malformed_endpoint", None),
+    ("an invalid IPv6 literal with a non-hex digit", gw("tcp://[::g]:1883"), {}, "malformed_endpoint", None),
+    ("an IPv4 address in brackets", gw("tcp://[127.0.0.1]:1883"), {}, "malformed_endpoint", None),
+    ("empty brackets", gw("tcp://[]:1883"), {}, "malformed_endpoint", None),
+    ("an unclosed bracket", gw("tcp://[::1:1883"), {}, "malformed_endpoint", None),
+    ("a bracketed IPv6 literal with no port", gw("tcp://[::1]"), {}, "malformed_endpoint", None),
+    ("a leading control character is not whitespace", gw("\u001ftcp://localhost:1883"), {}, "malformed_endpoint", None),
+    # Loopback.
+    ("localhost in mixed case is loopback", gw("tcp://LocalHost:1883"), {}, VALID, None),
+    ("localhost in upper case is loopback", gw("mqtt://LOCALHOST:1883"), {}, VALID, None),
+    ("[::1] is loopback", gw("tcp://[::1]:1883"), {}, VALID, None),
+    ("[::1] written in full is loopback", gw("tcp://[0:0:0:0:0:0:0:1]:1883"), {}, VALID, None),
+    ("an IPv4-mapped 127.0.0.1 is loopback", gw("tcp://[::ffff:127.0.0.1]:1883"), {}, VALID, None),
+    ("an IPv4-mapped loopback in upper-case hex is loopback", gw("mqtt://[::FFFF:7F00:1]:1883"), {}, VALID, None),
+    ("the top of the mapped loopback range is loopback", gw("tcp://[::ffff:127.255.255.255]:1883"), {}, VALID, None),
+    ("127.255.255.254 is loopback", gw("tcp://127.255.255.254:1883"), {}, VALID, None),
+    ("127.0.0.0, the bottom of 127.0.0.0/8, is loopback", gw("tcp://127.0.0.0:1883"), {}, VALID, None),
+    ("128.0.0.1 is not loopback", gw("tcp://128.0.0.1:1883"), {}, "plaintext_to_remote", None),
+    ("126.255.255.255 is not loopback", gw("tcp://126.255.255.255:1883"), {}, "plaintext_to_remote", None),
+    ("127.1 is a name, not loopback", gw("tcp://127.1:1883"), {}, "plaintext_to_remote", None),
+    ("127.1 over mqtts without credentials is anonymous to a remote host", gw("mqtts://127.1:8883"), {}, "anonymous_to_remote", None),
+    ("127.0.0.256 is a name, not loopback", gw("tcp://127.0.0.256:1883"), {}, "plaintext_to_remote", None),
+    ("a trailing dot makes 127.0.0.1. a name, not loopback", gw("tcp://127.0.0.1.:1883"), {}, "plaintext_to_remote", None),
+    ("localhost.localdomain is not loopback", gw("tcp://localhost.localdomain:1883"), {}, "plaintext_to_remote", None),
+    ("localhost with a trailing dot is not loopback", gw("tcp://localhost.:1883"), {}, "plaintext_to_remote", None),
+    ("0.0.0.0 is not loopback", gw("tcp://0.0.0.0:1883"), {}, "plaintext_to_remote", None),
+    ("[::] is not loopback", gw("tcp://[::]:1883"), {}, "plaintext_to_remote", None),
+    ("[::2] is not loopback", gw("mqtt://[::2]:1883"), {}, "plaintext_to_remote", None),
+    ("an IPv4-mapped 128.0.0.1 is not loopback", gw("tcp://[::ffff:128.0.0.1]:1883"), {}, "plaintext_to_remote", None),
+    ("an IPv4-mapped 126.255.255.255 is not loopback", gw("tcp://[::ffff:126.255.255.255]:1883"), {}, "plaintext_to_remote", None),
+    ("an IPv4-compatible ::127.0.0.1 is not loopback", gw("tcp://[::127.0.0.1]:1883"), {}, "plaintext_to_remote", None),
+    ("a NAT64 64:ff9b::127.0.0.1 is not loopback", gw("tcp://[64:ff9b::7f00:1]:1883"), {}, "plaintext_to_remote", None),
+    ("a mapped loopback over mqtts without credentials is allowed", gw("mqtts://[::ffff:127.0.0.1]:8883"), {}, VALID, None),
+    # `@` anywhere in broker_url.
+    ("userinfo with a password", gw("mqtts://ori-gateway:s3cret@broker.site.example:8883"), {}, "credentials_in_endpoint", None),
+    ("userinfo with a user name only", gw("tcp://ori-gateway@localhost:1883"), {}, "credentials_in_endpoint", None),
+    ("an empty userinfo", gw("tcp://@localhost:1883"), {}, "credentials_in_endpoint", None),
+    ("an @ inside the password of the userinfo", gw("mqtts://gw:p@ss@broker.site.example:8883", **creds()), {}, "credentials_in_endpoint", None),
+    ("an @ in the host", gw("mqtts://broker@site.example:8883", **creds()), {}, "credentials_in_endpoint", None),
+    ("an @ in a path", gw("tcp://localhost:1883/@"), {}, "credentials_in_endpoint", None),
+    ("an @ in a query", gw("tcp://localhost:1883?u=@"), {}, "credentials_in_endpoint", None),
+    ("an @ in a fragment", gw("tcp://localhost:1883#@"), {}, "credentials_in_endpoint", None),
+    ("an @ as the whole value", gw("@"), {}, "credentials_in_endpoint", None),
+    ("userinfo with credentials also configured by key", gw("mqtts://u:p@broker.site.example:8883", **creds()), {}, "credentials_in_endpoint", None),
+    (
+        "an @ in the user name is not judged by the endpoint rule",
+        gw(REMOTE, broker_username="gw@site-a", broker_password_env=PW),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "an @ in the password variable name is not judged by the endpoint rule",
+        gw(REMOTE, broker_username=USER, broker_password_env="ORI@BROKER_PASSWORD"),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "an @ in the CA path is not judged by the endpoint rule",
+        gw(REMOTE, tls={"ca_certfile": "/etc/ori@gateway/broker-ca.pem"}, **creds()),
+        {},
+        VALID,
+        None,
+    ),
+    # Trimming.
+    ("surrounding whitespace is removed from broker_url", gw(" \ttcp://localhost:1883\n"), {}, VALID, None),
+    (
+        "non-breaking and ideographic spaces around broker_url are removed",
+        gw(" mqtts://broker.site.example:8883　", **creds()),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "surrounding whitespace is removed from broker_password_env",
+        gw(REMOTE, broker_username=USER, broker_password_env="  " + PW + "\t"),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "surrounding whitespace is removed from ca_certfile",
+        gw(REMOTE, tls={"ca_certfile": " " + CA + " "}, **creds()),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "a user name with surrounding spaces is kept as written",
+        gw(REMOTE, broker_username="  ori-gateway ", broker_password_env=PW),
+        {},
+        VALID,
+        None,
+    ),
+    ("a user name containing a colon", gw(REMOTE, broker_username="site-a:gateway", broker_password_env=PW), {}, VALID, None),
+    # Empty means absent.
+    (
+        "empty user name and password variable are absent, so loopback is anonymous",
+        gw("tcp://localhost:1883", broker_username="", broker_password_env=""),
+        {},
+        VALID,
+        None,
+    ),
+    (
+        "a password variable of whitespace alone is absent, so loopback is anonymous",
+        gw("tcp://localhost:1883", broker_password_env=" \t "),
+        {},
+        VALID,
+        None,
+    ),
+    ("an empty ca_certfile is absent on a plaintext loopback", gw("tcp://localhost:1883", tls={"ca_certfile": ""}), {}, VALID, None),
+    (
+        "a ca_certfile of whitespace alone is absent on a plaintext loopback",
+        gw("mqtt://localhost:1883", tls={"ca_certfile": " \t"}),
+        {},
+        VALID,
+        None,
+    ),
+    ("an empty ca_certfile is absent on remote mqtts", gw(REMOTE, tls={"ca_certfile": ""}, **creds()), {}, VALID, None),
+    (
+        "empty credentials to a remote host are anonymous",
+        gw(REMOTE, broker_username="", broker_password_env=""),
+        {},
+        "anonymous_to_remote",
+        None,
+    ),
+    # Credentials as a pair.
+    ("a user name without a password variable", gw(REMOTE, broker_username=USER), {}, "credentials_incomplete", None),
+    ("a password variable without a user name", gw(REMOTE, broker_password_env=PW), {}, "credentials_incomplete", None),
+    (
+        "an empty user name with a password variable",
+        gw(REMOTE, broker_username="", broker_password_env=PW),
+        {},
+        "credentials_incomplete",
+        None,
+    ),
+    (
+        "a user name with an empty password variable",
+        gw(REMOTE, broker_username=USER, broker_password_env=""),
+        {},
+        "credentials_incomplete",
+        None,
+    ),
+    (
+        "a user name with a password variable of whitespace alone",
+        gw(REMOTE, broker_username=USER, broker_password_env="  "),
+        {},
+        "credentials_incomplete",
+        None,
+    ),
+    ("half a pair on a loopback broker", gw("tcp://localhost:1883", broker_username=USER), {}, "credentials_incomplete", None),
+    # The password variable name.
+    ("an = in the password variable name", gw(REMOTE, broker_username=USER, broker_password_env="ORI_BROKER=PW"), {}, "malformed_password_env", None),
+    ("a leading = in the password variable name", gw(REMOTE, broker_username=USER, broker_password_env="=ORI_BROKER_PW"), {}, "malformed_password_env", None),
+    ("an internal space in the password variable name", gw(REMOTE, broker_username=USER, broker_password_env="ORI BROKER_PW"), {}, "malformed_password_env", None),
+    ("an internal tab in the password variable name", gw(REMOTE, broker_username=USER, broker_password_env="ORI\tBROKER_PW"), {}, "malformed_password_env", None),
+    (
+        "a password variable name that is a whole assignment",
+        gw("tcp://localhost:1883", broker_username=USER, broker_password_env="ORI_BROKER_PW=hunter2"),
+        {},
+        "malformed_password_env",
+        None,
+    ),
+    # Shared with another secret.
+    (
+        "shared with gateway.auth.shared_secret_env",
+        gw(REMOTE, state_directory=STATE, auth={"enabled": True, "shared_secret_env": PW}, **creds()),
+        {},
+        "password_env_shared",
+        None,
+    ),
+    (
+        "shared with gateway.auth.previous_shared_secret_env",
+        gw(
+            REMOTE,
+            state_directory=STATE,
+            auth={"enabled": True, "shared_secret_env": "ORI_GATEWAY_ENVELOPE_SECRET", "previous_shared_secret_env": PW},
+            **creds(),
+        ),
+        {},
+        "password_env_shared",
+        None,
+    ),
+    ("shared with gateway.custody.secret_env", gw(REMOTE, custody={"secret_env": PW}, **creds()), {}, "password_env_shared", None),
+]
+
+for key in OUTSIDE_SECRETS:
+    CASES.append((f"shared with {key}", gw(REMOTE, **creds()), {key: PW}, "password_env_shared", None))
+
+CASES += [
+    (
+        "shared once the password variable is trimmed",
+        gw(REMOTE, broker_username=USER, broker_password_env=" " + PW + " "),
+        {"evidence.secret_env": PW},
+        "password_env_shared",
+        None,
+    ),
+    (
+        "the user name equal to a secret's variable name is not judged",
+        gw(REMOTE, broker_username="ORI_EVIDENCE_INGEST_SECRET", broker_password_env=PW),
+        {"evidence.secret_env": "ORI_EVIDENCE_INGEST_SECRET"},
+        VALID,
+        None,
+    ),
+    (
+        "a password variable distinct from every other secret",
+        gw(REMOTE, **creds()),
+        {"evidence.secret_env": PW + "_X", "alert_delivery.secret_env": "X_" + PW},
+        VALID,
+        None,
+    ),
+    # Plaintext and anonymous access to a remote broker.
+    ("plaintext tcp to a remote name with credentials", gw("tcp://broker.site.example:1883", **creds()), {}, "plaintext_to_remote", None),
+    ("plaintext mqtt to a remote IPv4 literal with credentials", gw("mqtt://192.0.2.10:1883", **creds()), {}, "plaintext_to_remote", None),
+    ("plaintext tcp to a remote IPv6 literal with credentials", gw("tcp://[2001:db8::10]:1883", **creds()), {}, "plaintext_to_remote", None),
+    ("anonymous mqtts to a remote name", gw(REMOTE), {}, "anonymous_to_remote", None),
+    ("anonymous mqtts to a remote IPv6 literal", gw("mqtts://[2001:db8::10]:8883"), {}, "anonymous_to_remote", None),
+    ("anonymous mqtts to localhost.localdomain", gw("mqtts://localhost.localdomain:8883"), {}, "anonymous_to_remote", None),
+    # A CA bundle on a plaintext scheme.
+    ("a CA bundle on tcp to loopback", gw("tcp://localhost:1883", tls={"ca_certfile": CA}), {}, "ca_without_tls", None),
+    ("a CA bundle on mqtt to loopback", gw("mqtt://127.0.0.1:1883", tls={"ca_certfile": CA}, **creds()), {}, "ca_without_tls", None),
+    ("a CA bundle on mqtts to loopback", gw("mqtts://localhost:8883", tls={"ca_certfile": CA}), {}, VALID, None),
+    # The CA path's form.
+    ("a relative CA path", gw(REMOTE, tls={"ca_certfile": "etc/ori-gateway/broker-ca.pem"}, **creds()), {}, "malformed_ca_path", None),
+    ("a dot-relative CA path", gw(REMOTE, tls={"ca_certfile": "./broker-ca.pem"}, **creds()), {}, "malformed_ca_path", None),
+    ("a CA path beginning with //", gw(REMOTE, tls={"ca_certfile": "//etc/ori-gateway/broker-ca.pem"}, **creds()), {}, "malformed_ca_path", None),
+    ("a repeated / inside the CA path", gw(REMOTE, tls={"ca_certfile": "/etc//ori-gateway/broker-ca.pem"}, **creds()), {}, "malformed_ca_path", None),
+    ("a trailing / on the CA path", gw(REMOTE, tls={"ca_certfile": "/etc/ori-gateway/"}, **creds()), {}, "malformed_ca_path", None),
+    ("a . component in the CA path", gw(REMOTE, tls={"ca_certfile": "/etc/./ori-gateway/broker-ca.pem"}, **creds()), {}, "malformed_ca_path", None),
+    ("a .. component in the CA path", gw(REMOTE, tls={"ca_certfile": "/etc/ori-gateway/../broker-ca.pem"}, **creds()), {}, "malformed_ca_path", None),
+    ("a final . component in the CA path", gw(REMOTE, tls={"ca_certfile": "/etc/ori-gateway/."}, **creds()), {}, "malformed_ca_path", None),
+    ("a final .. component in the CA path", gw(REMOTE, tls={"ca_certfile": "/etc/ori-gateway/.."}, **creds()), {}, "malformed_ca_path", None),
+    ("a malformed CA path on loopback mqtts", gw("mqtts://localhost:8883", tls={"ca_certfile": "broker-ca.pem"}), {}, "malformed_ca_path", None),
+    ("a dot-led file name is a clean component", gw(REMOTE, tls={"ca_certfile": "/etc/ori-gateway/.broker-ca.pem"}, **creds()), {}, VALID, None),
+    ("a component of three dots is a clean component", gw(REMOTE, tls={"ca_certfile": "/etc/.../broker-ca.pem"}, **creds()), {}, VALID, None),
+    ("internal whitespace in the CA path is kept", gw(REMOTE, tls={"ca_certfile": "/etc/ori gateway/broker-ca.pem"}, **creds()), {}, VALID, None),
+    # Unknown keys.
+    ("an unknown key at the top of gateway", gw("tcp://localhost:1883", broker_password="hunter2"), {}, "unknown_gateway_key", None),
+    ("a key that differs from a defined one in case", gw("tcp://localhost:1883", Broker_Username=USER), {}, "unknown_gateway_key", None),
+    ("an unknown key in gateway.auth", gw("tcp://localhost:1883", auth={"enabled": False, "secret": "x"}), {}, "unknown_gateway_key", None),
+    ("an unknown key in gateway.custody", gw("tcp://localhost:1883", custody={"key_id": "k1"}), {}, "unknown_gateway_key", None),
+    ("an unknown key in gateway.encryption", gw("tcp://localhost:1883", encryption={"enabled": False, "key_env": "K"}), {}, "unknown_gateway_key", None),
+    ("a client certificate in gateway.tls", gw(REMOTE, tls={"ca_certfile": CA, "certfile": "/etc/ori-gateway/client.pem"}, **creds()), {}, "unknown_gateway_key", None),
+    ("a verification switch in gateway.tls", gw(REMOTE, tls={"insecure_skip_verify": True}, **creds()), {}, "unknown_gateway_key", None),
+    ("the runtime's tls.enabled in gateway.tls", gw("mqtt://broker.site.example:8883", tls={"enabled": True}, **creds()), {}, "unknown_gateway_key", None),
+    # Order: each rule named before a later rule the case also breaks.
+    (
+        "an unknown key is named before an @ in broker_url",
+        gw("mqtts://u:p@broker.site.example:8883", tls={"keyfile": "/etc/k.pem"}),
+        {},
+        "unknown_gateway_key",
+        "credentials_in_endpoint",
+    ),
+    ("an @ is named before a malformed endpoint", gw("TCP://u:p@localhost"), {}, "credentials_in_endpoint", "malformed_endpoint"),
+    (
+        "a malformed endpoint is named before half a credential pair",
+        gw("ws://localhost:1883", broker_username=USER),
+        {},
+        "malformed_endpoint",
+        "credentials_incomplete",
+    ),
+    (
+        "half a pair is named before a malformed password variable",
+        gw(REMOTE, broker_password_env="ORI BROKER_PW"),
+        {},
+        "credentials_incomplete",
+        "malformed_password_env",
+    ),
+    (
+        "a malformed password variable is named before plaintext to a remote host",
+        gw("tcp://broker.site.example:1883", broker_username=USER, broker_password_env="ORI=PW"),
+        {},
+        "malformed_password_env",
+        "plaintext_to_remote",
+    ),
+    (
+        "a shared password variable is named before plaintext to a remote host",
+        gw("tcp://broker.site.example:1883", **creds()),
+        {"evidence.secret_env": PW},
+        "password_env_shared",
+        "plaintext_to_remote",
+    ),
+    (
+        "plaintext to a remote host is named before anonymous access",
+        gw("tcp://broker.site.example:1883"),
+        {},
+        "plaintext_to_remote",
+        "anonymous_to_remote",
+    ),
+    (
+        "plaintext to a remote host is named before a CA bundle on plaintext",
+        gw("mqtt://broker.site.example:1883", tls={"ca_certfile": CA}, **creds()),
+        {},
+        "plaintext_to_remote",
+        "ca_without_tls",
+    ),
+    (
+        "anonymous access to a remote host is named before a malformed CA path",
+        gw(REMOTE, tls={"ca_certfile": "broker-ca.pem"}),
+        {},
+        "anonymous_to_remote",
+        "malformed_ca_path",
+    ),
+    (
+        "a CA bundle on plaintext is named before a malformed CA path",
+        gw("tcp://localhost:1883", tls={"ca_certfile": "/etc/../broker-ca.pem"}),
+        {},
+        "ca_without_tls",
+        "malformed_ca_path",
+    ),
+]
+
+
+def build() -> dict:
+    cases = []
+    names = set()
+    for name, gateway, secret_envs, built_for, also in CASES:
+        assert name not in names, f"duplicate case name: {name}"
+        names.add(name)
+        rules, effective = broken(gateway, secret_envs)
+        assert rules == sorted(rules, key=RULES.index), (name, rules)
+        if built_for is VALID:
+            assert not rules, (name, rules)
+            assert also is None, name
+        else:
+            assert rules and rules[0] == built_for, (name, rules, built_for)
+            if also is not None:
+                assert also in rules and RULES.index(also) > RULES.index(built_for), (name, rules, also)
+        case = {"name": name, "gateway": gateway, "secret_envs": secret_envs, "valid": not rules}
+        if rules:
+            case["refusal"] = rules[0]
+        else:
+            case["effective"] = effective
+        cases.append(case)
+    for rule in RULES:
+        assert any(c.get("refusal") == rule for c in cases), f"no case for {rule}"
+    return {"contract": "gateway-config/v2 Broker connection load rules", "note": NOTE, "cases": cases}
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+
+def main(argv: list[str]) -> int:
+    data = render()
+    if argv[1:] == ["--check"]:
+        if OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
