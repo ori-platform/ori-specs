@@ -1,0 +1,1370 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the signature-suite/v1 and transport-security/v1 corpora against their contracts.
+
+Every verdict is recomputed here from the contracts' rules and each case's `input`;
+`expected` is only compared with the recomputation, and an accepted update's
+`new_policy` is recomputed too. This script shares no code with the generator.
+Ed25519 and ML-DSA (pure, empty context) are verified with OpenSSL through
+pyca/cryptography; ML-DSA keys are derived from the FIPS 204 seed with
+`from_seed_bytes`, Ed25519 keys from the RFC 8032 private key.
+
+Held to:
+
+- key_sets: each public key is the one its seed derives, with the table's length;
+- verify: well-formedness rules 1 to 6, each checked against every string before
+  the next (rule 2 reported as unknown_algorithm); then algorithm_not_accepted,
+  missing_required_component, signer selection (unknown_signer, mixed_key_set),
+  and every present component verified over
+  `ori.signature_suite.v1` NUL suite NUL message;
+- load_policy: each invalid_policy condition, then shared_key; transport policies
+  under transport-security/v1's group and mode rules;
+- activate_release: release_predates_contract once any policy is kept, then
+  release_policy_rollback for a lower generation, the same generation with another
+  policy, or an omitted purpose;
+- apply_update: the 32,768-byte cap before parsing, canonical-JSON
+  re-serialisation, exact fields, registry order, known and not excluded
+  purpose or link class, the signature set under the reserved purpose's policy
+  against the authority's key set, generation exactly one more, Require only;
+- coverage: every item the two Vectors sections list, recognised from the
+  recomputation, never from a description.
+
+    check-signature-suite-vectors-v1 [--mutations] [--self-test] [--root DIR]
+
+`--mutations` mutates accepted cases (signature bit, stripped component, swapped
+order, policy fields, generations, message bytes, oversize, exclusion) and
+requires the recomputation to refuse each for the reason the contracts predict;
+corrupts every case's `expected` and requires a disagreement; and switches off or
+reorders each rule of the model and requires the corpus to disagree. It also runs
+`--self-test`: with the parser and verifier instrumented, an update over 32,768
+bytes is refused with neither called, and one of exactly 32,768 bytes reaches both.
+
+Each coverage item counts only where its condition is the only defect: the case
+is accepted once that one guard is switched off. That probe, the only place an
+oversize fixture is parsed, runs outside the modelled decision path.
+
+Limits: Ed25519 verification is OpenSSL's, which matches ed25519-verification/v1
+for the seed-derived keys used here; its edge cases are that corpus's job.
+Signatures are verified, not reproduced: byte reproduction is the generator's
+gate. Handshake behaviour is out of scope (live probes). Interpretations of
+ambiguous text are listed in NOTES.md beside this script.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import copy
+import itertools
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
+
+# identifier: (public key bytes, signature bytes, signature text characters); registry order.
+ALGS = {"ed25519": (32, 64, 96), "ml-dsa-65": (1952, 3309, 4422), "ml-dsa-87": (2592, 4627, 6182)}
+REGISTRY = tuple(ALGS)
+ED = "ed25519"
+MLDSA = frozenset({"ml-dsa-65", "ml-dsa-87"})
+GROUPS = {
+    "X25519MLKEM768": "hybrid", "SecP256r1MLKEM768": "hybrid", "SecP384r1MLKEM1024": "hybrid",
+    "x25519": "classical", "secp256r1": "classical", "secp384r1": "classical",
+}
+DOMAIN = b"ori.signature_suite.v1"
+MAX_UPDATE = 32768
+MAX_GENERATION = 2**53 - 1
+B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+HEX32 = re.compile(r"[0-9a-f]{64}")
+VERIFY_REASONS = ("malformed_signature_set", "unknown_algorithm", "algorithm_not_accepted",
+                  "missing_required_component", "unknown_signer", "mixed_key_set", "bad_signature")
+SUITES = tuple(",".join(c) for n in range(1, 4) for c in itertools.combinations(REGISTRY, n))
+
+for _alg, (_pk, _sig, _text) in ALGS.items():
+    assert len(_alg) + 1 + 4 * -(-_sig // 3) == _text, _alg
+
+
+class Failure(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class Member:
+    public: bytes
+    seed: bytes
+
+
+@dataclass
+class Outcome:
+    reason: str | None
+    rule: int | None = None
+    index: int | None = None
+    comps: list[tuple[str, bytes]] | None = None
+    valid: list[bool] | None = None
+    selected: dict[str, bytes | None] | None = None
+    suite: str | None = None
+    message: bytes | None = None
+    aspects: frozenset[str] = frozenset()
+    obj: dict[str, Any] | None = None
+    stage: str | None = None
+    causes: frozenset[str] = frozenset()
+    new_policy: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class UpdateSpec:
+    schema: str
+    target: str
+    known: str
+    excluded: str
+    unknown_reason: str
+    weak_reason: str
+    policy_fields: tuple[str, ...]
+
+
+SS_UPDATE = UpdateSpec("ori.signature_suite_policy_update.v1", "purpose", "known_purposes",
+                       "excluded_purposes", "unknown_policy_purpose", "policy_not_tightening",
+                       ("accepted", "required"))
+TS_UPDATE = UpdateSpec("ori.transport_policy_update.v1", "link_class", "known_link_classes",
+                       "excluded_link_classes", "unknown_link_class", "policy_not_strengthening",
+                       ("mode", "groups"))
+
+
+@dataclass(frozen=True)
+class Contract:
+    name: str
+    path: str
+    inputs: dict[str, frozenset[str]]
+    reasons: dict[str, tuple[str, ...]]
+    coverage: dict[str, tuple[str, ...]]
+    update: UpdateSpec
+    transport: bool
+
+
+SS = Contract(
+    "signature-suite/v1", "signature-suite/vectors-v1.json",
+    {
+        "verify": frozenset({"policy", "held_key_sets", "message_b64", "signature_set", "component_keys"}),
+        "load_policy": frozenset({"policy", "held_key_sets"}),
+        "activate_release": frozenset({"kept", "release"}),
+        "apply_update": frozenset({"known_purposes", "excluded_purposes", "kept", "update_policy",
+                                   "authority", "held_key_sets", "update_b64"}),
+    },
+    {
+        "verify": VERIFY_REASONS,
+        "load_policy": ("invalid_policy", "shared_key"),
+        "activate_release": ("release_predates_contract", "release_policy_rollback"),
+        "apply_update": ("malformed_policy_update", "unknown_policy_purpose", *VERIFY_REASONS,
+                         "stale_policy_generation", "policy_not_tightening"),
+    },
+    {
+        "verify": ("rule1", "rule2", "rule3", "rule4", "rule5", "rule6", "rule3_noncanonical",
+                   "rule3_pad_bits", "two_rules", "algorithm_not_accepted",
+                   "missing_required_component", "strip", "add", "other_message", "other_suite",
+                   "other_key_set", "unknown_signer", "mixed_key_set", "compensated",
+                   "S1", "S2", "S3", "S4"),
+        "load_policy": ("empty_required", "not_subset", "unknown_identifier", "duplicate",
+                        "both_mldsa", "no_room", "shared_key"),
+        "activate_release": ("lower", "same_generation_other_policy", "omitted", "predates",
+                             "accepted", "planned_rollback"),
+        "apply_update": ("malformed", "unknown_target", "stale", "weak", "sig_malformed_signature_set", "sig_unknown_algorithm", "sig_algorithm_not_accepted",
+                         "sig_missing_required_component", "sig_unknown_signer", "sig_bad_signature",
+                         "last_legal",
+                         "oversize", "non_canonical", "extra_field", "excluded", "replay", "ahead",
+                         "accepted_removal", "adds_nothing", "outside_authority",
+                         "require_S1", "require_S2"),
+    },
+    SS_UPDATE, False,
+)
+TS = Contract(
+    "transport-security/v1", "transport-security/vectors-v1.json",
+    {
+        "load_policy": frozenset({"policy"}),
+        "apply_update": frozenset({"known_link_classes", "excluded_link_classes", "kept",
+                                   "update_policy", "authority", "held_key_sets", "update_b64"}),
+    },
+    {
+        "load_policy": ("invalid_policy",),
+        "apply_update": ("malformed_policy_update", "unknown_link_class", *VERIFY_REASONS,
+                         "stale_policy_generation", "policy_not_strengthening"),
+    },
+    {
+        "load_policy": ("invalid_policy", "ceiling", "offer_headroom"),
+        "apply_update": ("malformed", "unknown_target", "stale", "weak", "sig_malformed_signature_set", "sig_unknown_algorithm", "sig_algorithm_not_accepted",
+                         "sig_missing_required_component", "sig_unknown_signer", "sig_bad_signature",
+                         "last_legal",
+                         "oversize", "already_require", "secp384_removal", "added", "removed",
+                         "reordered", "excluded", "replay", "ahead", "accepted_require"),
+    },
+    TS_UPDATE, True,
+)
+
+
+# ---------------------------------------------------------------- primitives
+
+def b64(text: object) -> bytes | None:
+    """Standard padded base64, or None unless re-encoding the bytes gives back the text."""
+    if not isinstance(text, str) or len(text) % 4 or not B64.fullmatch(text):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except binascii.Error:
+        return None
+    return raw if base64.b64encode(raw).decode("ascii") == text else None
+
+
+def b64e(raw: bytes) -> str:
+    return base64.b64encode(raw).decode("ascii")
+
+
+def pad_bits_only(text: str) -> bool:
+    """True when the text is alphabet and padding only and decodes, but is not canonical."""
+    if len(text) % 4 or not B64.fullmatch(text):
+        return False
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except binascii.Error:
+        return False
+    return b64e(raw) != text
+
+
+def canonical(value: Any) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def _pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"duplicate key {key!r}")
+        out[key] = value
+    return out
+
+
+def _constant(name: str) -> Any:
+    raise ValueError(f"non-finite {name}")
+
+
+def strict_json(raw: bytes) -> Any:
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs, parse_constant=_constant)
+
+
+def derive(alg: str, seed: bytes) -> bytes:
+    if alg == ED:
+        return ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    cls = mldsa.MLDSA65PrivateKey if alg == "ml-dsa-65" else mldsa.MLDSA87PrivateKey
+    return cls.from_seed_bytes(seed).public_key().public_bytes_raw()
+
+
+def sign(alg: str, seed: bytes, data: bytes) -> bytes:
+    if alg == ED:
+        return ed25519.Ed25519PrivateKey.from_private_bytes(seed).sign(data)
+    cls = mldsa.MLDSA65PrivateKey if alg == "ml-dsa-65" else mldsa.MLDSA87PrivateKey
+    return cls.from_seed_bytes(seed).sign(data)
+
+
+def verify_sig(alg: str, public: bytes | None, sig: bytes, data: bytes) -> bool:
+    if public is None:
+        return False
+    try:
+        if alg == ED:
+            ed25519.Ed25519PublicKey.from_public_bytes(public).verify(sig, data)
+        else:
+            cls = mldsa.MLDSA65PublicKey if alg == "ml-dsa-65" else mldsa.MLDSA87PublicKey
+            cls.from_public_bytes(public).verify(sig, data, b"")
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def signing_input(suite: str, message: bytes, off: frozenset[str] = frozenset()) -> bytes:
+    suite_bytes = b"" if "suite_binding" in off else suite.encode("ascii")
+    return DOMAIN + b"\0" + suite_bytes + b"\0" + message
+
+
+def is_uint(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def registry_ordered(ids: list[str]) -> bool:
+    return all(i in ALGS for i in ids) and all(
+        REGISTRY.index(a) < REGISTRY.index(b) for a, b in itertools.pairwise(ids))
+
+
+# ---------------------------------------------------------------- policies
+
+def ss_conditions(p: object) -> set[str]:
+    """The invalid_policy conditions of signature-suite/v1 a policy meets."""
+    if (not isinstance(p, dict) or set(p) != {"generation", "accepted", "required"}
+            or not is_uint(p["generation"]) or not str_list(p["accepted"]) or not str_list(p["required"])):
+        return {"structure"}
+    acc, req = p["accepted"], p["required"]
+    found = set()
+    if any(i not in ALGS for i in acc + req):
+        found.add("unknown_identifier")
+    if len(set(acc)) != len(acc) or len(set(req)) != len(req):
+        found.add("duplicate")
+    if not req:
+        found.add("empty_required")
+    if not set(req) <= set(acc):
+        found.add("not_subset")
+    if MLDSA <= set(acc):
+        found.add("both_mldsa")
+    if p["generation"] > MAX_GENERATION - len(set(acc) - set(req)):
+        found.add("no_room")
+    return found
+
+
+def ts_conditions(p: object) -> set[str]:
+    """The invalid_policy conditions of transport-security/v1 a link policy meets."""
+    if (not isinstance(p, dict) or set(p) != {"generation", "mode", "groups"}
+            or not is_uint(p["generation"]) or not isinstance(p["mode"], str) or not str_list(p["groups"])):
+        return {"structure"}
+    groups, mode = p["groups"], p["mode"]
+    kinds = {GROUPS.get(g) for g in groups}
+    found = set()
+    if mode not in ("offer", "require"):
+        found.add("bad_mode")
+    if any(g not in GROUPS for g in groups):
+        found.add("unknown_group")
+    if len(set(groups)) != len(groups):
+        found.add("duplicate")
+    if "hybrid" not in kinds:
+        found.add("no_hybrid")
+    if mode == "offer" and "classical" not in kinds:
+        found.add("offer_without_classical")
+    if mode == "require" and "classical" in kinds:
+        found.add("require_with_classical")
+    if p["generation"] > MAX_GENERATION:
+        found.add("ceiling")
+    if mode == "offer" and p["generation"] > MAX_GENERATION - 1:
+        found.add("offer_headroom")
+    return found
+
+
+def need_policy(p: object, transport: bool, what: str) -> None:
+    """A policy an input states as held: it must load, and be written as the layout says."""
+    bad = ts_conditions(p) if transport else ss_conditions(p)
+    if bad:
+        raise Failure(f"input: {what} is not a valid policy ({', '.join(sorted(bad))})")
+    lists = [] if transport else [p["accepted"], p["required"]]  # type: ignore[index]
+    if not all(registry_ordered(ids) for ids in lists):
+        raise Failure(f"input: {what} is not written in registry order")
+
+
+# ---------------------------------------------------------------- corpus context
+
+class Ctx:
+    def __init__(self, contract: Contract, key_sets: dict[str, dict[str, Member]]) -> None:
+        self.contract = contract
+        self.keysets = key_sets
+        self.messages: list[bytes] = []
+
+    def held(self, ids: object, *, allow_shared: bool = False) -> list[str]:
+        if not str_list(ids) or len(set(ids)) != len(ids):  # type: ignore[arg-type]
+            raise Failure("input: held_key_sets is not a list of distinct ids")
+        for k in ids:  # type: ignore[union-attr]
+            if k not in self.keysets:
+                raise Failure(f"input: held key set {k!r} is not in key_sets")
+        if not allow_shared and shared(self, ids):  # type: ignore[arg-type]
+            raise Failure("input: held key sets share a key, which load refuses as shared_key")
+        return ids  # type: ignore[return-value]
+
+
+def shared(ctx: Ctx, held: list[str]) -> bool:
+    seen: set[bytes] = set()
+    for k in held:
+        for member in ctx.keysets[k].values():
+            if member.public in seen:
+                return True
+            seen.add(member.public)
+    return False
+
+
+def load_key_sets(raw: object, errors: list[str]) -> dict[str, dict[str, Member]]:
+    out: dict[str, dict[str, Member]] = {}
+    if not isinstance(raw, dict) or not raw:
+        errors.append("key_sets: not a non-empty object")
+        return out
+    for ks, members in raw.items():
+        if not isinstance(members, dict) or not members:
+            errors.append(f"key_sets/{ks}: not a non-empty object")
+            continue
+        out[ks] = {}
+        for alg, entry in members.items():
+            where = f"key_sets/{ks}/{alg}"
+            if alg not in ALGS:
+                errors.append(f"{where}: not an identifier in the algorithm table")
+                continue
+            if not isinstance(entry, dict) or set(entry) != {"seed_hex", "public_b64"}:
+                errors.append(f"{where}: fields are not exactly seed_hex and public_b64")
+                continue
+            seed_hex, public = entry["seed_hex"], b64(entry["public_b64"])
+            if not isinstance(seed_hex, str) or not HEX32.fullmatch(seed_hex):
+                errors.append(f"{where}: seed_hex is not 32 bytes of lowercase hex")
+                continue
+            if public is None or len(public) != ALGS[alg][0]:
+                errors.append(f"{where}: public_b64 is not canonical base64 of {ALGS[alg][0]} bytes")
+                continue
+            seed = bytes.fromhex(seed_hex)
+            if derive(alg, seed) != public:
+                errors.append(f"{where}: public_b64 is not the key its seed derives")
+                continue
+            out[ks][alg] = Member(public, seed)
+    return out
+
+
+# ---------------------------------------------------------------- verification
+
+def decode(text: str, off: frozenset[str]) -> bytes | None:
+    """Rule 3's decoding; with rule 3 switched off, a lenient decoder as a careless verifier has."""
+    raw = b64(text)
+    if raw is None and "rule3" in off:
+        try:
+            raw = base64.b64decode(text + "==")
+        except (binascii.Error, ValueError):
+            return None
+    return raw
+
+
+def string_rule(s: str, off: frozenset[str]) -> int | None:
+    """The first of rules 2 to 4 one string breaks."""
+    alg, colon, text = s.partition(":")
+    if "rule2" not in off and (not colon or alg not in ALGS):
+        return 2
+    raw = decode(text, off)
+    if "rule3" not in off and raw is None:
+        return 3
+    if "rule4" not in off and (raw is None or alg not in ALGS or len(raw) != ALGS[alg][1]):
+        return 4
+    return None
+
+
+def well_formed(sset: object, off: frozenset[str]) -> tuple[int | None, int | None]:
+    """(rule, index) of the refusal, each rule checked against every string before the next."""
+    if "rule1" not in off and (not isinstance(sset, list) or not sset
+                               or not all(isinstance(s, str) for s in sset)):
+        index = next((i for i, s in enumerate(sset) if not isinstance(s, str)), None) \
+            if isinstance(sset, list) else None
+        return 1, index
+    assert isinstance(sset, list)
+    if "per_string" in off:
+        for i, s in enumerate(sset):
+            rule = string_rule(s, off)
+            if rule:
+                return rule, i
+    else:
+        for rule in (2, 3, 4):
+            for i, s in enumerate(sset):
+                if string_rule(s, off) == rule:
+                    return rule, i
+    ids = [s.partition(":")[0] for s in sset]
+    if "rule5" not in off and len(set(ids)) != len(ids):
+        return 5, None
+    # With rule 5 switched off, rule 6 reads non-decreasing order, so a duplicate passes both.
+    ordered = registry_ordered(ids) or ("rule5" in off and all(
+        REGISTRY.index(a) <= REGISTRY.index(b) for a, b in itertools.pairwise(ids)))
+    if "rule6" not in off and not ordered:
+        return 6, None
+    return None, None
+
+
+def decide_verify(ctx: Ctx, policy: dict[str, Any], held: list[str], message: bytes, sset: object,
+                  keys: dict[str, Any], off: frozenset[str]) -> Outcome:
+    rule, index = well_formed(sset, off)
+    if rule:
+        return Outcome("unknown_algorithm" if rule == 2 else "malformed_signature_set", rule=rule, index=index)
+    assert isinstance(sset, list)
+    comps = [(s.partition(":")[0], decode(s.partition(":")[2], off) or b"") for s in sset]
+    ids = [a for a, _ in comps]
+    acc, req = set(policy["accepted"]), set(policy["required"])
+    steps: list[tuple[str, Callable[[], bool]]] = [
+        ("algorithm_not_accepted", lambda: any(a not in acc for a in ids)),
+        ("missing_required_component", lambda: not req <= set(ids)),
+    ]
+    if "required_first" in off:
+        steps.reverse()
+    for reason, refuses in steps:
+        if refuses():
+            return Outcome(reason)
+    selected: dict[str, bytes | None] = {}
+    owners: set[str] = set()
+    for a in ids:
+        key = b64(keys.get(a))
+        found = {k for k in held if key is not None and a in ctx.keysets[k] and ctx.keysets[k][a].public == key}
+        if not found and "signer" not in off:
+            return Outcome("unknown_signer")
+        owners |= found
+        selected[a] = key
+    if len(owners) > 1 and "signer" not in off:
+        return Outcome("mixed_key_set")
+    suite = ",".join(ids)
+    data = signing_input(suite, message, off)
+    valid = [verify_sig(a, selected[a], raw, data) for a, raw in comps]
+    counted = [ok or ("optional_components" in off and a not in req) for (a, _), ok in zip(comps, valid)]
+    reason = None if all(counted) else "bad_signature"
+    return Outcome(reason, comps=comps, valid=valid, selected=selected, suite=suite, message=message)
+
+
+# ---------------------------------------------------------------- load and activation
+
+def decide_load(ctx: Ctx, inp: dict[str, Any], off: frozenset[str]) -> Outcome:
+    transport = ctx.contract.transport
+    found = ts_conditions(inp["policy"]) if transport else ss_conditions(inp["policy"])
+    live = {c for c in found if f"load_{c}" not in off}
+    if live:
+        return Outcome("invalid_policy", causes=frozenset(found))
+    if transport:
+        return Outcome(None)
+    held = ctx.held(inp["held_key_sets"], allow_shared=True)
+    if shared(ctx, held) and "shared_key" not in off:
+        return Outcome("shared_key", causes=frozenset({"shared_key"}))
+    return Outcome(None)
+
+
+def decide_activate(inp: dict[str, Any], off: frozenset[str]) -> Outcome:
+    kept, release = inp["kept"], inp["release"]
+    if not isinstance(kept, dict):
+        raise Failure("input: kept is not an object")
+    for purpose, policy in kept.items():
+        need_policy(policy, False, f"kept/{purpose}")
+    if (not isinstance(release, dict) or set(release) != {"implements_contract", "policies"}
+            or not isinstance(release["implements_contract"], bool) or not isinstance(release["policies"], dict)):
+        raise Failure("input: release is not {implements_contract: bool, policies: object}")
+    for purpose, policy in release["policies"].items():
+        need_policy(policy, False, f"release/policies/{purpose}")
+    if kept and not release["implements_contract"] and "activate_predates" not in off:
+        return Outcome("release_predates_contract", causes=frozenset({"predates"}))
+    causes = set()
+    for purpose, old in kept.items():
+        new = release["policies"].get(purpose)
+        if new is None:
+            if "activate_omitted" not in off:
+                causes.add("omitted")
+        elif new["generation"] < old["generation"]:
+            causes.add("lower")
+        elif new["generation"] == old["generation"] and new != old and "activate_same_generation" not in off:
+            causes.add("same_generation_other_policy")
+    if causes:
+        return Outcome("release_policy_rollback", causes=frozenset(causes))
+    equal = any(release["policies"].get(p) == old for p, old in kept.items())
+    return Outcome(None, causes=frozenset({"planned_rollback"} if equal else set()))
+
+
+# ---------------------------------------------------------------- updates
+
+def update_aspects(raw: bytes, spec: UpdateSpec) -> tuple[dict[str, Any] | None, frozenset[str]]:
+    """Parse an update and name every way it is not exactly the message (empty when it is)."""
+    aspects = {"oversize"} if len(raw) > MAX_UPDATE else set()
+    try:
+        obj = strict_json(raw)
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return None, frozenset(aspects | {"not_json"})
+    if not isinstance(obj, dict):
+        return None, frozenset(aspects | {"not_object"})
+    try:
+        if canonical(obj) != raw:
+            aspects.add("non_canonical")
+    except (UnicodeEncodeError, ValueError):
+        aspects.add("non_canonical")
+    fields = {"schema", spec.target, "generation", *spec.policy_fields, "signatures"}
+    if set(obj) != fields:
+        aspects.add("extra_field" if set(obj) > fields else "fields")
+    if "schema" in obj and obj["schema"] != spec.schema:
+        aspects.add("schema")
+    if spec.target in obj and not isinstance(obj[spec.target], str):
+        aspects.add("type")
+    if "generation" in obj and not (is_uint(obj["generation"]) and obj["generation"] <= MAX_GENERATION):
+        aspects.add("generation")
+    if spec is SS_UPDATE:
+        for name in ("accepted", "required"):
+            if name not in obj:
+                continue
+            ids = obj[name]
+            if not str_list(ids):
+                aspects.add("type")
+            elif any(i not in ALGS for i in ids):
+                aspects.add("unknown_identifier")
+            elif not registry_ordered(ids):
+                aspects.add("order")
+    else:
+        if "mode" in obj and obj["mode"] not in ("offer", "require"):
+            aspects.add("mode")
+        if "groups" in obj:
+            if not str_list(obj["groups"]):
+                aspects.add("type")
+            elif any(g not in GROUPS for g in obj["groups"]):
+                aspects.add("unknown_identifier")
+    return obj, frozenset(aspects)
+
+
+def update_inputs(ctx: Ctx, inp: dict[str, Any]) -> bytes:
+    spec = ctx.contract.update
+    for name in (spec.known, spec.excluded):
+        if not str_list(inp[name]):
+            raise Failure(f"input: {name} is not a list of strings")
+    if not isinstance(inp["kept"], dict):
+        raise Failure("input: kept is not an object")
+    for target, policy in inp["kept"].items():
+        need_policy(policy, ctx.contract.transport, f"kept/{target}")
+    need_policy(inp["update_policy"], False, "update_policy")
+    if not ctx.contract.transport and spec.schema in inp["kept"] and inp["kept"][spec.schema] != inp["update_policy"]:
+        raise Failure("input: kept policy for the reserved purpose differs from update_policy")
+    if inp["authority"] not in ctx.keysets:
+        raise Failure("input: authority is not in key_sets")
+    ctx.held(inp["held_key_sets"])
+    raw = b64(inp["update_b64"])
+    if raw is None:
+        raise Failure("input: update_b64 is not canonical base64")
+    return raw
+
+
+def strengthens(spec: UpdateSpec, old: dict[str, Any], new: dict[str, Any], off: frozenset[str]) -> bool:
+    if spec is SS_UPDATE:
+        if new["accepted"] != old["accepted"] and "accepted_fixed" not in off:
+            return False
+        before, after = set(old["required"]), set(new["required"])
+        if not (after > before or ("proper_superset" in off and after >= before)):
+            return False
+        return not ss_conditions(new)
+    if old["mode"] != "offer" and "already_require" not in off:
+        return False
+    hybrids = [g for g in old["groups"] if GROUPS[g] == "hybrid"]
+    if new["mode"] != "require":
+        return False
+    if "group_order" in off:
+        return sorted(new["groups"]) == sorted(hybrids)
+    return bool(new["groups"] == hybrids)
+
+
+def decide_update(ctx: Ctx, inp: dict[str, Any], off: frozenset[str]) -> Outcome:
+    spec = ctx.contract.update
+    raw = update_inputs(ctx, inp)
+    if len(raw) > MAX_UPDATE and "size_cap" not in off:
+        return Outcome("malformed_policy_update", aspects=frozenset({"oversize"}))
+    obj, aspects = update_aspects(raw, spec)
+    switched = {"oversize": "size_cap", "non_canonical": "canonical", "order": "list_order",
+                "extra_field": "fields"}
+    live = {a for a in aspects if switched.get(a) not in off}
+    if obj is None or live:
+        return Outcome("malformed_policy_update", aspects=aspects, obj=obj)
+    target, kept = obj[spec.target], inp["kept"]
+    if (target not in inp[spec.known] or target not in kept
+            or (target in inp[spec.excluded] and "exclusion" not in off)):
+        return Outcome(spec.unknown_reason, aspects=aspects, obj=obj)
+    unsigned = {k: v for k, v in obj.items() if k != "signatures"}
+    message = spec.schema.encode("ascii") + b"\0" + canonical(unsigned)
+    keys = {a: b64e(m.public) for a, m in ctx.keysets[inp["authority"]].items()}
+    if "signature_step" in off:
+        out = Outcome(None, suite=None)
+    else:
+        out = decide_verify(ctx, inp["update_policy"], inp["held_key_sets"], message, obj["signatures"], keys, off)
+    out.obj, out.message, out.aspects = obj, message, aspects
+    if out.reason:
+        out.stage = "signature"
+        return out
+    old = kept[target]
+    if obj["generation"] != old["generation"] + 1 and "stale" not in off:
+        return Outcome("stale_policy_generation", obj=obj, message=message)
+    new = {"generation": obj["generation"], **{f: obj[f] for f in spec.policy_fields}}
+    if not strengthens(spec, old, new, off):
+        return Outcome(spec.weak_reason, obj=obj, message=message)
+    return Outcome(None, obj=obj, message=message, suite=out.suite, new_policy=new)
+
+
+# ---------------------------------------------------------------- dispatch, coverage
+
+def decide(ctx: Ctx, kind: str, inp: dict[str, Any], off: frozenset[str] = frozenset()) -> Outcome:
+    if kind == "verify":
+        need_policy(inp["policy"], False, "policy")
+        held = ctx.held(inp["held_key_sets"])
+        message = b64(inp["message_b64"])
+        if message is None or not isinstance(inp["component_keys"], dict):
+            raise Failure("input: message_b64 is not canonical base64, or component_keys not an object")
+        return decide_verify(ctx, inp["policy"], held, message, inp["signature_set"], inp["component_keys"], off)
+    if kind == "load_policy":
+        return decide_load(ctx, inp, off)
+    if kind == "activate_release":
+        return decide_activate(inp, off)
+    return decide_update(ctx, inp, off)
+
+
+def provenance(ctx: Ctx, out: Outcome) -> set[str]:
+    """Where each failing component's signature verifies instead: which suite, message, key set."""
+    tags: set[str] = set()
+    assert out.comps is not None and out.valid is not None and out.selected is not None
+    assert out.suite is not None and out.message is not None
+    present = set(out.suite.split(","))
+    for (alg, sig), ok in zip(out.comps, out.valid):
+        if ok:
+            continue
+        key = out.selected[alg]
+        for suite in SUITES:
+            ids = set(suite.split(","))
+            if alg in ids and suite != out.suite and verify_sig(alg, key, sig, signing_input(suite, out.message)):
+                tags.add("other_suite")
+                tags.add("strip" if ids > present else "add" if ids < present else "")
+        if any(m != out.message and verify_sig(alg, key, sig, signing_input(out.suite, m)) for m in ctx.messages):
+            tags.add("other_message")
+        for ks, members in ctx.keysets.items():
+            if alg in members and members[alg].public != key and verify_sig(
+                    alg, members[alg].public, sig, signing_input(out.suite, out.message)):
+                tags.add("other_key_set")
+                tags.add(f"signed_by:{ks}")
+    tags.discard("")
+    return tags
+
+
+def signers(ctx: Ctx, sset: object, message: bytes) -> set[str]:
+    """Key sets any component of a well-formed set verifies under, over its own signing input."""
+    if well_formed(sset, frozenset())[0]:
+        return set()
+    assert isinstance(sset, list)
+    suite = ",".join(s.partition(":")[0] for s in sset)
+    found = set()
+    for s in sset:
+        alg, _, text = s.partition(":")
+        sig = base64.b64decode(text)
+        for ks, members in ctx.keysets.items():
+            if alg in members and verify_sig(alg, members[alg].public, sig, signing_input(suite, message)):
+                found.add(ks)
+    return found
+
+
+def migration_step(policy: dict[str, Any], ids: list[str]) -> str | None:
+    acc, req, present = set(policy["accepted"]), set(policy["required"]), set(ids)
+    for m in MLDSA:
+        pair = {ED, m}
+        if acc == pair and req == {ED} and present in ({ED}, pair):
+            return "S1" if present == {ED} else "S2"
+        if acc == req == present == pair:
+            return "S3"
+        if acc == req == present == {m}:
+            return "S4"
+    return None
+
+
+def verify_tags(ctx: Ctx, inp: dict[str, Any], out: Outcome) -> set[str]:
+    tags: set[str] = set()
+    sset = inp["signature_set"]
+    if out.rule:
+        tags.add(f"rule{out.rule}")
+        if out.rule == 3 and out.index is not None:
+            tags.add("rule3_pad_bits" if pad_bits_only(sset[out.index].partition(":")[2]) else "rule3_noncanonical")
+        if out.index is not None and any(isinstance(s, str) and string_rule(s, frozenset())
+                                         for s in sset[:out.index]):
+            tags.add("two_rules")
+    if out.reason in ("algorithm_not_accepted", "missing_required_component", "unknown_signer", "mixed_key_set"):
+        tags.add(out.reason)
+    if out.reason == "bad_signature":
+        tags |= {t for t in provenance(ctx, out) if not t.startswith("signed_by:")}
+        if out.valid and any(out.valid):
+            tags.add("compensated")
+    if out.reason is None and out.comps is not None:
+        step = migration_step(inp["policy"], [a for a, _ in out.comps])
+        if step:
+            tags.add(step)
+    return tags
+
+
+def update_tags(ctx: Ctx, inp: dict[str, Any], out: Outcome) -> set[str]:
+    spec, transport = ctx.contract.update, ctx.contract.transport
+    tags: set[str] = set()
+    obj = out.obj
+
+    def alone(guard: str) -> bool:
+        """The case is accepted once only this guard is switched off: its condition is the only defect.
+
+        Run outside the modelled verifier path, so an oversize fixture is parsed only here."""
+        try:
+            return decide(ctx, "apply_update", inp, frozenset({guard})).reason is None
+        except Failure:
+            return False
+
+    if out.reason == "malformed_policy_update":
+        tags.add("malformed")
+        for aspect, guard in (("oversize", "size_cap"), ("non_canonical", "canonical"), ("extra_field", "fields")):
+            if aspect in out.aspects and alone(guard):
+                tags.add(aspect)
+        return tags
+    assert obj is not None
+    target = obj[spec.target]
+    if out.reason == spec.unknown_reason:
+        tags.add("unknown_target")
+        if target in inp[spec.known] and target in inp["kept"] and target in inp[spec.excluded] \
+                and alone("exclusion"):
+            tags.add("excluded")
+        return tags
+    old = inp["kept"][target]
+    if out.reason in VERIFY_REASONS:
+        if alone("signature_step"):
+            tags.add(f"sig_{out.reason}")
+            if signers(ctx, obj["signatures"], out.message or b"") - {inp["authority"]}:
+                tags.add("outside_authority")
+    elif out.reason == "stale_policy_generation":
+        tags.add("stale")
+        if alone("stale"):
+            tags.add("replay" if obj["generation"] <= old["generation"] else "ahead")
+    elif out.reason == spec.weak_reason:
+        tags.add("weak")
+        if transport:
+            tags |= transport_weak_tags(old, obj)
+        elif set(obj["accepted"]) < set(old["accepted"]):
+            tags.add("accepted_removal")
+        elif obj["accepted"] == old["accepted"] and set(obj["required"]) <= set(old["required"]):
+            tags.add("adds_nothing")
+    elif out.reason is None:
+        if obj["generation"] == MAX_GENERATION:
+            tags.add("last_legal")
+        if transport:
+            tags.add("accepted_require")
+        else:
+            required = set(inp["update_policy"]["required"])
+            if required == {ED}:
+                tags.add("require_S1")
+            elif len(required) == 2 and ED in required:
+                tags.add("require_S2")
+    return tags
+
+
+def transport_weak_tags(old: dict[str, Any], obj: dict[str, Any]) -> set[str]:
+    tags: set[str] = set()
+    groups, hybrids = obj["groups"], [g for g in old["groups"] if GROUPS[g] == "hybrid"]
+    if old["mode"] == "require":
+        tags.add("already_require")
+        return tags
+    if obj["mode"] != "require":
+        return tags
+    if any(g not in old["groups"] for g in groups):
+        tags.add("added")
+    if any(g not in groups for g in hybrids):
+        tags.add("removed")
+    if ({"X25519MLKEM768", "SecP384r1MLKEM1024"} <= set(old["groups"])
+            and groups == [g for g in hybrids if g != "SecP384r1MLKEM1024"]):
+        tags.add("secp384_removal")
+    if sorted(groups) == sorted(hybrids) and groups != hybrids:
+        tags.add("reordered")
+    return tags
+
+
+def case_tags(ctx: Ctx, kind: str, inp: dict[str, Any], out: Outcome) -> set[str]:
+    if kind == "verify":
+        return verify_tags(ctx, inp, out)
+    if kind == "load_policy":
+        tags = set(out.causes) if len(out.causes) == 1 else set()
+        return tags | ({"invalid_policy"} if out.reason == "invalid_policy" else set())
+    if kind == "activate_release":
+        tags = set(out.causes) if out.reason is None or len(out.causes) == 1 else set()
+        return tags | ({"accepted"} if out.reason is None else set())
+    return update_tags(ctx, inp, out)
+
+
+# ---------------------------------------------------------------- the check
+
+def want(kind: str, out: Outcome) -> dict[str, Any]:
+    if out.reason:
+        return {"result": "refuse", "reason": out.reason}
+    result: dict[str, Any] = {"result": "accept"}
+    if kind == "apply_update":
+        result["new_policy"] = out.new_policy
+    return result
+
+
+def expected_shape(contract: Contract, kind: str, expected: object) -> str | None:
+    if not isinstance(expected, dict):
+        return "expected is not an object"
+    if expected.get("result") == "accept":
+        keys = {"result", "new_policy"} if kind == "apply_update" else {"result"}
+        return None if set(expected) == keys else f"accepted expected has fields {sorted(expected)}"
+    if expected.get("result") == "refuse" and set(expected) == {"result", "reason"}:
+        ok = expected["reason"] in contract.reasons[kind]
+        return None if ok else f"reason {expected['reason']!r} is not one {kind} reports"
+    return "expected is neither an accept nor a refuse"
+
+
+def load_corpus(contract: Contract, corpus: object, errors: list[str]) -> tuple[Ctx | None, list[dict[str, Any]]]:
+    if not isinstance(corpus, dict) or set(corpus) != {"contract", "key_sets", "cases"}:
+        errors.append("top level fields are not exactly contract, key_sets, cases")
+        return None, []
+    if corpus["contract"] != contract.name:
+        errors.append(f"contract is {corpus['contract']!r}, not {contract.name!r}")
+    ctx = Ctx(contract, load_key_sets(corpus["key_sets"], errors))
+    cases = corpus["cases"]
+    if not isinstance(cases, list) or not cases:
+        errors.append("cases is not a non-empty list")
+        return ctx, []
+    good, ids = [], set()
+    for n, case in enumerate(cases):
+        if not isinstance(case, dict) or set(case) != {"id", "kind", "description", "input", "expected"}:
+            errors.append(f"case #{n}: fields are not exactly id, kind, description, input, expected")
+            continue
+        cid, kind = case["id"], case["kind"]
+        problem = None
+        if not isinstance(cid, str) or not cid or cid in ids:
+            problem = "id is missing or repeated"
+        elif kind not in contract.inputs:
+            problem = f"kind {kind!r} is not one this corpus defines"
+        elif not isinstance(case["description"], str) or not case["description"].strip():
+            problem = "description is empty"
+        elif not isinstance(case["input"], dict) or set(case["input"]) != contract.inputs[kind]:
+            problem = f"input fields are not exactly {sorted(contract.inputs[kind])}"
+        else:
+            problem = expected_shape(contract, kind, case["expected"])
+        if problem:
+            errors.append(f"case {cid if isinstance(cid, str) else '#' + str(n)}: {problem}")
+            continue
+        ids.add(cid)
+        good.append(case)
+    for case in good:
+        if case["kind"] == "verify":
+            message = b64(case["input"]["message_b64"])
+            if message is not None:
+                ctx.messages.append(message)
+    return ctx, good
+
+
+def check_case(ctx: Ctx, case: dict[str, Any], off: frozenset[str], errors: list[str]) -> set[str]:
+    cid, kind = case["id"], case["kind"]
+    try:
+        out = decide(ctx, kind, case["input"], off)
+    except Failure as exc:
+        errors.append(f"case {cid}: {exc}")
+        return set()
+    except Exception as exc:  # noqa: BLE001 - a crash is a disagreement, reported with its case
+        errors.append(f"case {cid}: the rules could not decide the case ({type(exc).__name__}: {exc})")
+        return set()
+    wanted = want(kind, out)
+    if case["expected"] != wanted:
+        errors.append(f"case {cid}: corpus says {json.dumps(case['expected'], sort_keys=True)}, "
+                      f"rules say {json.dumps(wanted, sort_keys=True)}")
+    if off:
+        return set()
+    try:
+        return {f"{kind}:{t}" for t in case_tags(ctx, kind, case["input"], out)}
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"case {cid}: coverage could not be classified ({type(exc).__name__}: {exc})")
+        return set()
+
+
+def check(contract: Contract, corpus: object, off: frozenset[str] = frozenset()) -> list[str]:
+    errors: list[str] = []
+    ctx, cases = load_corpus(contract, corpus, errors)
+    if ctx is None:
+        return errors
+    covered: set[str] = set()
+    for case in cases:
+        covered |= check_case(ctx, case, off, errors)
+    if not off:
+        for kind, items in contract.coverage.items():
+            for item in items:
+                if f"{kind}:{item}" not in covered:
+                    errors.append(f"coverage: no {kind} case covers {item}")
+    return errors
+
+
+# ---------------------------------------------------------------- mutations
+
+MODEL_FLAGS = {
+    SS.name: {
+        "required": ("rule1", "rule2", "rule3", "rule4", "rule5", "rule6", "per_string", "signer",
+                     "suite_binding", "size_cap", "canonical", "exclusion", "stale", "proper_superset",
+                     "activate_omitted", "activate_same_generation", "activate_predates",
+                     "load_empty_required", "load_not_subset", "load_unknown_identifier",
+                     "load_duplicate", "load_both_mldsa", "load_no_room", "shared_key"),
+        "informational": ("required_first", "optional_components", "list_order", "accepted_fixed"),
+    },
+    TS.name: {
+        "required": ("size_cap", "exclusion", "stale", "already_require", "group_order",
+                     "load_ceiling", "load_offer_headroom"),
+        "informational": ("canonical", "load_no_hybrid", "load_offer_without_classical",
+                          "load_require_with_classical", "load_duplicate", "load_unknown_group",
+                          "load_bad_mode", "suite_binding", "signer"),
+    },
+}
+
+
+def flip_bit(text: str, alg: str) -> str:
+    raw = bytearray(base64.b64decode(text))
+    raw[len(raw) // 2] ^= 0x01
+    return f"{alg}:{b64e(bytes(raw))}"
+
+
+def foreign_key(ctx: Ctx, alg: str) -> str:
+    for n in range(256):
+        public = derive(alg, bytes([n ^ 0xA5]) * 32)
+        if all(alg not in m or m[alg].public != public for m in ctx.keysets.values()):
+            return b64e(public)
+    raise Failure("no foreign key found")
+
+
+def verify_mutants(ctx: Ctx, inp: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    out: list[tuple[str, dict[str, Any], str]] = []
+    sset, req = inp["signature_set"], set(inp["policy"]["required"])
+    ids = [s.partition(":")[0] for s in sset]
+
+    def mutant(label: str, reason: str, edit: Callable[[dict[str, Any]], None]) -> None:
+        m = copy.deepcopy(inp)
+        edit(m)
+        out.append((label, m, reason))
+
+    mutant("signature bit flipped", "bad_signature",
+           lambda m: m["signature_set"].__setitem__(0, flip_bit(sset[0].partition(":")[2], ids[0])))
+    message = base64.b64decode(inp["message_b64"])
+    altered = bytes([message[0] ^ 1]) + message[1:] if message else b"\x00"
+    mutant("one message byte altered", "bad_signature", lambda m: m.__setitem__("message_b64", b64e(altered)))
+    mutant("identifier unknown", "unknown_algorithm",
+           lambda m: m["signature_set"].__setitem__(0, "ed448:" + sset[0].partition(":")[2]))
+    mutant("component keys of a foreign key set", "unknown_signer",
+           lambda m: m["component_keys"].__setitem__(ids[0], foreign_key(ctx, ids[0])))
+    if ids[0] == ED:
+        text = sset[0].partition(":")[2]
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        padded = text[:-3] + alphabet[alphabet.index(text[-3]) ^ 1] + "=="
+        if pad_bits_only(padded):
+            mutant("non-zero pad bits", "malformed_signature_set",
+                   lambda m: m["signature_set"].__setitem__(0, f"{ED}:{padded}"))
+    if len(sset) >= 2:
+        mutant("suite order swapped", "malformed_signature_set", lambda m: m["signature_set"].reverse())
+        mutant("component stripped", "missing_required_component" if ids[-1] in req else "bad_signature",
+               lambda m: m["signature_set"].pop())
+        mutant("component duplicated", "malformed_signature_set", lambda m: m["signature_set"].append(sset[-1]))
+    missing = [a for a in inp["policy"]["accepted"] if a not in ids]
+    if missing:
+        mutant("policy requires an absent identifier", "missing_required_component",
+               lambda m: m["policy"].__setitem__("required", sorted(req | {missing[0]}, key=REGISTRY.index)))
+    acc_left = [a for a in inp["policy"]["accepted"] if a != ids[-1]]
+    req_left = [a for a in inp["policy"]["required"] if a != ids[-1]]
+    if acc_left and req_left:
+        mutant("policy no longer accepts a present identifier", "algorithm_not_accepted",
+               lambda m: m.__setitem__("policy", {"generation": inp["policy"]["generation"],
+                                                  "accepted": acc_left, "required": req_left}))
+    return out
+
+
+def resign(ctx: Ctx, inp: dict[str, Any], obj: dict[str, Any], ids: list[str]) -> str:
+    spec = ctx.contract.update
+    unsigned = {k: v for k, v in obj.items() if k != "signatures"}
+    data = signing_input(",".join(ids), spec.schema.encode("ascii") + b"\0" + canonical(unsigned))
+    members = ctx.keysets[inp["authority"]]
+    return b64e(canonical({**unsigned, "signatures": [f"{a}:{b64e(sign(a, members[a].seed, data))}" for a in ids]}))
+
+
+def update_mutants(ctx: Ctx, inp: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    spec = ctx.contract.update
+    raw = base64.b64decode(inp["update_b64"])
+    obj = json.loads(raw)
+    target = obj[spec.target]
+    old = inp["kept"][target]
+    ids = [s.partition(":")[0] for s in obj["signatures"]]
+    out: list[tuple[str, dict[str, Any], str]] = []
+
+    def signed(label: str, reason: str, **fields: Any) -> None:
+        m = copy.deepcopy(inp)
+        m["update_b64"] = resign(ctx, inp, {**obj, **fields}, ids)
+        out.append((label, m, reason))
+
+    def unsigned(label: str, reason: str, new_raw: bytes, edit: Callable[[dict[str, Any]], None] | None = None) -> None:
+        m = copy.deepcopy(inp)
+        m["update_b64"] = b64e(new_raw)
+        if edit:
+            edit(m)
+        out.append((label, m, reason))
+
+    past_ceiling = obj["generation"] + 1 > MAX_GENERATION
+    signed("generation two ahead, re-signed",
+           "malformed_policy_update" if past_ceiling else "stale_policy_generation", generation=obj["generation"] + 1)
+    signed("generation replayed, re-signed", "stale_policy_generation", generation=old["generation"])
+    unsigned("generation bumped, not re-signed", "malformed_policy_update" if past_ceiling else "bad_signature",
+             canonical({**obj, "generation": obj["generation"] + 1}))
+    sigs = list(obj["signatures"])
+    sigs[0] = flip_bit(sigs[0].partition(":")[2], ids[0])
+    unsigned("signature bit flipped", "bad_signature", canonical({**obj, "signatures": sigs}))
+    unsigned("trailing whitespace", "malformed_policy_update", raw + b" ")
+    signed("extra field, re-signed", "malformed_policy_update", extra=1)
+    unsigned("target excluded", spec.unknown_reason, raw, lambda m: m[spec.excluded].append(target))
+    big = "p" * (MAX_UPDATE + 1)
+
+    def oversize(m: dict[str, Any]) -> None:
+        m["kept"][big] = old
+        m[spec.known].append(big)
+        m["update_b64"] = resign(ctx, inp, {**obj, spec.target: big}, ids)
+
+    unsigned("over 32,768 bytes, otherwise acceptable", "malformed_policy_update", raw, oversize)
+    if len(ids) >= 2:
+        unsigned("signature order swapped", "malformed_signature_set",
+                 canonical({**obj, "signatures": list(reversed(obj["signatures"]))}))
+        stripped = "missing_required_component" if ids[-1] in inp["update_policy"]["required"] else "bad_signature"
+        unsigned("signature component stripped", stripped, canonical({**obj, "signatures": obj["signatures"][:-1]}))
+    if spec is SS_UPDATE:
+        signed("required unchanged, re-signed", spec.weak_reason, required=old["required"])
+        dropped = [a for a in obj["accepted"] if a not in old["required"]]
+        if dropped:
+            signed("accepted narrowed, re-signed", spec.weak_reason,
+                   accepted=[a for a in obj["accepted"] if a != dropped[-1]],
+                   required=[a for a in obj["required"] if a != dropped[-1]])
+    else:
+        signed("mode left at offer, re-signed", spec.weak_reason, mode="offer", groups=old["groups"])
+        if len(obj["groups"]) >= 2:
+            signed("groups reordered, re-signed", spec.weak_reason, groups=list(reversed(obj["groups"])))
+        classical = [g for g in old["groups"] if GROUPS[g] == "classical"]
+        if classical:
+            signed("a classical group kept, re-signed", spec.weak_reason, groups=obj["groups"] + classical[:1])
+    return out
+
+
+def activate_mutants(inp: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    out: list[tuple[str, dict[str, Any], str]] = []
+    if not inp["kept"]:
+        return out
+    purpose, old = next(iter(inp["kept"].items()))
+    m = copy.deepcopy(inp)
+    m["release"]["implements_contract"] = False
+    out.append(("release predates the contract", m, "release_predates_contract"))
+    m = copy.deepcopy(inp)
+    m["release"]["policies"].pop(purpose, None)
+    out.append(("kept purpose omitted", m, "release_policy_rollback"))
+    if old["generation"] > 0:
+        m = copy.deepcopy(inp)
+        m["release"]["policies"][purpose] = {**old, "generation": old["generation"] - 1}
+        out.append(("generation one lower", m, "release_policy_rollback"))
+    other = list(old["accepted"]) if old["required"] != old["accepted"] else None
+    if other is None and len(old["required"]) >= 2:
+        other = old["required"][:1]
+    if other is not None:
+        m = copy.deepcopy(inp)
+        m["release"]["policies"][purpose] = {**old, "required": other}
+        out.append(("same generation, other required", m, "release_policy_rollback"))
+    return out
+
+
+def load_mutants(ctx: Ctx, inp: dict[str, Any]) -> list[tuple[str, dict[str, Any], str]]:
+    p = inp["policy"]
+    out: list[tuple[str, dict[str, Any], str]] = []
+    if ctx.contract.transport:
+        hybrids = [g for g in p["groups"] if GROUPS[g] == "hybrid"]
+        classical = [g for g in p["groups"] if GROUPS[g] == "classical"]
+        edits = [("no hybrid group", {"groups": classical or ["x25519"], "mode": "offer"}),
+                 ("group listed twice", {"groups": p["groups"] + p["groups"][:1]}),
+                 ("unknown group", {"groups": p["groups"] + ["ffdhe2048"]}),
+                 ("require with a classical group", {"mode": "require", "groups": hybrids + ["x25519"]}),
+                 ("offer without a classical group", {"mode": "offer", "groups": hybrids}),
+                 ("generation above the ceiling", {"mode": "require", "groups": hybrids,
+                                                   "generation": MAX_GENERATION + 1}),
+                 ("offer with no room for its Require", {"mode": "offer", "generation": MAX_GENERATION,
+                                                         "groups": hybrids + (classical or ["x25519"])})]
+    else:
+        edits = [("empty required", {"required": []}),
+                 ("both ML-DSA sets accepted", {"accepted": [ED, "ml-dsa-65", "ml-dsa-87"]}),
+                 ("identifier listed twice", {"accepted": p["accepted"] + p["accepted"][:1]}),
+                 ("unknown identifier", {"accepted": p["accepted"] + ["ed448"]}),
+                 ("required outside accepted", {"required": p["required"] + ["ed448"]}),
+                 ("generation with no room left",
+                  {"generation": MAX_GENERATION - len(set(p["accepted"]) - set(p["required"])) + 1})]
+    for label, edit in edits:
+        m = copy.deepcopy(inp)
+        m["policy"] = {**p, **edit}
+        out.append((label, m, "invalid_policy"))
+    return out
+
+
+def mutations(contract: Contract, corpus: dict[str, Any]) -> tuple[int, int]:
+    killed = total = 0
+    errors: list[str] = []
+    ctx, cases = load_corpus(contract, corpus, errors)
+    assert ctx is not None
+
+    def expect(label: str, reason: str, run: Callable[[], str | None]) -> None:
+        nonlocal killed, total
+        total += 1
+        try:
+            got = run()
+        except Exception as exc:  # noqa: BLE001
+            got = f"error {type(exc).__name__}: {exc}"
+        if got == reason:
+            killed += 1
+        else:
+            print(f"  SURVIVED {contract.name}: {label}: predicted {reason}, rules say {got}", file=sys.stderr)
+
+    per_kind: dict[str, int] = {}
+    for case in cases:
+        kind, inp = case["kind"], case["input"]
+        if case["expected"].get("result") != "accept" or per_kind.get(kind, 0) >= 4:
+            continue
+        per_kind[kind] = per_kind.get(kind, 0) + 1
+        if kind == "verify":
+            mutants = verify_mutants(ctx, inp)
+        elif kind == "apply_update":
+            mutants = update_mutants(ctx, inp)
+        elif kind == "activate_release":
+            mutants = activate_mutants(inp)
+        else:
+            mutants = load_mutants(ctx, inp)
+        for label, mutated, reason in mutants:
+            expect(f"{case['id']}: {label}", reason,
+                   lambda kind=kind, mutated=mutated: decide(ctx, kind, mutated).reason)
+        if kind == "load_policy" and not contract.transport:
+            twin = f"{inp['held_key_sets'][0]}~shared"
+            ctx.keysets[twin] = dict(ctx.keysets[inp["held_key_sets"][0]])
+            mutated = {**inp, "held_key_sets": inp["held_key_sets"] + [twin]}
+            expect(f"{case['id']}: a held key set repeated under another id", "shared_key",
+                   lambda mutated=mutated: decide(ctx, "load_policy", mutated).reason)
+            del ctx.keysets[twin]
+
+    for case in cases:
+        for corrupt in corruptions(contract, case):
+            bad = {**case, "expected": corrupt}
+            found: list[str] = []
+            check_case(ctx, bad, frozenset({"__no_coverage__"}), found)
+            expect(f"{case['id']}: expected corrupted to {json.dumps(corrupt)}", "disagreement",
+                   lambda found=found: "disagreement" if any("corpus says" in e for e in found) else None)
+
+    for flag in MODEL_FLAGS[contract.name]["required"]:
+        expect(f"model with {flag} switched off", "disagreement",
+               lambda flag=flag: "disagreement" if check(contract, corpus, frozenset({flag})) else None)
+    for flag in MODEL_FLAGS[contract.name]["informational"]:
+        if not check(contract, corpus, frozenset({flag})):
+            print(f"  note {contract.name}: no case distinguishes the model with {flag} switched off")
+    return killed, total
+
+
+def corruptions(contract: Contract, case: dict[str, Any]) -> list[dict[str, Any]]:
+    expected, reasons = case["expected"], contract.reasons[case["kind"]]
+    if expected["result"] == "accept":
+        out = [{"result": "refuse", "reason": reasons[0]}]
+        if "new_policy" in expected:
+            policy = dict(expected["new_policy"])
+            policy["generation"] += 1
+            out.append({"result": "accept", "new_policy": policy})
+        return out
+    accept: dict[str, Any] = {"result": "accept"}
+    if case["kind"] == "apply_update":
+        accept["new_policy"] = None
+    return [accept] + [{"result": "refuse", "reason": r} for r in reasons[:2] if r != expected["reason"]][:1]
+
+
+# ---------------------------------------------------------------- instrumented self-test
+
+def size_guard_self_test() -> int:
+    """Instrument the parser and the verifier: an update over 32,768 bytes reaches neither.
+
+    A 32,768-byte update, and a small one, must reach both, so the instrumentation is live."""
+    module = sys.modules[__name__]
+    real_parse, real_verify = module.strict_json, module.verify_sig
+    calls = {"parse": 0, "verify": 0}
+
+    def parse(raw: bytes) -> Any:
+        calls["parse"] += 1
+        return real_parse(raw)
+
+    def verify(alg: str, public: bytes | None, sig: bytes, data: bytes) -> bool:
+        calls["verify"] += 1
+        return real_verify(alg, public, sig, data)
+
+    failures = []
+    module.strict_json, module.verify_sig = parse, verify  # type: ignore[attr-defined]
+    try:
+        for contract in (SS, TS):
+            sizes = {}
+            for extra in (0, None, 1):
+                inp, ctx, size = guard_fixture(contract, extra)
+                sizes[extra] = size
+                calls.update(parse=0, verify=0)
+                reason = decide(ctx, "apply_update", inp).reason
+                oversize = size > MAX_UPDATE
+                ok = (reason == "malformed_policy_update" and calls == {"parse": 0, "verify": 0}) if oversize \
+                    else (reason is None and calls["parse"] > 0 and calls["verify"] > 0)
+                if not ok:
+                    failures.append(f"{contract.name}: {size} bytes: reason {reason}, calls {calls}")
+            if sorted(sizes.values()) != [sizes[0], MAX_UPDATE, MAX_UPDATE + 1]:
+                failures.append(f"{contract.name}: fixture sizes {sizes} miss the boundary")
+    finally:
+        module.strict_json, module.verify_sig = real_parse, real_verify  # type: ignore[attr-defined]
+    for failure in failures:
+        print(f"size-guard self-test: {failure}", file=sys.stderr)
+    if not failures:
+        print("size-guard self-test: no parse or verification above 32,768 bytes; both reached at and below it")
+    return 1 if failures else 0
+
+
+def guard_fixture(contract: Contract, extra: int | None) -> tuple[dict[str, Any], Ctx, int]:
+    """An otherwise acceptable update; extra None pads it to exactly 32,768 bytes, 1 to one more."""
+    seeds = {ED: b"\x11" * 32, "ml-dsa-87": b"\x12" * 32}
+    ctx = Ctx(contract, {"auth": {a: Member(derive(a, sd), sd) for a, sd in seeds.items()}})
+    spec = contract.update
+
+    def build(name: str) -> dict[str, Any]:
+        if contract.transport:
+            old = {"generation": 1, "mode": "offer", "groups": ["X25519MLKEM768", "x25519"]}
+            fields: dict[str, Any] = {"mode": "require", "groups": ["X25519MLKEM768"]}
+        else:
+            old = {"generation": 1, "accepted": [ED, "ml-dsa-87"], "required": [ED]}
+            fields = {"accepted": [ED, "ml-dsa-87"], "required": [ED, "ml-dsa-87"]}
+        inp = {spec.known: [name], spec.excluded: [], "kept": {name: old},
+               "update_policy": {"generation": 0, "accepted": [ED, "ml-dsa-87"], "required": [ED, "ml-dsa-87"]},
+               "authority": "auth", "held_key_sets": ["auth"]}
+        obj = {"schema": spec.schema, spec.target: name, "generation": 2, **fields}
+        inp["update_b64"] = resign(ctx, inp, obj, [ED, "ml-dsa-87"])
+        return inp
+
+    def size(inp: dict[str, Any]) -> int:
+        return len(base64.b64decode(inp["update_b64"]))
+
+    base = size(build("t"))
+    length = 1 if extra == 0 else MAX_UPDATE - base + 1 + (extra or 0)
+    inp = build("t" * length)
+    return inp, ctx, size(inp)
+
+
+# ---------------------------------------------------------------- main
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("--self-test", action="store_true",
+                        help="only run the instrumented size-guard test; reads no corpus")
+    parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
+    args = parser.parse_args()
+    if args.self_test:
+        return size_guard_self_test()
+    status = 0
+    corpora = {}
+    for contract in (SS, TS):
+        path = args.root / contract.path
+        try:
+            corpus = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"{contract.name}: cannot read {path}: {exc}", file=sys.stderr)
+            status = 1
+            continue
+        corpora[contract.name] = (contract, corpus)
+        errors = check(contract, corpus)
+        for error in errors:
+            print(f"{contract.name}: {error}", file=sys.stderr)
+        if errors:
+            status = 1
+        else:
+            print(f"{contract.name}: {len(corpus['cases'])} cases agree with the contract, coverage complete")
+    if args.mutations and status == 0:
+        status = size_guard_self_test()
+        for contract, corpus in corpora.values():
+            killed, total = mutations(contract, corpus)
+            print(f"{contract.name}: mutations: {killed} of {total} refused as predicted")
+            if killed != total:
+                status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

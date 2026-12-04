@@ -543,6 +543,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | cli-commands | v2 | `draft` | `amendable` | — |
 | commissioned-safety-binding | v1 | `draft` | `frozen` | shipment, runtime `5d14895`, 2026-09-07; audit complete |
 | commissioned-safety-binding | v2 | `draft` | `frozen` | shipment, runtime `332754b`, 2026-09-23; audit complete |
+| data-at-rest | v1 | `draft` | `amendable` | — |
 | device-configuration | v1 | `draft` | `amendable` | — |
 | device-policy | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | device-policy | v2 | `draft` | `frozen` | shipment, runtime `ee242ed`, 2026-07-24; audit complete |
@@ -606,6 +607,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | schema-descriptor | v2 | `draft` | `amendable` | — |
 | sensor-configuration | v1 | `draft` | `frozen` | shipment, runtime `c90f94d`, 2026-08-29; audit complete |
 | sensor-configuration | v2 | `draft` | `amendable` | — |
+| signature-suite | v1 | `draft` | `amendable` | — |
 | signing | v1 | `draft` | `frozen` | shipment, runtime `1411814`, 2026-06-12; audit complete |
 | signing | v2 | `draft` | `amendable` | — |
 | skill-hook-isolation | v1 | `draft` | `amendable` | — |
@@ -616,6 +618,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | tier-c-approval | v1 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
 | tier-c-approval | v2 | `draft` | `amendable` | — |
 | tier-c-approvers | v1 | `draft` | `amendable` | — |
+| transport-security | v1 | `draft` | `amendable` | — |
 
 ## Deprecation
 
