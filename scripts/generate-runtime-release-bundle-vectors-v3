@@ -1,0 +1,632 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the runtime-release-bundle/v3 corpus.
+
+Every case is built by construction with its expected verdict declared here;
+scripts/check-runtime-release-bundle-vectors-v3 recomputes each verdict from
+the contract and shares no code with this script.
+
+ML-DSA comes from dilithium-py (a pure-Python FIPS 204 implementation, pinned
+in scripts/vector-generate-requirements.txt) in its deterministic variant, and
+Ed25519 from the RFC 8032 reference arithmetic below, so the output is
+reproducible byte for byte. The checker verifies with OpenSSL through
+pyca/cryptography, so two separate ML-DSA implementations must agree.
+
+    generate-runtime-release-bundle-vectors-v3          write the corpus
+    generate-runtime-release-bundle-vectors-v3 --check  fail unless the
+                                                        committed file is
+                                                        exactly what this
+                                                        script writes
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+CORPUS_PATH = ROOT / "runtime-release-bundle" / "vectors-v3.json"
+
+REGISTRY_ORDER = ["ed25519", "ml-dsa-65", "ml-dsa-87"]
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+ENVELOPE_SCHEMA = "ori.runtime_release_bundle_signature.v2"
+V2_ENVELOPE_SCHEMA = "ori.runtime_release_bundle_signature.v1"
+REGISTRY_SCHEMA = "ori.runtime_release_keys.v2"
+PURPOSE = "runtime_release_bundle"
+OTHER_PURPOSE = "example_other_purpose"
+ENVELOPE_LIMIT = 16384
+MAX_SAFE = 2**53 - 1
+
+# --- Ed25519, RFC 8032 section 6 reference arithmetic -----------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _add(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s: int, point: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _recover_x(y: int, sign: int) -> int:
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P)
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P != 0:
+        x = x * _I % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_GY = 4 * pow(5, _P - 2, _P) % _P
+_GX = _recover_x(_GY, 0)
+_G = (_GX, _GY, 1, _GX * _GY % _P)
+
+
+def _compress(point: tuple[int, int, int, int]) -> bytes:
+    zinv = pow(point[2], _P - 2, _P)
+    x, y = point[0] * zinv % _P, point[1] * zinv % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(secret: bytes) -> tuple[int, bytes]:
+    h = _sha512(secret)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(secret: bytes) -> bytes:
+    a, _ = _expand(secret)
+    return _compress(_mul(a, _G))
+
+
+def ed25519_sign(secret: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(secret)
+    public = _compress(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _compress(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    s = (r + k * a) % _L
+    return big_r + int.to_bytes(s, 32, "little")
+
+
+# --- Key material and signing -------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.runtime_release_bundle.vectors.v3\x00" + label.encode()).digest()
+
+
+class KeySet:
+    """One signer's keys, one per identifier, derived from labelled seeds."""
+
+    def __init__(self, label: str, algorithms: list[str]):
+        self.label = label
+        self.members: dict[str, dict[str, bytes]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            if alg == "ed25519":
+                public, private = ed25519_public(s), s
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+            self.members[alg] = {"seed": s, "public": public, "private": private}
+
+    def entry(self) -> dict[str, dict[str, str]]:
+        return {alg: {"seed_hex": m["seed"].hex(), "public_b64": b64(m["public"])} for alg, m in self.members.items()}
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.members[alg]["public"])
+
+    def raw_sign(self, alg: str, data: bytes) -> bytes:
+        private = self.members[alg]["private"]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)
+        return MLDSA[alg].sign(private, data, deterministic=True)
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def ordered(algorithms: list[str]) -> list[str]:
+    return [a for a in REGISTRY_ORDER if a in algorithms]
+
+
+def suite_of(algorithms: list[str]) -> str:
+    return ",".join(ordered(algorithms))
+
+
+def signing_input(suite: str, message: bytes) -> bytes:
+    return SUITE_DOMAIN + b"\x00" + suite.encode("ascii") + b"\x00" + message
+
+
+def message(body: dict[str, object]) -> bytes:
+    unsigned = {k: v for k, v in body.items() if k != "signatures"}
+    return ENVELOPE_SCHEMA.encode("ascii") + b"\x00" + canonical(unsigned)
+
+
+def components(key_set: KeySet, algorithms: list[str], body: dict[str, object], suite: str | None = None) -> list[str]:
+    """Each named component of `key_set` signs the signing input of `suite` (default: the set's own)."""
+    suite = suite if suite is not None else suite_of(algorithms)
+    data = signing_input(suite, message(body))
+    return [f"{alg}:{b64(key_set.raw_sign(alg, data))}" for alg in ordered(algorithms)]
+
+
+def flip_last_byte(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 0x01
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+def policy(generation: int, accepted: list[str], required: list[str]) -> dict[str, object]:
+    return {"generation": generation, "accepted": accepted, "required": required}
+
+
+def accept(**extra: object) -> dict[str, object]:
+    return {"result": "accept", **extra}
+
+
+def refuse(reason: str) -> dict[str, object]:
+    return {"result": "refuse", "reason": reason}
+
+
+def case(cid: str, kind: str, description: str, inp: dict[str, object], expected: dict[str, object]) -> dict[str, object]:
+    return {"id": cid, "kind": kind, "description": description, "input": inp, "expected": expected}
+
+
+# --- The corpus -----------------------------------------------------------------
+
+ED, M65, M87 = "ed25519", "ml-dsa-65", "ml-dsa-87"
+S1 = policy(1, [ED, M87], [ED])
+S3 = policy(2, [ED, M87], [ED, M87])
+ED_ONLY = policy(1, [ED], [ED])
+OTHER = policy(1, [ED], [ED])
+
+ARTIFACT = "ori-runtime-2.6.0-linux-x86_64-python3.12.tar.gz"
+ARTIFACT_SHA256 = "sha256:" + hashlib.sha256(b"ori.runtime_release_bundle.vectors.v3 artifact").hexdigest()
+ARTIFACT_SIZE = 48213760
+TARGET = "linux-x86_64-python3.12"
+
+
+def body(key_id: str, policies: dict[str, object] | None = None, **fields: object) -> dict[str, object]:
+    b: dict[str, object] = {
+        "artifact": ARTIFACT,
+        "artifact_sha256": ARTIFACT_SHA256,
+        "artifact_size": ARTIFACT_SIZE,
+        "key_id": key_id,
+        "runtime_version": "2.6.0",
+        "schema": ENVELOPE_SCHEMA,
+        "signature_policies": policies if policies is not None else {PURPOSE: S1},
+        "target": TARGET,
+    }
+    b.update(fields)
+    return b
+
+
+def envelope(b: dict[str, object], sigs: object, drop: tuple[str, ...] = ()) -> bytes:
+    env = {k: v for k, v in b.items() if k not in drop}
+    env["signatures"] = sigs
+    return canonical(env)
+
+
+def pad_bits(text: str) -> str:
+    """Set the unused low bits of the last base64 character before the padding."""
+    data = text.rstrip("=")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    last = alphabet[alphabet.index(data[-1]) | 1]
+    return data[:-1] + last + "=" * (len(text) - len(data))
+
+
+def pad_to(data: bytes, size: int) -> bytes:
+    """Whitespace after the opening brace: the same JSON, `size` bytes long."""
+    assert data[:1] == b"{" and len(data) <= size
+    return b"{" + b" " * (size - len(data)) + data[1:]
+
+
+def corpus() -> dict[str, object]:
+    r1 = KeySet("R1", [ED])
+    r2 = KeySet("R2", [ED, M87])
+    v = KeySet("V", [ED, M87])
+    x = KeySet("X", [ED, M87])
+    outsider = KeySet("O", [ED, M87])
+    k65 = KeySet("K65", [ED, M65])
+    key_sets = {k.label: k.entry() for k in (r1, r2, v, x, outsider, k65)}
+
+    def reg_entry(ks: KeySet, status: str, keys: dict[str, str] | None = None) -> dict[str, object]:
+        return {
+            "key_id": ks.label,
+            "keys": keys if keys is not None else {alg: ks.public_b64(alg) for alg in ks.members},
+            "purpose": PURPOSE,
+            "status": status,
+        }
+
+    main_entries = [reg_entry(r1, "active"), reg_entry(r2, "active"), reg_entry(v, "verify_only"),
+                    reg_entry(x, "revoked")]
+
+    def registry(entries: list[dict[str, object]], **top: object) -> dict[str, object]:
+        reg: dict[str, object] = {"key_sets": entries, "schema": REGISTRY_SCHEMA}
+        reg.update(top)
+        return reg
+
+    registries: dict[str, str] = {"main": b64(canonical(registry(main_entries)))}
+    cases: list[dict[str, object]] = []
+
+    # --- load -------------------------------------------------------------------
+
+    def load(cid: str, desc: str, reg_bytes: bytes, expected: dict[str, object], pol: dict[str, object] = S1) -> None:
+        if cid == "load-valid":
+            rid = "main"
+            assert b64(reg_bytes) == registries["main"]
+        else:
+            rid = cid
+            registries[rid] = b64(reg_bytes)
+        cases.append(case(cid, "load", desc, {"registry": rid, "policy": pol}, expected))
+
+    def with_entry(i: int, **changes: object) -> list[dict[str, object]]:
+        entries = [dict(e) for e in main_entries]
+        for k, val in changes.items():
+            if val is None:
+                del entries[i][k]
+            else:
+                entries[i][k] = val
+        return entries
+
+    main_bytes = canonical(registry(main_entries))
+    load("load-valid", "The registry of four key sets, one per status and both key shapes, with the S1 policy",
+         main_bytes, accept())
+    load("load-registry-duplicate-field", "The registry object names schema twice",
+         main_bytes.replace(b'"schema"', b'"schema":"' + REGISTRY_SCHEMA.encode() + b'","schema"', 1),
+         refuse("invalid_release_key_registry"))
+    load("load-registry-wrong-schema", "schema is the v2 registry's",
+         canonical(registry(main_entries, schema="ori.runtime_release_keys.v1")), refuse("invalid_release_key_registry"))
+    load("load-registry-unknown-field", "The registry carries an extra top-level field",
+         canonical(registry(main_entries, note="x")), refuse("invalid_release_key_registry"))
+    load("load-entry-missing-status", "An entry has no status",
+         canonical(registry(with_entry(0, status=None))), refuse("invalid_release_key_registry"))
+    load("load-entry-unknown-field", "An entry carries an extra field",
+         canonical(registry(with_entry(0, note="x"))), refuse("invalid_release_key_registry"))
+    load("load-entry-v2-shape", "An entry carries the v2 registry's single public_key_b64 in place of keys",
+         canonical(registry(with_entry(0, keys=None, public_key_b64=r1.public_b64(ED)))),
+         refuse("invalid_release_key_registry"))
+    load("load-duplicate-key-id", "Two entries share a key_id",
+         canonical(registry(with_entry(1, key_id="R1"))), refuse("invalid_release_key_registry"))
+    load("load-wrong-purpose", "An entry's purpose is not runtime_release_bundle",
+         canonical(registry(with_entry(0, purpose="skill_package"))), refuse("invalid_release_key_registry"))
+    load("load-unknown-status", "An entry's status is outside active, verify_only and revoked",
+         canonical(registry(with_entry(0, status="retired"))), refuse("invalid_release_key_registry"))
+    load("load-empty-keys", "An entry's keys is empty",
+         canonical(registry(with_entry(0, keys={}))), refuse("invalid_release_key_registry"))
+    load("load-key-ml-dsa-65", "A key set holds an ml-dsa-65 key, which this purpose never uses",
+         canonical(registry(main_entries + [reg_entry(k65, "active")])), refuse("invalid_release_key_registry"))
+    load("load-key-unknown-identifier", "A key is named by an identifier the suite does not define",
+         canonical(registry(with_entry(0, keys={ED: r1.public_b64(ED), "ed448": r1.public_b64(ED)}))),
+         refuse("invalid_release_key_registry"))
+    load("load-ed25519-small-order", "An Ed25519 key is the identity point, of small order, which key admission refuses",
+         canonical(registry(with_entry(0, keys={ED: b64(b"\x01" + b"\x00" * 31)}))),
+         refuse("invalid_release_key_registry"))
+    load("load-ed25519-unpadded", "An Ed25519 key's base64 has its padding removed",
+         canonical(registry(with_entry(0, keys={ED: r1.public_b64(ED).rstrip("=")}))),
+         refuse("invalid_release_key_registry"))
+    load("load-ml-dsa-87-short", "An ml-dsa-87 key decodes to 2,591 bytes",
+         canonical(registry(with_entry(1, keys={ED: r2.public_b64(ED),
+                                                M87: b64(r2.members[M87]["public"][:-1])}))),
+         refuse("invalid_release_key_registry"))
+    load("load-key-not-string", "A key's value is a number",
+         canonical(registry(with_entry(0, keys={ED: 7}))), refuse("invalid_release_key_registry"))
+    load("load-shared-key", "A fifth key set holds R2's Ed25519 key under another key_id",
+         canonical(registry(main_entries + [{"key_id": "R2b", "keys": {ED: r2.public_b64(ED)},
+                                             "purpose": PURPOSE, "status": "active"}])),
+         refuse("shared_release_key"))
+    load("load-registry-not-json", "The registry is not JSON", b"not json", refuse("invalid_release_key_registry"))
+    load("load-registry-missing-schema", "The registry has no schema field",
+         canonical({"key_sets": main_entries}), refuse("invalid_release_key_registry"))
+    load("load-entry-duplicate-field", "An entry names status twice, with the same value",
+         main_bytes.replace(b'"status":"active"', b'"status":"active","status":"active"', 1),
+         refuse("invalid_release_key_registry"))
+    load("load-ed25519-wrong-length", "An Ed25519 key decodes to 31 bytes",
+         canonical(registry(with_entry(0, keys={ED: b64(r1.members[ED]["public"][:31])}))),
+         refuse("invalid_release_key_registry"))
+    load("load-key-pad-bits", "An Ed25519 key's base64 sets its unused pad bits, so it does not re-encode to itself",
+         canonical(registry(with_entry(0, keys={ED: pad_bits(r1.public_b64(ED))}))),
+         refuse("invalid_release_key_registry"))
+    negated = bytearray(r2.members[ED]["public"])
+    negated[31] ^= 0x80
+    load("load-shared-key-negated", "A fifth key set holds the negation of R2's Ed25519 key, the same key identity",
+         canonical(registry(main_entries + [{"key_id": "R2b", "keys": {ED: b64(bytes(negated))},
+                                             "purpose": PURPOSE, "status": "active"}])),
+         refuse("shared_release_key"))
+    load("load-order-registry-before-shared", "A shared key and an entry with an unknown status: the registry is "
+         "decided first", canonical(registry(with_entry(0, status="retired") + [
+             {"key_id": "R2b", "keys": {ED: r2.public_b64(ED)}, "purpose": PURPOSE, "status": "active"}])),
+         refuse("invalid_release_key_registry"))
+    load("load-policy-empty-required", "The installer's policy requires nothing", main_bytes,
+         refuse("invalid_signature_policy"), pol=policy(1, [ED, M87], []))
+    load("load-policy-required-not-accepted", "The installer's policy requires an identifier it does not accept",
+         main_bytes, refuse("invalid_signature_policy"), pol=policy(1, [ED], [ED, M87]))
+    load("load-policy-ml-dsa-65", "The installer's policy accepts ml-dsa-65, which this purpose never uses",
+         main_bytes, refuse("invalid_signature_policy"), pol=policy(1, [ED, M65], [ED]))
+    load("load-policy-no-room", "The installer's generation leaves no room for the one Require its policy allows",
+         main_bytes, refuse("invalid_signature_policy"), pol=policy(MAX_SAFE, [ED, M87], [ED]))
+    load("load-policy-duplicate", "The installer's accepted lists ed25519 twice",
+         main_bytes, refuse("invalid_signature_policy"), pol=policy(1, [ED, ED], [ED]))
+    load("load-policy-unknown-identifier", "The installer's accepted names an identifier the suite does not define",
+         main_bytes, refuse("invalid_signature_policy"), pol=policy(1, [ED, "ed448"], [ED]))
+    load("load-order-registry-before-policy", "An invalid registry and an invalid policy: the registry is decided first",
+         canonical(registry(with_entry(0, status="retired"))), refuse("invalid_release_key_registry"),
+         pol=policy(1, [ED, M87], []))
+    load("load-order-shared-before-policy", "A shared key and an invalid policy: shared keys are decided first",
+         canonical(registry(main_entries + [{"key_id": "R2b", "keys": {ED: r2.public_b64(ED)},
+                                             "purpose": PURPOSE, "status": "active"}])),
+         refuse("shared_release_key"), pol=policy(1, [ED, M87], []))
+
+    # --- install ----------------------------------------------------------------
+
+    def install(cid: str, desc: str, env: bytes, expected: dict[str, object], pol: dict[str, object] = S1,
+                kept: dict[str, object] | None = None) -> None:
+        cases.append(case(cid, "install", desc, {
+            "registry": "main", "policy": pol, "kept": kept if kept is not None else {},
+            "envelope_b64": b64(env)}, expected))
+
+    def kept_after(b: dict[str, object]) -> dict[str, object]:
+        return accept(kept_after=json.loads(json.dumps(b["signature_policies"])))
+
+    b1 = body("R1")
+    env_s1 = envelope(b1, components(r1, [ED], b1))
+    install("install-s1", "S1: an Ed25519 set under the S1 policy, nothing kept (a first install)", env_s1, kept_after(b1))
+    b2 = body("R2")
+    sigs_s2 = components(r2, [ED, M87], b2)
+    env_s2 = envelope(b2, sigs_s2)
+    install("install-s2", "S2: a dual set under the S1 policy", env_s2, kept_after(b2))
+    b3 = body("R2", {PURPOSE: S3})
+    install("install-s3-raise", "S3: a dual set under the S3 policy, raising the kept S1 policy",
+            envelope(b3, components(r2, [ED, M87], b3)), kept_after(b3), pol=S3, kept={PURPOSE: S1})
+    install("install-same-policy", "An upgrade that changes no policy: kept S1, declared S1", env_s2, kept_after(b2),
+            kept={PURPOSE: S1})
+    bv = body("V")
+    install("install-verify-only", "A key set whose status is verify_only still verifies",
+            envelope(bv, components(v, [ED, M87], bv)), kept_after(bv))
+    bo = body("R2", {PURPOSE: S1, OTHER_PURPOSE: OTHER})
+    install("install-other-purpose", "A second declared purpose is recorded with the first",
+            envelope(bo, components(r2, [ED, M87], bo)), kept_after(bo), kept={PURPOSE: S1})
+    bw = body("R2", {PURPOSE: S1})
+    install("install-declared-weaker", "The envelope declares S1 and the installer is at S3: the dual set is "
+            "authenticated under the installer's S3, and S1 is recorded", envelope(bw, components(r2, [ED, M87], bw)),
+            kept_after(bw), pol=S3)
+    bs = body("R1", {PURPOSE: S3})
+    install("install-declared-stronger", "The envelope declares S3 and the installer is at S1: an Ed25519 set is "
+            "authenticated under the installer's S1, not the declared S3", envelope(bs, components(r1, [ED], bs)),
+            kept_after(bs))
+    install("install-declared-weaker-refused", "The envelope declares S1 and the installer is at S3: an Ed25519 set "
+            "is refused under the installer's S3", envelope(b1, components(r1, [ED], b1)),
+            refuse("missing_required_component"), pol=S3)
+
+    # Size.
+    install("install-size-16384", "A dual-signed S2 envelope padded with whitespace to exactly 16,384 bytes",
+            pad_to(env_s2, ENVELOPE_LIMIT), kept_after(b2))
+    install("install-size-16385", "The same envelope padded to 16,385 bytes", pad_to(env_s2, ENVELOPE_LIMIT + 1),
+            refuse("invalid_signature_envelope"))
+
+    # An earlier version's envelope.
+    v1_body = {k: b1[k] for k in ("artifact", "artifact_sha256", "artifact_size", "key_id", "runtime_version", "target")}
+    v1_body["schema"] = V2_ENVELOPE_SCHEMA
+    v1_sig = ed25519_sign(r1.members[ED]["private"], V2_ENVELOPE_SCHEMA.encode() + b"\x00" + canonical(v1_body))
+    v1_env = dict(v1_body)
+    v1_env["signature"] = f"ed25519:{b64(v1_sig)}"
+    install("install-v2-envelope", "A valid v2 envelope, signed by R1's Ed25519 key under v2's message",
+            canonical(v1_env), refuse("release_predates_contract"))
+
+    # Form.
+    def signed_form(cid: str, desc: str, b: dict[str, object], drop: tuple[str, ...] = ()) -> None:
+        install(cid, desc, envelope(b, components(r1, [ED], b), drop=drop), refuse("invalid_signature_envelope"))
+
+    install("install-not-json", "The envelope is not JSON", b"not json", refuse("invalid_signature_envelope"))
+    install("install-array", "The envelope is a JSON array holding a valid envelope",
+            b"[" + env_s1 + b"]", refuse("invalid_signature_envelope"))
+    install("install-duplicate-field", "target appears twice, with the same value",
+            env_s1.replace(b'{"artifact"', b'{"target":"' + TARGET.encode() + b'","artifact"', 1),
+            refuse("invalid_signature_envelope"))
+    signed_form("install-unknown-field", "An extra field, signed", body("R1", note="x"))
+    signed_form("install-missing-policies", "No signature_policies field, signed",
+                {k: val for k, val in b1.items() if k != "signature_policies"})
+    install("install-missing-signatures", "No signatures field", canonical(b1), refuse("invalid_signature_envelope"))
+    signed_form("install-wrong-schema", "schema names a version this contract does not define",
+                body("R1", schema="ori.runtime_release_bundle_signature.v3"))
+    signed_form("install-sha256-uppercase", "artifact_sha256 is written in uppercase hex",
+                body("R1", artifact_sha256="sha256:" + ARTIFACT_SHA256[7:].upper()))
+    signed_form("install-size-negative", "artifact_size is negative", body("R1", artifact_size=-1))
+    signed_form("install-size-fraction", "artifact_size is written with a fraction", body("R1", artifact_size=1.5))
+    signed_form("install-key-id-number", "key_id is a number", body(1))  # type: ignore[arg-type]
+    signed_form("install-policies-no-purpose", "signature_policies omits runtime_release_bundle",
+                body("R1", {OTHER_PURPOSE: OTHER}))
+    signed_form("install-policies-not-subset", "The declared policy requires an identifier it does not accept",
+                body("R1", {PURPOSE: policy(1, [ED], [ED, M87])}))
+    signed_form("install-policies-ml-dsa-65", "The declared runtime_release_bundle policy accepts ml-dsa-65",
+                body("R1", {PURPOSE: policy(1, [ED, M65], [ED])}))
+    signed_form("install-policies-extra-field", "A declared policy carries an extra field",
+                body("R1", {PURPOSE: dict(S1, note="x")}))
+    signed_form("install-policies-out-of-order", "A declared policy's accepted is out of registry order",
+                body("R1", {PURPOSE: policy(1, [M87, ED], [ED])}))
+    signed_form("install-policies-no-room", "A declared generation leaves no room for the Require its policy allows",
+                body("R1", {PURPOSE: policy(MAX_SAFE, [ED, M87], [ED])}))
+    signed_form("install-policies-other-invalid", "The second declared purpose's policy requires nothing",
+                body("R1", {PURPOSE: S1, OTHER_PURPOSE: policy(1, [ED], [])}))
+    signed_form("install-policies-generation-fraction", "A declared generation is written with a fraction",
+                body("R1", {PURPOSE: policy(1.5, [ED, M87], [ED])}))  # type: ignore[arg-type]
+    signed_form("install-policies-unknown-identifier", "A declared policy accepts an identifier the suite does not "
+                "define", body("R1", {PURPOSE: policy(1, [ED, "ed448"], [ED])}))
+    signed_form("install-policies-duplicate", "A declared policy lists ed25519 twice",
+                body("R1", {PURPOSE: policy(1, [ED, ED], [ED])}))
+    signed_form("install-size-too-large", "artifact_size is 2^53", body("R1", artifact_size=MAX_SAFE + 1))
+    install("install-number-exponent", "artifact_size is written with an exponent",
+            env_s1.replace(b'"artifact_size":48213760', b'"artifact_size":4.821376e7', 1),
+            refuse("invalid_signature_envelope"))
+    install("install-number-nan", "artifact_size is NaN", env_s1.replace(b'"artifact_size":48213760',
+            b'"artifact_size":NaN', 1), refuse("invalid_signature_envelope"))
+    install("install-not-utf8", "The artifact name carries a byte that is not UTF-8",
+            env_s1.replace(b"ori-runtime-2.6.0-", b"ori-runtime-2.6.0\xff-", 1), refuse("invalid_signature_envelope"))
+
+    # The signature set.
+    install("install-set-empty", "signatures is an empty list", envelope(b1, []), refuse("malformed_signature_set"))
+    install("install-set-not-list", "signatures is a string, not a list",
+            envelope(b1, components(r1, [ED], b1)[0]), refuse("malformed_signature_set"))
+    install("install-set-unpadded", "The Ed25519 component's base64 has its padding removed",
+            envelope(b1, [components(r1, [ED], b1)[0].rstrip("=")]), refuse("malformed_signature_set"))
+    install("install-set-out-of-order", "The dual set lists ml-dsa-87 first",
+            envelope(b2, list(reversed(sigs_s2))), refuse("malformed_signature_set"))
+    install("install-set-unknown-algorithm", "A component is labelled ed448",
+            envelope(b1, ["ed448:" + components(r1, [ED], b1)[0].split(":", 1)[1]]), refuse("unknown_algorithm"))
+    install("install-not-accepted", "A dual set, and the installer accepts only Ed25519", env_s2,
+            refuse("algorithm_not_accepted"), pol=ED_ONLY)
+    install("install-missing-required", "An Ed25519 set, and the installer is at S3", env_s1,
+            refuse("missing_required_component"), pol=S3)
+    bz = body("Z")
+    install("install-unknown-key-id", "key_id names no key set in the registry",
+            envelope(bz, components(outsider, [ED], bz)), refuse("untrusted_release_key"))
+    bx = body("X")
+    install("install-revoked", "key_id names a revoked key set", envelope(bx, components(x, [ED, M87], bx)),
+            refuse("untrusted_release_key"))
+    b1d = body("R1")
+    mixed = components(r1, [ED], b1d, suite="ed25519,ml-dsa-87") + components(r2, [M87], b1d, suite="ed25519,ml-dsa-87")
+    install("install-incomplete-key-set", "A dual set under key_id R1, whose key set has no ml-dsa-87 key",
+            envelope(b1d, mixed), refuse("untrusted_release_key"))
+    install("install-bad-optional", "The optional ml-dsa-87 component fails, and a valid Ed25519 does not compensate",
+            envelope(b2, [sigs_s2[0], flip_last_byte(sigs_s2[1])]), refuse("signature_verification_failed"))
+    install("install-stripped", "The ml-dsa-87 component is removed from a dual set",
+            envelope(b2, [sigs_s2[0]]), refuse("signature_verification_failed"))
+    added = components(r2, [ED], b2) + components(r2, [M87], b2, suite="ed25519,ml-dsa-87")
+    install("install-added", "An ml-dsa-87 component is added to a set signed as Ed25519 alone",
+            envelope(b2, added), refuse("signature_verification_failed"))
+    other_body = body("R2", artifact="ori-runtime-2.6.1-linux-x86_64-python3.12.tar.gz", runtime_version="2.6.1")
+    install("install-other-message", "A dual set signed over another release's envelope",
+            envelope(b2, components(r2, [ED, M87], other_body)), refuse("signature_verification_failed"))
+    changed = dict(b2)
+    changed["artifact_size"] = ARTIFACT_SIZE + 1
+    install("install-field-changed", "artifact_size changed after signing", envelope(changed, sigs_s2),
+            refuse("signature_verification_failed"))
+    v2_domain = ed25519_sign(r1.members[ED]["private"],
+                             V2_ENVELOPE_SCHEMA.encode() + b"\x00" + canonical({k: val for k, val in b1.items()}))
+    install("install-v2-domain-component", "The Ed25519 component signs v2's message, not the suite's signing input",
+            envelope(b1, [f"ed25519:{b64(v2_domain)}"]), refuse("signature_verification_failed"))
+
+    ed_sig = components(r1, [ED], b1)[0]
+    install("install-set-wrong-length", "The Ed25519 component decodes to 63 bytes",
+            envelope(b1, ["ed25519:" + b64(base64.b64decode(ed_sig.split(":", 1)[1])[:63])]),
+            refuse("malformed_signature_set"))
+    install("install-set-duplicate", "The Ed25519 component appears twice", envelope(b1, [ed_sig, ed_sig]),
+            refuse("malformed_signature_set"))
+    install("install-order-malformed-before-not-accepted", "An unpadded Ed25519 component beside an ml-dsa-87 one, "
+            "and the installer accepts only Ed25519", envelope(b2, [sigs_s2[0].rstrip("="), sigs_s2[1]]),
+            refuse("malformed_signature_set"), pol=ED_ONLY)
+    install("install-order-not-accepted-before-missing", "An ml-dsa-87 component alone, and the installer accepts "
+            "and requires only Ed25519", envelope(b2, components(r2, [M87], b2)), refuse("algorithm_not_accepted"),
+            pol=ED_ONLY)
+
+    # Activation.
+    install("install-rollback-lower", "Kept S3 (generation 2), and the release declares S1 (generation 1)",
+            env_s2, refuse("release_policy_rollback"), pol=S3, kept={PURPOSE: S3})
+    install("install-rollback-same-generation", "Kept generation 1 accepts only Ed25519; the release declares "
+            "generation 1 accepting both", env_s2, refuse("release_policy_rollback"), kept={PURPOSE: ED_ONLY})
+    install("install-rollback-omitted-purpose", "A second purpose is kept, and the release declares only the first",
+            env_s2, refuse("release_policy_rollback"), kept={PURPOSE: S1, OTHER_PURPOSE: OTHER})
+    install("install-ahead-repair", "The installer stopped after recording S3 and before its switch; reinstalling "
+            "the S1 release still active is refused", env_s2, refuse("release_policy_rollback"), kept={PURPOSE: S3})
+
+    # Two defects, the earlier step reported.
+    v1_padded = pad_to(canonical(v1_env), ENVELOPE_LIMIT + 1)
+    install("install-order-size-before-version", "A v2 envelope padded to 16,385 bytes", v1_padded,
+            refuse("invalid_signature_envelope"))
+    v1_extra = dict(v1_env)
+    v1_extra["note"] = "x"
+    install("install-order-version-before-form", "A v2 envelope carrying an extra field", canonical(v1_extra),
+            refuse("release_predates_contract"))
+    bu = body("R1", artifact_sha256="sha256:" + ARTIFACT_SHA256[7:].upper())
+    install("install-order-form-before-signature", "Uppercase artifact_sha256, and a corrupted Ed25519 component",
+            envelope(bu, [flip_last_byte(components(r1, [ED], bu)[0])]), refuse("invalid_signature_envelope"))
+    install("install-order-required-before-signer", "An Ed25519 set under an unknown key_id, and the installer is "
+            "at S3", envelope(bz, components(outsider, [ED], bz)), refuse("missing_required_component"), pol=S3)
+    install("install-order-signature-before-activation", "A corrupted Ed25519 component, and a release below the "
+            "kept policy", envelope(b2, [flip_last_byte(sigs_s2[0]), sigs_s2[1]]),
+            refuse("signature_verification_failed"), pol=S3, kept={PURPOSE: S3})
+
+    # --- rollback ---------------------------------------------------------------
+
+    def rollback(cid: str, desc: str, kept: dict[str, object], implements: bool, policies: dict[str, object],
+                 expected: dict[str, object]) -> None:
+        cases.append(case(cid, "rollback", desc, {
+            "kept": kept, "prior": {"implements_contract": implements, "policies": policies}}, expected))
+
+    rollback("rollback-same-policy", "After an upgrade that changed no policy, the prior S1 release is admitted",
+             {PURPOSE: S1}, True, {PURPOSE: S1}, accept())
+    rollback("rollback-planned", "A planned rollback release carrying the kept S3 policy is admitted",
+             {PURPOSE: S3}, True, {PURPOSE: S3}, accept())
+    rollback("rollback-after-raise", "After a raise to S3, the prior S1 release is refused",
+             {PURPOSE: S3}, True, {PURPOSE: S1}, refuse("release_policy_rollback"))
+    rollback("rollback-predates", "The prior release predates this version", {PURPOSE: S1}, False, {},
+             refuse("release_predates_contract"))
+    rollback("rollback-omitted-purpose", "The prior release declares no policy for a kept purpose",
+             {PURPOSE: S1, OTHER_PURPOSE: OTHER}, True, {PURPOSE: S1}, refuse("release_policy_rollback"))
+    rollback("rollback-same-generation", "The prior release declares a different policy at the kept generation",
+             {PURPOSE: S1}, True, {PURPOSE: ED_ONLY}, refuse("release_policy_rollback"))
+
+    return {"contract": "runtime-release-bundle/v3", "key_sets": key_sets, "registries": registries, "cases": cases}
+
+
+def render(value: dict[str, object]) -> bytes:
+    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="fail unless the committed file is reproduced")
+    args = parser.parse_args()
+    data = render(corpus())
+    if args.check:
+        if not CORPUS_PATH.exists() or CORPUS_PATH.read_bytes() != data:
+            print(f"{CORPUS_PATH.relative_to(ROOT)}: not what the generator writes; regenerate it, never edit it by hand",
+                  file=sys.stderr)
+            return 1
+        return 0
+    CORPUS_PATH.write_bytes(data)
+    print(f"wrote {CORPUS_PATH.relative_to(ROOT)} ({len(data):,} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
