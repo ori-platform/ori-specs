@@ -1,0 +1,683 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the signature-suite/v1 and transport-security/v1 corpora.
+
+Every case is built by construction with its expected verdict declared here;
+scripts/check-signature-suite-vectors-v1 recomputes each verdict from the
+contracts and shares no code with this script.
+
+ML-DSA comes from dilithium-py (a pure-Python FIPS 204 implementation, pinned
+in scripts/vector-generate-requirements.txt) in its deterministic variant, and
+Ed25519 from the RFC 8032 reference arithmetic below, so the output is
+reproducible byte for byte. The checker verifies with OpenSSL through
+pyca/cryptography, so two separate ML-DSA implementations must agree.
+
+    generate-signature-suite-vectors-v1          write both corpora
+    generate-signature-suite-vectors-v1 --check  fail unless the committed
+                                                 files are exactly what this
+                                                 script writes
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+SUITE_PATH = ROOT / "signature-suite" / "vectors-v1.json"
+TRANSPORT_PATH = ROOT / "transport-security" / "vectors-v1.json"
+
+REGISTRY = ["ed25519", "ml-dsa-65", "ml-dsa-87"]
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+UPDATE_SCHEMA = "ori.signature_suite_policy_update.v1"
+TRANSPORT_SCHEMA = "ori.transport_policy_update.v1"
+UPDATE_LIMIT = 32768
+
+# --- Ed25519, RFC 8032 section 6 reference arithmetic -----------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _add(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s: int, point: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _recover_x(y: int, sign: int) -> int:
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P)
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P != 0:
+        x = x * _I % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_GY = 4 * pow(5, _P - 2, _P) % _P
+_GX = _recover_x(_GY, 0)
+_G = (_GX, _GY, 1, _GX * _GY % _P)
+
+
+def _compress(point: tuple[int, int, int, int]) -> bytes:
+    zinv = pow(point[2], _P - 2, _P)
+    x, y = point[0] * zinv % _P, point[1] * zinv % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(secret: bytes) -> tuple[int, bytes]:
+    h = _sha512(secret)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(secret: bytes) -> bytes:
+    a, _ = _expand(secret)
+    return _compress(_mul(a, _G))
+
+
+def ed25519_sign(secret: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(secret)
+    public = _compress(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _compress(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    s = (r + k * a) % _L
+    return big_r + int.to_bytes(s, 32, "little")
+
+
+# --- Key material and signing -------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.signature_suite.vectors.v1\x00" + label.encode()).digest()
+
+
+class KeySet:
+    """One signer's keys, one per identifier, derived from labelled seeds."""
+
+    def __init__(self, label: str, algorithms: list[str], reuse: dict[str, KeySet] | None = None):
+        self.label = label
+        self.members: dict[str, dict[str, object]] = {}
+        for alg in algorithms:
+            if reuse and alg in reuse:
+                self.members[alg] = reuse[alg].members[alg]
+                continue
+            s = seed(f"{label}/{alg}")
+            if alg == "ed25519":
+                public, private = ed25519_public(s), s
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+            self.members[alg] = {"seed": s, "public": public, "private": private}
+
+    def entry(self) -> dict[str, dict[str, str]]:
+        return {
+            alg: {"seed_hex": m["seed"].hex(), "public_b64": b64(m["public"])}  # type: ignore[union-attr]
+            for alg, m in self.members.items()
+        }
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.members[alg]["public"])  # type: ignore[arg-type]
+
+    def raw_sign(self, alg: str, data: bytes) -> bytes:
+        private = self.members[alg]["private"]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)  # type: ignore[arg-type]
+        return MLDSA[alg].sign(private, data, deterministic=True)  # type: ignore[arg-type]
+
+
+def suite_of(algorithms: list[str]) -> str:
+    return ",".join(a for a in REGISTRY if a in algorithms)
+
+
+def signing_input(suite: str, message: bytes) -> bytes:
+    return SUITE_DOMAIN + b"\x00" + suite.encode("ascii") + b"\x00" + message
+
+
+def sign_set(key_set: KeySet, algorithms: list[str], message: bytes, suite: str | None = None) -> list[str]:
+    """Each component signs the signing input of `suite` (default: the set's own)."""
+    ordered = [a for a in REGISTRY if a in algorithms]
+    suite = suite if suite is not None else suite_of(ordered)
+    data = signing_input(suite, message)
+    return [f"{alg}:{b64(key_set.raw_sign(alg, data))}" for alg in ordered]
+
+
+def flip_last_byte(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 0x01
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def signed_update(schema: str, body: dict[str, object], components: list[tuple[KeySet, str]],
+                  suite: str | None = None, edit=None) -> str:
+    """Canonical update bytes with `components` (key set, identifier) signing its message.
+
+    `edit` may rewrite the finished signature list, to build a malformed one."""
+    message = schema.encode() + b"\x00" + canonical(body)
+    algs = [alg for _, alg in components]
+    suite = suite if suite is not None else suite_of(algs)
+    sigs = [sign_set(ks, [alg], message, suite=suite)[0] for ks, alg in components]
+    if edit is not None:
+        sigs = edit(sigs)
+    signed = dict(body)
+    signed["signatures"] = sigs
+    return b64(canonical(signed))
+
+
+def strip_padding(sigs: list[str]) -> list[str]:
+    return [sigs[0].rstrip("=")] + sigs[1:]
+
+
+def relabel_first(label: str):
+    return lambda sigs: [label + ":" + sigs[0].split(":", 1)[1]] + sigs[1:]
+
+
+def policy(generation: int, accepted: list[str], required: list[str]) -> dict[str, object]:
+    return {"generation": generation, "accepted": accepted, "required": required}
+
+
+def accept(**extra: object) -> dict[str, object]:
+    return {"result": "accept", **extra}
+
+
+def refuse(reason: str) -> dict[str, object]:
+    return {"result": "refuse", "reason": reason}
+
+
+def case(cid: str, kind: str, description: str, inp: dict[str, object], expected: dict[str, object]) -> dict[str, object]:
+    return {"id": cid, "kind": kind, "description": description, "input": inp, "expected": expected}
+
+
+# --- signature-suite corpus ---------------------------------------------------
+
+ED, M65, M87 = "ed25519", "ml-dsa-65", "ml-dsa-87"
+S1 = policy(3, [ED, M87], [ED])
+S3 = policy(4, [ED, M87], [ED, M87])
+S4 = policy(5, [M87], [M87])
+MESSAGE = b"ori.test.citing_message.v1\x00" + canonical({"artifact": "bundle-2.6.0.tar.gz", "sha256": "00" * 32})
+OTHER_MESSAGE = b"ori.test.citing_message.v1\x00" + canonical({"artifact": "bundle-2.6.1.tar.gz", "sha256": "11" * 32})
+
+
+def suite_corpus() -> dict[str, object]:
+    a = KeySet("A", [ED, M87])
+    b = KeySet("B", [ED, M87])
+    c65 = KeySet("C65", [ED, M65])
+    a_dup = KeySet("A_dup", [ED, M87], reuse={ED: a})
+    authority = KeySet("U", [ED, M87])
+    outsider = KeySet("X", [ED, M87])
+    key_sets = {k.label: k.entry() for k in (a, b, c65, a_dup, authority, outsider)}
+    cases: list[dict[str, object]] = []
+    msg = b64(MESSAGE)
+
+    def keys(ks: KeySet, algs: list[str]) -> dict[str, str]:
+        return {alg: ks.public_b64(alg) for alg in algs}
+
+    def verify(cid: str, desc: str, pol: dict[str, object], sset: object, comp: dict[str, str],
+               expected: dict[str, object], held: list[str] | None = None, message: str = msg) -> None:
+        cases.append(case(cid, "verify", desc, {
+            "policy": pol, "held_key_sets": held or ["A", "B", "C65"], "message_b64": message,
+            "signature_set": sset, "component_keys": comp}, expected))
+
+    dual = sign_set(a, [ED, M87], MESSAGE)
+    ed_only = sign_set(a, [ED], MESSAGE)
+    ml_only = sign_set(a, [M87], MESSAGE)
+
+    # Accepted sets at each migration step.
+    verify("verify-accept-s1-ed25519-only", "S1: Ed25519 required, ML-DSA accepted; an Ed25519-only set",
+           S1, ed_only, keys(a, [ED]), accept())
+    verify("verify-accept-s2-dual", "S2: same policy as S1; signers produce the dual set",
+           S1, dual, keys(a, [ED, M87]), accept())
+    verify("verify-accept-s3-dual", "S3: both required; a dual set", S3, dual, keys(a, [ED, M87]), accept())
+    verify("verify-accept-s4-ml-dsa-only", "S4: ML-DSA only", S4, ml_only, keys(a, [M87]), accept())
+    p65 = policy(4, [ED, M65], [ED, M65])
+    verify("verify-accept-other-message", "S3: a dual set over a second message, accepted",
+           S3, sign_set(a, [ED, M87], OTHER_MESSAGE), keys(a, [ED, M87]), accept(), message=b64(OTHER_MESSAGE))
+    verify("verify-accept-ml-dsa-65", "A purpose using ml-dsa-65 at S3",
+           p65, sign_set(c65, [ED, M65], MESSAGE), keys(c65, [ED, M65]), accept())
+
+    # Rule 1: a list of one or more strings.
+    verify("verify-rule1-not-a-list", "Rule 1: the set is a string, not a list",
+           S1, ed_only[0], keys(a, [ED]), refuse("malformed_signature_set"))
+    verify("verify-rule1-empty", "Rule 1: the set is empty", S1, [], {}, refuse("malformed_signature_set"))
+    verify("verify-rule1-non-string", "Rule 1: an element is not a string",
+           S1, [ed_only[0], 7], keys(a, [ED]), refuse("malformed_signature_set"))
+
+    # Rule 2: known identifier before the first colon; reported as unknown_algorithm.
+    sig_text = ed_only[0].split(":", 1)[1]
+    verify("verify-rule2-no-colon", "Rule 2: no colon", S1, ["ed25519" + sig_text], keys(a, [ED]),
+           refuse("unknown_algorithm"))
+    verify("verify-rule2-wrong-case", "Rule 2: identifier spelled in another case",
+           S1, ["Ed25519:" + sig_text], keys(a, [ED]), refuse("unknown_algorithm"))
+    verify("verify-rule2-undefined", "Rule 2: ml-dsa-44 is not defined by this version",
+           S1, ["ml-dsa-44:" + sig_text], keys(a, [ED]), refuse("unknown_algorithm"))
+
+    # Rule 3: canonical standard padded base64.
+    raw_ed = base64.b64decode(sig_text)
+    verify("verify-rule3-whitespace", "Rule 3: a line break inside the base64",
+           S1, [f"ed25519:{sig_text[:44]}\n{sig_text[44:]}"], keys(a, [ED]), refuse("malformed_signature_set"))
+    verify("verify-rule3-no-padding", "Rule 3: padding removed",
+           S1, [f"ed25519:{sig_text.rstrip('=')}"], keys(a, [ED]), refuse("malformed_signature_set"))
+    urlsafe = base64.urlsafe_b64encode(raw_ed).decode()
+    if urlsafe != sig_text:
+        verify("verify-rule3-urlsafe", "Rule 3: base64url alphabet",
+               S1, ["ed25519:" + urlsafe], keys(a, [ED]), refuse("malformed_signature_set"))
+    # Non-zero pad bits: 64 bytes leave four unused bits in the last character before "==".
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    last = sig_text[-3]
+    padded = sig_text[:-3] + alphabet[alphabet.index(last) | 0x01] + "=="
+    if padded == sig_text:
+        padded = sig_text[:-3] + alphabet[alphabet.index(last) | 0x02] + "=="
+    verify("verify-rule3-pad-bits", "Rule 3: non-zero pad bits; decodes to the same bytes but does not re-encode",
+           S1, [f"ed25519:{padded}"], keys(a, [ED]), refuse("malformed_signature_set"))
+
+    # Rule 4: exact length.
+    verify("verify-rule4-short", "Rule 4: a 63-byte Ed25519 signature",
+           S1, [f"ed25519:{b64(raw_ed[:63])}"], keys(a, [ED]), refuse("malformed_signature_set"))
+    verify("verify-rule4-ml-dsa-length-of-other-set", "Rule 4: an ml-dsa-65-length signature labelled ml-dsa-87",
+           S1, [ed_only[0], "ml-dsa-87:" + sign_set(c65, [M65], MESSAGE)[0].split(":", 1)[1]],
+           keys(a, [ED, M87]), refuse("malformed_signature_set"))
+
+    # Rule 5 and rule 6.
+    verify("verify-rule5-duplicate", "Rule 5: Ed25519 twice", S1, [ed_only[0], ed_only[0]], keys(a, [ED]),
+           refuse("malformed_signature_set"))
+    verify("verify-rule6-order", "Rule 6: ML-DSA before Ed25519", S3, [dual[1], dual[0]], keys(a, [ED, M87]),
+           refuse("malformed_signature_set"))
+
+    # Rule order across strings: rule 2 in the second string beats rule 3 in the first.
+    verify("verify-rule-order-across-strings",
+           "First string breaks rule 3, second string breaks rule 2: refused for rule 2 (unknown_algorithm)",
+           S1, [f"ed25519:{sig_text.rstrip('=')}", "ml-dsa-44:" + sig_text], keys(a, [ED]),
+           refuse("unknown_algorithm"))
+
+    # Policy refusals.
+    verify("verify-not-accepted-s4", "S4 accepts only ML-DSA; a dual set carries Ed25519",
+           S4, dual, keys(a, [ED, M87]), refuse("algorithm_not_accepted"))
+    verify("verify-not-accepted-other-parameter-set", "Policy accepts ml-dsa-87; set carries ml-dsa-65",
+           S1, sign_set(c65, [ED, M65], MESSAGE), keys(c65, [ED, M65]), refuse("algorithm_not_accepted"))
+    verify("verify-not-accepted-before-missing-required",
+           "Set carries ml-dsa-65 (not accepted) and lacks the required ml-dsa-87: refused for the earlier step",
+           S3, sign_set(c65, [ED, M65], MESSAGE), keys(c65, [ED, M65]), refuse("algorithm_not_accepted"))
+    verify("verify-missing-required-s3", "S3 requires both; an Ed25519-only set",
+           S3, ed_only, keys(a, [ED]), refuse("missing_required_component"))
+
+    # Stripping and adding.
+    verify("verify-strip-ml-dsa-at-s1", "ML-DSA stripped from a dual set; Ed25519 was signed over the dual suite",
+           S1, [dual[0]], keys(a, [ED]), refuse("bad_signature"))
+    verify("verify-add-ml-dsa-to-ed25519-only",
+           "A valid dual-suite ML-DSA component added to a set whose Ed25519 signed the Ed25519-only suite",
+           S1, [ed_only[0], dual[1]], keys(a, [ED, M87]), refuse("bad_signature"))
+
+    # Substitution.
+    other = sign_set(a, [ED, M87], OTHER_MESSAGE)
+    verify("verify-substitute-other-message", "ML-DSA component taken from a signature over another message",
+           S3, [dual[0], other[1]], keys(a, [ED, M87]), refuse("bad_signature"))
+    swapped_suite = sign_set(a, [ED, M87], MESSAGE, suite="ed25519,ml-dsa-65")
+    verify("verify-substitute-other-suite", "Components signed over a different suite string",
+           S3, swapped_suite, keys(a, [ED, M87]), refuse("bad_signature"))
+    b_dual = sign_set(b, [ED, M87], MESSAGE)
+    verify("verify-substitute-other-key-set", "Set B's signatures presented under set A's keys",
+           S3, b_dual, keys(a, [ED, M87]), refuse("bad_signature"))
+    verify("verify-mixed-key-set", "Ed25519 key from set A, ML-DSA key from set B",
+           S3, [dual[0], b_dual[1]], {ED: a.public_b64(ED), M87: b.public_b64(M87)}, refuse("mixed_key_set"))
+    verify("verify-unknown-signer", "Keys of a set the verifier does not hold",
+           S3, sign_set(outsider, [ED, M87], MESSAGE), keys(outsider, [ED, M87]), refuse("unknown_signer"))
+    verify("verify-unknown-signer-missing-component-key", "No key named for the ML-DSA component",
+           S3, dual, keys(a, [ED]), refuse("unknown_signer"))
+
+    # No compensation.
+    verify("verify-invalid-optional-component", "S1: Ed25519 valid, the optional ML-DSA component invalid",
+           S1, [dual[0], flip_last_byte(dual[1])], keys(a, [ED, M87]), refuse("bad_signature"))
+    verify("verify-bad-ed25519", "S1: the only component's signature altered",
+           S1, [flip_last_byte(ed_only[0])], keys(a, [ED]), refuse("bad_signature"))
+
+    # load_policy.
+    def load(cid: str, desc: str, pol: dict[str, object], expected: dict[str, object], held: list[str]) -> None:
+        cases.append(case(cid, "load_policy", desc, {"policy": pol, "held_key_sets": held}, expected))
+
+    load("load-valid", "A valid S3 policy", S3, accept(), ["A", "B"])
+    load("load-empty-required", "required is empty", policy(1, [ED, M87], []), refuse("invalid_policy"), ["A"])
+    load("load-required-not-subset", "required holds an identifier outside accepted",
+         policy(1, [ED], [ED, M87]), refuse("invalid_policy"), ["A"])
+    load("load-undefined-identifier", "accepted holds ml-dsa-44", policy(1, [ED, "ml-dsa-44"], [ED]),
+         refuse("invalid_policy"), ["A"])
+    load("load-duplicate-identifier", "accepted lists Ed25519 twice", policy(1, [ED, ED], [ED]),
+         refuse("invalid_policy"), ["A"])
+    load("load-both-ml-dsa", "accepted holds both ML-DSA parameter sets", policy(1, [ED, M65, M87], [ED]),
+         refuse("invalid_policy"), ["A"])
+    load("load-shared-key", "Set A_dup shares set A's Ed25519 key", S3, refuse("shared_key"), ["A", "A_dup"])
+    load("load-generation-no-room", "Generation 2^53 - 1 leaves no room for the one Require this policy allows",
+         policy(2**53 - 1, [ED, M87], [ED]), refuse("invalid_policy"), ["A"])
+    load("load-generation-last-room", "Generation 2^53 - 2 leaves room for exactly one Require",
+         policy(2**53 - 2, [ED, M87], [ED]), accept(), ["A"])
+
+    # activate_release.
+    purpose = "ori.test.release_bundle"
+
+    def activate(cid: str, desc: str, kept: dict[str, object], implements: bool, policies: dict[str, object],
+                 expected: dict[str, object]) -> None:
+        cases.append(case(cid, "activate_release", desc, {
+            "kept": kept, "release": {"implements_contract": implements, "policies": policies}}, expected))
+
+    activate("activate-higher", "Release carries a higher generation", {purpose: S1}, True,
+             {purpose: policy(4, [ED, M87], [ED, M87])}, accept())
+    activate("activate-planned-rollback", "Planned rollback carrying the kept policy unchanged", {purpose: S3}, True,
+             {purpose: copy.deepcopy(S3)}, accept())
+    activate("activate-lower-generation", "Release carries a lower generation", {purpose: S3}, True,
+             {purpose: S1}, refuse("release_policy_rollback"))
+    activate("activate-same-generation-different-policy",
+             "Same generation as kept, weaker policy: generation 4 with only Ed25519 required",
+             {purpose: S3}, True, {purpose: policy(4, [ED, M87], [ED])}, refuse("release_policy_rollback"))
+    activate("activate-omits-purpose", "Release carries no policy for a kept purpose", {purpose: S3}, True, {},
+             refuse("release_policy_rollback"))
+    activate("activate-predates-contract", "Release does not implement the contract; a policy is kept",
+             {purpose: S1}, False, {}, refuse("release_predates_contract"))
+    activate("activate-predates-nothing-kept", "Release predates the contract; nothing is kept yet", {}, False, {},
+             accept())
+
+    # apply_update.
+    excluded = "ori.test.firmware_commands"
+    update_policy = policy(1, [ED, M87], [ED, M87])
+
+    def update_bytes(body: dict[str, object], signer: KeySet = authority, algs: list[str] | None = None,
+                     raw: bytes | None = None) -> str:
+        if raw is not None:
+            return b64(raw)
+        message = UPDATE_SCHEMA.encode() + b"\x00" + canonical(body)
+        signed = dict(body)
+        signed["signatures"] = sign_set(signer, algs or [ED, M87], message)
+        return b64(canonical(signed))
+
+    def body(gen: int, acc: list[str], req: list[str], purp: str = purpose) -> dict[str, object]:
+        return {"schema": UPDATE_SCHEMA, "purpose": purp, "generation": gen, "accepted": acc, "required": req}
+
+    def upd(cid: str, desc: str, data: str, expected: dict[str, object], kept: dict[str, object] | None = None,
+            upol: dict[str, object] | None = None, also: str | None = None) -> None:
+        known = [purpose, excluded] + ([also] if also else [])
+        held = dict(kept or {purpose: S1, excluded: S1})
+        if also:
+            held[also] = S1
+        cases.append(case(cid, "apply_update", desc, {
+            "known_purposes": known, "excluded_purposes": [excluded],
+            "kept": held, "update_policy": upol or update_policy, "authority": "U",
+            "held_key_sets": ["U"], "update_b64": data}, expected))
+
+    good = body(4, [ED, M87], [ED, M87])
+    upd("update-accept-require-ml-dsa", "S1 to S3 by Require ML-DSA, generation +1", update_bytes(good),
+        accept(new_policy=policy(4, [ED, M87], [ED, M87])))
+    s2_kept = {purpose: policy(7, [ED, M87], [ED]), excluded: S1}
+    upd("update-accept-s1-rescue", "S1 rescue: update policy requires only Ed25519; Ed25519-signed Require ML-DSA",
+        update_bytes(good, algs=[ED]), accept(new_policy=policy(4, [ED, M87], [ED, M87])),
+        upol=policy(1, [ED, M87], [ED]))
+    upd("update-accept-require-at-s2", "The same rescue from generation 7", update_bytes(body(8, [ED, M87], [ED, M87])),
+        accept(new_policy=policy(8, [ED, M87], [ED, M87])), kept=s2_kept)
+
+    big = dict(good)
+    big["purpose"] = purpose + ("x" * UPDATE_LIMIT)
+    ml65_other = KeySet("W65", [M65])
+    key_sets["W65"] = ml65_other.entry()
+    upd("update-sig-malformed", "The update's own signature set breaks rule 3 (padding removed)",
+        signed_update(UPDATE_SCHEMA, good, [(authority, ED), (authority, M87)], edit=strip_padding),
+        refuse("malformed_signature_set"))
+    upd("update-sig-unknown-algorithm", "The update's signature set names ml-dsa-44",
+        signed_update(UPDATE_SCHEMA, good, [(authority, ED), (authority, M87)], edit=relabel_first("ml-dsa-44")),
+        refuse("unknown_algorithm"))
+    upd("update-sig-not-accepted", "The update carries an ml-dsa-65 component; the update policy accepts ml-dsa-87",
+        signed_update(UPDATE_SCHEMA, good, [(authority, ED), (ml65_other, M65)]),
+        refuse("algorithm_not_accepted"))
+    upd("update-sig-unknown-signer", "Update policy accepts ml-dsa-65, which the authority's set has no key for",
+        signed_update(UPDATE_SCHEMA, good, [(authority, ED), (ml65_other, M65)]),
+        refuse("unknown_signer"), upol=policy(1, [ED, M65], [ED]))
+    top = 2**53 - 1
+    upd("update-accept-last-legal", "The last legal Require: kept generation 2^53 - 2, update to 2^53 - 1",
+        update_bytes(body(top, [ED, M87], [ED, M87])), accept(new_policy=policy(top, [ED, M87], [ED, M87])),
+        kept={purpose: policy(top - 1, [ED, M87], [ED]), excluded: S1})
+    upd("update-oversize", "Over 32,768 bytes, otherwise valid (its long purpose is known and kept)",
+        update_bytes(big), refuse("malformed_policy_update"), also=big["purpose"])
+    valid_doc = json.loads(base64.b64decode(update_bytes(good)))
+    upd("update-non-canonical", "Valid content, pretty-printed: not canonical JSON",
+        update_bytes({}, raw=json.dumps(valid_doc, indent=1, sort_keys=True).encode()), refuse("malformed_policy_update"))
+    extra = dict(good)
+    extra["note"] = "x"
+    upd("update-extra-field", "An extra field", update_bytes(extra), refuse("malformed_policy_update"))
+    missing = {k: v for k, v in good.items() if k != "accepted"}
+    upd("update-missing-field", "accepted missing", update_bytes(missing), refuse("malformed_policy_update"))
+    upd("update-list-order", "accepted out of registry order", update_bytes(body(4, [M87, ED], [ED, M87])),
+        refuse("malformed_policy_update"))
+    upd("update-generation-negative", "generation negative", update_bytes(body(-1, [ED, M87], [ED, M87])),
+        refuse("malformed_policy_update"))
+    upd("update-unknown-purpose", "A purpose the verifier holds no policy for",
+        update_bytes(body(4, [ED, M87], [ED, M87], purp="ori.test.unknown")), refuse("unknown_policy_purpose"))
+    upd("update-excluded-purpose", "An excluded purpose", update_bytes(body(4, [ED, M87], [ED, M87], purp=excluded)),
+        refuse("unknown_policy_purpose"))
+    upd("update-signed-outside-authority", "Signed by a set other than the authority's",
+        update_bytes(good, signer=outsider), refuse("bad_signature"))
+    upd("update-ed25519-only-signature", "Signed with Ed25519 only; the update policy requires both",
+        update_bytes(good, algs=[ED]), refuse("missing_required_component"))
+    upd("update-replay", "Generation equal to the kept one (a replay)", update_bytes(body(3, [ED, M87], [ED, M87])),
+        refuse("stale_policy_generation"))
+    upd("update-lower-generation", "Generation lower than kept", update_bytes(body(2, [ED, M87], [ED, M87])),
+        refuse("stale_policy_generation"))
+    upd("update-skip-ahead", "Generation two ahead", update_bytes(body(5, [ED, M87], [ED, M87])),
+        refuse("stale_policy_generation"))
+    upd("update-stale-and-not-tightening", "Stale and also removes ML-DSA: refused for the earlier step",
+        update_bytes(body(3, [ED], [ED])), refuse("stale_policy_generation"))
+    upd("update-drop-optional", "Removes ML-DSA from accepted though it is not required",
+        update_bytes(body(4, [ED], [ED])), refuse("policy_not_tightening"))
+    upd("update-adds-nothing", "Same policy at generation +1", update_bytes(body(4, [ED, M87], [ED])),
+        refuse("policy_not_tightening"))
+    upd("update-swaps-parameter-set",
+        "Kept accepts ml-dsa-65; update requires ml-dsa-87 instead, changing accepted while growing required",
+        update_bytes(good), refuse("policy_not_tightening"),
+        kept={purpose: policy(3, [ED, M65], [ED]), excluded: S1})
+    upd("update-changes-accepted", "Adds ml-dsa-65 to accepted", update_bytes(body(4, [ED, M65, M87], [ED])),
+        refuse("policy_not_tightening"))
+
+    return {"contract": "signature-suite/v1", "key_sets": key_sets, "cases": cases}
+
+
+# --- transport-security corpus -------------------------------------------------
+
+HYBRID = ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"]
+
+
+def link(gen: int, mode: str, groups: list[str]) -> dict[str, object]:
+    return {"generation": gen, "mode": mode, "groups": groups}
+
+
+def transport_corpus() -> dict[str, object]:
+    authority = KeySet("TU", [ED, M87])
+    outsider = KeySet("TX", [ED, M87])
+    key_sets = {k.label: k.entry() for k in (authority, outsider)}
+    cases: list[dict[str, object]] = []
+    lc, excluded = "ori.test.cloud_api", "ori.test.device_broker"
+    offer = link(2, "offer", ["SecP384r1MLKEM1024", "X25519MLKEM768", "x25519", "secp256r1"])
+    required = link(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])
+    update_policy = policy(1, [ED, M87], [ED, M87])
+
+    def load(cid: str, desc: str, pol: dict[str, object], expected: dict[str, object]) -> None:
+        cases.append(case(cid, "load_policy", desc, {"policy": pol}, expected))
+
+    load("load-valid-offer", "offer with hybrid and classical", offer, accept())
+    load("load-valid-require", "require with hybrid only", required, accept())
+    load("load-offer-without-classical", "offer must list a classical group", link(1, "offer", ["X25519MLKEM768"]),
+         refuse("invalid_policy"))
+    load("load-require-with-classical", "require must list hybrid groups only",
+         link(1, "require", ["X25519MLKEM768", "x25519"]), refuse("invalid_policy"))
+    load("load-unknown-group", "secp192r1 is not in the table", link(1, "offer", ["X25519MLKEM768", "secp192r1"]),
+         refuse("invalid_policy"))
+    load("load-duplicate-group", "X25519MLKEM768 twice",
+         link(1, "require", ["X25519MLKEM768", "X25519MLKEM768"]), refuse("invalid_policy"))
+    load("load-no-hybrid", "no hybrid group", link(1, "offer", ["x25519"]), refuse("invalid_policy"))
+    top = 2**53 - 1
+    load("load-generation-above-ceiling", "require policy at generation 2^53", link(top + 1, "require",
+         ["X25519MLKEM768"]), refuse("invalid_policy"))
+    load("load-offer-no-room", "offer policy at 2^53 - 1 leaves no room for its Require",
+         link(top, "offer", ["X25519MLKEM768", "x25519"]), refuse("invalid_policy"))
+    load("load-offer-last-room", "offer policy at 2^53 - 2", link(top - 1, "offer", ["X25519MLKEM768", "x25519"]),
+         accept())
+    load("load-require-at-ceiling", "require policy at 2^53 - 1", link(top, "require", ["X25519MLKEM768"]), accept())
+    load("load-bad-mode", "mode is neither offer nor require", link(1, "strict", ["X25519MLKEM768", "x25519"]),
+         refuse("invalid_policy"))
+    load("load-unknown-classical-group", "Otherwise valid offer naming x448, which is outside the table",
+         link(1, "offer", ["X25519MLKEM768", "x25519", "x448"]), refuse("invalid_policy"))
+
+    def update_bytes(body: dict[str, object], signer: KeySet = authority) -> str:
+        message = TRANSPORT_SCHEMA.encode() + b"\x00" + canonical(body)
+        signed = dict(body)
+        signed["signatures"] = sign_set(signer, [ED, M87], message)
+        return b64(canonical(signed))
+
+    def body(gen: int, mode: str, groups: list[str], link_class: str = lc) -> dict[str, object]:
+        return {"schema": TRANSPORT_SCHEMA, "link_class": link_class, "generation": gen, "mode": mode, "groups": groups}
+
+    def upd(cid: str, desc: str, data: str, expected: dict[str, object], kept: dict[str, object] | None = None,
+            upol: dict[str, object] | None = None, also: str | None = None) -> None:
+        known = [lc, excluded] + ([also] if also else [])
+        held = dict(kept or {lc: offer, excluded: offer})
+        if also:
+            held[also] = offer
+        cases.append(case(cid, "apply_update", desc, {
+            "known_link_classes": known, "excluded_link_classes": [excluded],
+            "kept": held, "update_policy": upol or update_policy, "authority": "TU",
+            "held_key_sets": ["TU"], "update_b64": data}, expected))
+
+    upd("update-accept-require", "offer to require, classical removed, hybrids and order unchanged",
+        update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])),
+        accept(new_policy=required))
+    upd("update-drop-strongest-hybrid", "require but SecP384r1MLKEM1024 removed: a peer would move from 1024 to 768",
+        update_bytes(body(3, "require", ["X25519MLKEM768"])), refuse("policy_not_strengthening"))
+    upd("update-reorder-hybrids", "require with the hybrid order changed",
+        update_bytes(body(3, "require", ["X25519MLKEM768", "SecP384r1MLKEM1024"])), refuse("policy_not_strengthening"))
+    upd("update-add-group", "require adding SecP256r1MLKEM768",
+        update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768", "SecP256r1MLKEM768"])),
+        refuse("policy_not_strengthening"))
+    upd("update-drop-classical-stay-offer", "offer with one classical group removed",
+        update_bytes(body(3, "offer", ["SecP384r1MLKEM1024", "X25519MLKEM768", "x25519"])),
+        refuse("policy_not_strengthening"))
+    upd("update-already-require", "Require on a link already in require",
+        update_bytes(body(4, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])),
+        refuse("policy_not_strengthening"), kept={lc: required, excluded: offer})
+    upd("update-excluded-link", "An excluded link class",
+        update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"], link_class=excluded)),
+        refuse("unknown_link_class"))
+    upd("update-unknown-link", "A link class the endpoint does not serve",
+        update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"], link_class="ori.test.none")),
+        refuse("unknown_link_class"))
+    upd("update-replay", "Generation equal to kept", update_bytes(body(2, "require", ["SecP384r1MLKEM1024",
+        "X25519MLKEM768"])), refuse("stale_policy_generation"))
+    upd("update-skip-ahead", "Generation two ahead", update_bytes(body(4, "require", ["SecP384r1MLKEM1024",
+        "X25519MLKEM768"])), refuse("stale_policy_generation"))
+    upd("update-signed-outside-authority", "Signed by another set",
+        update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"]), signer=outsider),
+        refuse("bad_signature"))
+    good_doc = json.loads(base64.b64decode(update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"]))))
+    upd("update-non-canonical", "Valid content with keys out of order: not canonical JSON",
+        b64(json.dumps(dict(reversed(list(good_doc.items()))), separators=(",", ":")).encode()),
+        refuse("malformed_policy_update"))
+    m65_signer = KeySet("TM65", [ED, M65])
+    key_sets["TM65"] = m65_signer.entry()
+    m65_body = body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])
+    m65_message = TRANSPORT_SCHEMA.encode() + b"\x00" + canonical(m65_body)
+    m65_signed = dict(m65_body)
+    m65_signed["signatures"] = [sign_set(authority, [ED], m65_message, suite=suite_of([ED, M65]))[0],
+                                sign_set(m65_signer, [M65], m65_message, suite=suite_of([ED, M65]))[0]]
+    t_good = body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])
+    upd("update-sig-malformed", "The update's own signature set breaks rule 3 (padding removed)",
+        signed_update(TRANSPORT_SCHEMA, t_good, [(authority, ED), (authority, M87)], edit=strip_padding),
+        refuse("malformed_signature_set"))
+    upd("update-sig-unknown-algorithm", "The update's signature set names ml-dsa-44",
+        signed_update(TRANSPORT_SCHEMA, t_good, [(authority, ED), (authority, M87)], edit=relabel_first("ml-dsa-44")),
+        refuse("unknown_algorithm"))
+    upd("update-sig-not-accepted", "An ml-dsa-65 component; the update policy accepts ml-dsa-87",
+        signed_update(TRANSPORT_SCHEMA, t_good, [(authority, ED), (m65_signer, M65)]),
+        refuse("algorithm_not_accepted"))
+    upd("update-sig-missing-required", "Signed with Ed25519 only; the update policy requires both",
+        signed_update(TRANSPORT_SCHEMA, t_good, [(authority, ED)]), refuse("missing_required_component"))
+    t_top = 2**53 - 1
+    upd("update-accept-last-legal", "The last legal Require: offer at 2^53 - 2 to require at 2^53 - 1",
+        update_bytes(body(t_top, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])),
+        accept(new_policy=link(t_top, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])),
+        kept={lc: link(t_top - 1, "offer", ["SecP384r1MLKEM1024", "X25519MLKEM768", "x25519", "secp256r1"]),
+              excluded: offer})
+    upd("update-unknown-signer", "ml-dsa-65 component, which the authority's set has no key for",
+        b64(canonical(m65_signed)), refuse("unknown_signer"), upol=policy(1, [ED, M65], [ED]))
+    big = body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])
+    big["link_class"] = lc + ("x" * UPDATE_LIMIT)
+    upd("update-oversize", "Over 32,768 bytes, otherwise valid (its long link class is known and kept)",
+        update_bytes(big), refuse("malformed_policy_update"), also=big["link_class"])
+    extra = body(3, "require", ["SecP384r1MLKEM1024", "X25519MLKEM768"])
+    extra["note"] = "x"
+    upd("update-extra-field", "An extra field", update_bytes(extra), refuse("malformed_policy_update"))
+    upd("update-bad-mode", "mode is not offer or require", update_bytes(body(3, "strict", ["X25519MLKEM768"])),
+        refuse("malformed_policy_update"))
+    upd("update-unknown-group", "groups names one outside the table",
+        update_bytes(body(3, "require", ["SecP384r1MLKEM1024", "X448MLKEM1024"])), refuse("malformed_policy_update"))
+
+    return {"contract": "transport-security/v1", "key_sets": key_sets, "cases": cases}
+
+
+def render(corpus: dict[str, object]) -> bytes:
+    return (json.dumps(corpus, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--check", action="store_true", help="fail unless the committed files are reproduced")
+    args = parser.parse_args()
+    outputs = {SUITE_PATH: render(suite_corpus()), TRANSPORT_PATH: render(transport_corpus())}
+    if args.check:
+        stale = [p for p, data in outputs.items() if not p.exists() or p.read_bytes() != data]
+        for p in stale:
+            print(f"{p.relative_to(ROOT)}: not what the generator writes; regenerate it, never edit it by hand",
+                  file=sys.stderr)
+        return 1 if stale else 0
+    for p, data in outputs.items():
+        p.write_bytes(data)
+        print(f"wrote {p.relative_to(ROOT)} ({len(data):,} bytes)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

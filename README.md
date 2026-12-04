@@ -29,6 +29,7 @@ whole contract.
 | Operator Socket | [operator-socket/v3.md](operator-socket/v3.md) | `draft` | runtime `implemented-unreleased`, `unassessed` | `amendable` |
 | Commissioned safety binding | [commissioned-safety-binding/v1.md](commissioned-safety-binding/v1.md) | `draft` | producer (cli) `implemented-unreleased`, `unassessed`, verifier (cli) `implemented-unreleased`, `unassessed`, consumer (runtime) `shipped` in v2.5.0-rc.8, `unassessed` | `frozen` (2026-09-07), audit `complete` |
 | Commissioned safety binding | [commissioned-safety-binding/v2.md](commissioned-safety-binding/v2.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.11, `unassessed`, producer (cli) `implemented-unreleased`, `unassessed`, verifier (cli) `implemented-unreleased`, `unassessed` | `frozen` (2026-09-23), audit `complete` |
+| Data at rest | [data-at-rest/v1.md](data-at-rest/v1.md) | `draft` | none recorded | `amendable` |
 | Device configuration | [device-configuration/v1.md](device-configuration/v1.md) | `draft` | none recorded | `amendable` |
 | Device policy | [device-policy/v1.md](device-policy/v1.md) | `draft` | consumer (runtime) `shipped` in v0.9.0-beta.2, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Device policy | [device-policy/v2.md](device-policy/v2.md) | `draft` | consumer (runtime) `shipped` in v2.1.0, `unassessed` | `frozen` (2026-07-24), audit `complete` |
@@ -89,6 +90,7 @@ whole contract.
 | Schema descriptor core (next) | [schema-descriptor/v2.md](schema-descriptor/v2.md) | `draft` | none recorded | `amendable` |
 | Sensor configuration | [sensor-configuration/v1.md](sensor-configuration/v1.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.6, `unassessed` | `frozen` (2026-08-29), audit `complete` |
 | Sensor configuration (next) | [sensor-configuration/v2.md](sensor-configuration/v2.md) | `draft` | none recorded | `amendable` |
+| Signature suite | [signature-suite/v1.md](signature-suite/v1.md) | `draft` | none recorded | `amendable` |
 | Skill signing contract | [signing/v1.md](signing/v1.md) | `draft` | verifier (runtime) `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `1411814` (1 divergence); current `d2aba48` unassessed, issuer (skills-hub) `implemented-unreleased`, `unassessed`, verifier (sdk-python) `implemented-unreleased`, `unassessed` | `frozen` (2026-06-12), audit `complete` |
 | Skill signing contract | [signing/v2.md](signing/v2.md) | `draft` | none recorded | `amendable` |
 | Skill hook isolation | [skill-hook-isolation/v1.md](skill-hook-isolation/v1.md) | `draft` | none recorded | `amendable` |
@@ -99,6 +101,7 @@ whole contract.
 | Tier C Approval | [tier-c-approval/v1.md](tier-c-approval/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.12, `unassessed` | `frozen` (2026-10-01), audit `complete` |
 | Tier C Approval (next) | [tier-c-approval/v2.md](tier-c-approval/v2.md) | `draft` | none recorded | `amendable` |
 | Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `implemented-unreleased`, `unassessed` | `amendable` |
+| Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | none recorded | `amendable` |
 
 Companion documents carry no record of their own; see
 [VERSIONING.md](VERSIONING.md#companion-documents):
