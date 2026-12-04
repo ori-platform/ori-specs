@@ -1,0 +1,1493 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the runtime-release-bundle/v3 corpus against its contract.
+
+Every verdict in runtime-release-bundle/vectors-v3.json is recomputed here from
+runtime-release-bundle/v3.md, signature-suite/v1.md and
+ed25519-key-admission/v1.md, and each case's `input`; `expected` is only
+compared with the recomputation, and an accepted install's `kept_after` is
+recomputed too. This script shares no code with the generator. Ed25519 and
+ML-DSA-87 (pure, empty context) are verified with OpenSSL through
+pyca/cryptography; Ed25519 key admission is decided here with its own curve
+arithmetic.
+
+Held to:
+
+- layout: `contract`, `key_sets` (each public key is the one its seed derives),
+  `registries` (standard padded base64), and cases of exactly
+  {id, kind, description, input, expected};
+- load: the registry rules of *Key lifecycle* (strict JSON, exact fields,
+  schema, unique key_id, purpose, status, keys, Ed25519 admission, ML-DSA-87
+  length), then a public key in two key sets (compared by identity: an Ed25519
+  key with bit 255 cleared), then the installer's policy under the suite's load
+  rules and the two identifiers this purpose accepts;
+- install: *Verification order* steps 1 to 5: the 16,384-byte cap, a v2
+  envelope, the envelope's form and `signature_policies`, the signature set
+  under the suite's rules 1 to 6 and the installer's own policy, signer
+  selection through `key_id`, every component verified over
+  `ori.signature_suite.v1 NUL suite NUL message`, then the activation rule
+  against `kept`; `kept_after` is the candidate's `signature_policies`;
+- rollback: a prior release that predates this version, then the activation
+  rule against `kept`;
+- coverage: every item the *Vectors* section lists, recognised from the
+  recomputation, never from a description or a case id. An item counts only
+  where its condition is the only defect: switching off the guard that refused
+  the case lets it through, or leaves nothing further the model can decide
+  (unparsable bytes, an identifier no key verifies, a missing `signatures`).
+
+    check-runtime-release-bundle-vectors-v3 [--mutations] [--root DIR] [-v]
+
+`--mutations` corrupts the corpus (every expected verdict and reason, kept_after,
+signatures, stripped and reordered components, envelope fields, the installer
+policy, kept policies, the registry, the prior release, and the sole witness of
+each coverage item) and switches off or reorders each rule of the model, and
+requires the checker to refuse each mutant: a mutant is refused when it yields a
+failure the unmutated corpus does not. Switching off a guard no case exercises,
+or reordering steps no case puts in conflict, is reported as informational: its
+survival is a corpus gap outside the coverage list, not a checker defect.
+
+Reading taken where the text is silent (see INSTALLER_POLICY_REGISTRY_ORDER):
+the installer's own policy is refused at load for breaking "the suite's load
+rules or [accepting] an identifier other than ed25519 and ml-dsa-87"; the
+suite's load rules do not include registry order, and v3 adds registry order
+only for `signature_policies`. An installer policy out of registry order
+therefore loads here.
+
+Limits: Ed25519 verification is OpenSSL's; registry keys are admitted here
+first. Signatures are verified, not reproduced: byte reproduction is the
+generator's gate. Step 6 and `crypto_unavailable` are not modelled, as the
+contract states. That an oversize envelope is refused before parsing is not
+shown by a corpus.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import copy
+import itertools
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import ed25519, mldsa
+
+# identifier: (public key bytes, signature bytes), in the suite's registry order.
+ALGS = {"ed25519": (32, 64), "ml-dsa-65": (1952, 3309), "ml-dsa-87": (2592, 4627)}
+REGISTRY_ORDER = tuple(ALGS)
+ED, MD65, MD87 = REGISTRY_ORDER
+PURPOSE = "runtime_release_bundle"
+PURPOSE_IDS = (ED, MD87)
+MAX_INT = 2**53 - 1
+SIZE_CAP = 16_384
+SCHEMA_V3 = "ori.runtime_release_bundle_signature.v2"
+SCHEMA_V2 = "ori.runtime_release_bundle_signature.v1"
+REGISTRY_SCHEMA = "ori.runtime_release_keys.v2"
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+STATUSES = ("active", "verify_only", "revoked")
+ENVELOPE_FIELDS = ("artifact", "artifact_sha256", "artifact_size", "key_id", "runtime_version",
+                   "schema", "signature_policies", "signatures", "target")
+V2_FIELDS = ("artifact", "artifact_sha256", "artifact_size", "key_id", "runtime_version",
+             "schema", "signature", "target")
+STRING_FIELDS = ("artifact", "artifact_sha256", "key_id", "runtime_version", "schema", "target")
+SHA256_RE = re.compile(r"sha256:[0-9a-f]{64}")
+B64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+
+# The one reading this checker takes where the text is silent; see the docstring.
+INSTALLER_POLICY_REGISTRY_ORDER = False
+
+REASONS = {
+    "load": ("invalid_release_key_registry", "shared_release_key", "invalid_signature_policy"),
+    "install": ("invalid_signature_envelope", "release_predates_contract", "malformed_signature_set",
+                "unknown_algorithm", "algorithm_not_accepted", "missing_required_component",
+                "untrusted_release_key", "signature_verification_failed", "release_policy_rollback"),
+    "rollback": ("release_policy_rollback", "release_predates_contract"),
+}
+
+# --------------------------------------------------------------------------- guard codes
+
+REGISTRY_CODES = (
+    "reg.json.utf8", "reg.json.syntax", "reg.json.duplicate", "reg.json.number", "reg.type",
+    "reg.fields.missing", "reg.fields.unknown", "reg.schema", "entry.fields.missing",
+    "entry.fields.unknown", "reg.key_id.unique", "reg.purpose", "reg.status", "reg.keys.empty",
+    "reg.keys.name", "reg.keys.type", "reg.keys.base64", "reg.ed25519.admission", "reg.mldsa.length",
+)
+POLICY_RULES = ("unknown_id", "duplicate", "empty_required", "not_subset", "both_mldsa", "no_room")
+INSTALLER_POLICY_CODES = tuple(f"policy.{r}" for r in POLICY_RULES) + ("policy.purpose_ids", "policy.order",
+                                                                      "policy.type")
+FORM_CODES = (
+    "json.utf8", "json.syntax", "json.duplicate", "not_object", "json.number", "fields.missing",
+    "fields.unknown", "schema", "type", "sha256", "artifact_size", "policies.type", "policies.purpose",
+    "policies.fields", "policies.generation", "policies.lists",
+) + tuple(f"declared.{r}" for r in POLICY_RULES) + ("declared.order", "declared.purpose_ids")
+SET_CODES = ("set.rule1", "set.rule2", "set.rule3", "set.rule4", "set.rule5", "set.rule6")
+ACTIVATION_CODES = ("activation.omitted", "activation.lower", "activation.same_generation")
+
+
+def step_of(code: str) -> float:
+    if code == "size":
+        return 1
+    if code == "predates":
+        return 2
+    if code in FORM_CODES:
+        return 3
+    if code.startswith("set."):
+        return 4.1
+    return {"not_accepted": 4.2, "missing_required": 4.3, "signer.unknown": 4.4, "signer.revoked": 4.4,
+            "signer.incomplete": 4.4, "signature": 4.5}.get(code, 5 if code.startswith("activation.") else 9)
+
+
+def reason_of(code: str) -> str:
+    if code in REGISTRY_CODES:
+        return "invalid_release_key_registry"
+    if code == "shared":
+        return "shared_release_key"
+    if code in INSTALLER_POLICY_CODES:
+        return "invalid_signature_policy"
+    if code in ("size",) or code in FORM_CODES:
+        return "invalid_signature_envelope"
+    if code == "predates":
+        return "release_predates_contract"
+    if code == "set.rule2":
+        return "unknown_algorithm"
+    if code in SET_CODES:
+        return "malformed_signature_set"
+    if code == "not_accepted":
+        return "algorithm_not_accepted"
+    if code == "missing_required":
+        return "missing_required_component"
+    if code.startswith("signer."):
+        return "untrusted_release_key"
+    if code == "signature":
+        return "signature_verification_failed"
+    if code in ACTIVATION_CODES:
+        return "release_policy_rollback"
+    raise AssertionError(code)
+
+
+class Failure(Exception):
+    """The corpus disagrees with the contract, or is not shaped as the contract states."""
+
+
+class Unprobeable(Exception):
+    """With the guards switched off so far, the decision cannot be carried further."""
+
+
+@dataclass(frozen=True)
+class Model:
+    """The rules as the contract states them; mutants switch rules off or reorder them."""
+
+    off: frozenset[str] = frozenset()
+    install_steps: tuple[str, ...] = ("size", "version", "form", "set", "accepted", "required", "signer",
+                                      "signature", "activation")
+    load_steps: tuple[str, ...] = ("registry", "shared", "policy")
+    rollback_steps: tuple[str, ...] = ("predates", "activation")
+    policy_order: bool = INSTALLER_POLICY_REGISTRY_ORDER
+
+
+# --------------------------------------------------------------------------- strict JSON
+
+@dataclass(frozen=True)
+class BadNumber:
+    """A JSON number strict JSON refuses: a fraction, an exponent, NaN/Infinity or out of range."""
+
+    text: str
+
+
+def _parse_int(text: str) -> Any:
+    if text.startswith("-"):
+        return BadNumber(text)
+    value = int(text)
+    return value if value <= MAX_INT else BadNumber(text)
+
+
+def parse_json(raw: bytes) -> tuple[Any, list[str]]:
+    """Parse as RFC 8259 UTF-8 JSON, returning the value and the strict-JSON defects found.
+
+    Duplicate members keep the last value; refused numbers stay as BadNumber in place.
+    Raises ValueError with "utf8" or "syntax" when the bytes are not JSON at all.
+    """
+    defects: list[str] = []
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError("utf8") from exc
+    if text.startswith("﻿"):
+        raise ValueError("syntax")
+
+    def pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        keys = [k for k, _ in items]
+        if len(set(keys)) != len(keys):
+            defects.append("duplicate")
+        return dict(items)
+
+    try:
+        value = json.loads(text, object_pairs_hook=pairs, parse_float=BadNumber,
+                           parse_int=_parse_int, parse_constant=BadNumber)
+    except (json.JSONDecodeError, RecursionError) as exc:
+        raise ValueError("syntax") from exc
+    return value, defects
+
+
+def bad_numbers(value: Any) -> bool:
+    if isinstance(value, BadNumber):
+        return True
+    if isinstance(value, dict):
+        return any(bad_numbers(v) for v in value.values())
+    if isinstance(value, list):
+        return any(bad_numbers(v) for v in value)
+    return False
+
+
+def canonical(value: Any) -> str:
+    """v2's canonical JSON: sorted keys, compact, UTF-8, unescaped Unicode."""
+    if isinstance(value, BadNumber):  # only reachable with a strict-JSON guard switched off
+        return value.text
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k, ensure_ascii=False) + ":" + canonical(value[k])
+                              for k in sorted(value)) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(canonical(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
+def b64_canonical(text: Any) -> bytes | None:
+    """Standard padded base64 that re-encodes to the same text, or None."""
+    if not isinstance(text, str) or len(text) % 4 or not B64_RE.fullmatch(text):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except binascii.Error:
+        return None
+    return raw if base64.b64encode(raw).decode("ascii") == text else None
+
+
+def is_uint(value: Any) -> bool:
+    return type(value) is int and 0 <= value <= MAX_INT
+
+
+# --------------------------------------------------------------------------- Ed25519 admission
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = (-121665 * pow(121666, -1, P)) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+IDENTITY = (0, 1, 1, 0)
+
+
+def _add(a: tuple[int, ...], b: tuple[int, ...]) -> tuple[int, ...]:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % P
+    bb = (y1 + x1) * (y2 + x2) % P
+    cc = t1 * 2 * D * t2 % P
+    dd = z1 * 2 * z2 % P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % P, g * h % P, f * g % P, e * h % P)
+
+
+def _mul(k: int, point: tuple[int, ...]) -> tuple[int, ...]:
+    acc = IDENTITY
+    while k:
+        if k & 1:
+            acc = _add(acc, point)
+        point = _add(point, point)
+        k >>= 1
+    return acc
+
+
+def _is_identity(point: tuple[int, ...]) -> bool:
+    x, y, z, _ = point
+    return x % P == 0 and (y - z) % P == 0
+
+
+_ADMISSION: dict[bytes, str | None] = {}
+
+
+def ed25519_refusal(key: bytes) -> str | None:
+    """The ed25519-key-admission/v1 clause that refuses `key`, or None when admitted."""
+    if key in _ADMISSION:
+        return _ADMISSION[key]
+    clause: str | None = None
+    if len(key) != 32:
+        clause = "length"
+    else:
+        n = int.from_bytes(key, "little")
+        y, sign = n & ((1 << 255) - 1), n >> 255
+        if y >= P:
+            clause = "non_canonical"
+        else:
+            u, v = (y * y - 1) % P, (D * y * y + 1) % P
+            x2 = u * pow(v, -1, P) % P
+            x = pow(x2, (P + 3) // 8, P)
+            if x * x % P != x2:
+                x = x * SQRT_M1 % P
+            if x * x % P != x2:
+                clause = "off_curve"
+            elif x == 0 and sign:
+                clause = "invalid_sign"
+            else:
+                if x & 1 != sign:
+                    x = P - x
+                point = (x, y, 1, x * y % P)
+                if _is_identity(_mul(8, point)):
+                    clause = "small_order"
+                elif not _is_identity(_mul(L, point)):
+                    clause = "mixed_order"
+    _ADMISSION[key] = clause
+    return clause
+
+
+def key_identity(alg: str, key: bytes) -> tuple[str, bytes]:
+    """ed25519-key-admission/v1 *Recognising a key*: compare an Ed25519 key with bit 255 cleared."""
+    if alg == ED and len(key) == 32:
+        return ("ed25519", key[:31] + bytes([key[31] & 0x7F]))
+    return (alg, key)
+
+
+# --------------------------------------------------------------------------- signatures
+
+_VERIFY: dict[tuple[str, bytes, bytes, bytes], bool] = {}
+
+
+def verify(alg: str, public: bytes, sig: bytes, data: bytes) -> bool:
+    memo = (alg, public, sig, data)
+    if memo in _VERIFY:
+        return _VERIFY[memo]
+    try:
+        if alg == ED:
+            ed25519.Ed25519PublicKey.from_public_bytes(public).verify(sig, data)
+        elif alg == MD87:
+            mldsa.MLDSA87PublicKey.from_public_bytes(public).verify(sig, data, b"")
+        else:
+            mldsa.MLDSA65PublicKey.from_public_bytes(public).verify(sig, data, b"")
+        ok = True
+    except (InvalidSignature, ValueError):
+        ok = False
+    _VERIFY[memo] = ok
+    return ok
+
+
+def derive(alg: str, seed: bytes) -> bytes:
+    if alg == ED:
+        return ed25519.Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    cls = mldsa.MLDSA87PrivateKey if alg == MD87 else mldsa.MLDSA65PrivateKey
+    return cls.from_seed_bytes(seed).public_key().public_bytes_raw()
+
+
+def sign(alg: str, seed: bytes, data: bytes) -> bytes:
+    if alg == ED:
+        return ed25519.Ed25519PrivateKey.from_private_bytes(seed).sign(data)
+    cls = mldsa.MLDSA87PrivateKey if alg == MD87 else mldsa.MLDSA65PrivateKey
+    return cls.from_seed_bytes(seed).sign(data)
+
+
+def envelope_message(envelope: dict[str, Any]) -> bytes:
+    body = {k: v for k, v in envelope.items() if k != "signatures"}
+    return SCHEMA_V3.encode("ascii") + b"\0" + canonical(body).encode("utf-8")
+
+
+def signing_input(algs: list[str], message: bytes) -> bytes:
+    return SUITE_DOMAIN + b"\0" + ",".join(algs).encode("ascii") + b"\0" + message
+
+
+def registry_sorted(algs: list[str]) -> list[str]:
+    return sorted(algs, key=REGISTRY_ORDER.index)
+
+
+# --------------------------------------------------------------------------- policies
+
+def policy_codes(policy: Any, *, order: bool, purpose_ids: bool) -> list[str]:
+    """Rule names a policy breaks: the suite's load rules, then registry order and this purpose's ids."""
+    if not (isinstance(policy, dict) and set(policy) == {"generation", "accepted", "required"}):
+        return ["fields"]
+    gen, acc, req = policy["generation"], policy["accepted"], policy["required"]
+    out: list[str] = []
+    if not is_uint(gen):
+        out.append("generation")
+    if not (isinstance(acc, list) and isinstance(req, list) and all(isinstance(i, str) for i in acc + req)):
+        return out + ["lists"]
+    if any(i not in ALGS for i in acc + req):
+        out.append("unknown_id")
+    if len(set(acc)) != len(acc) or len(set(req)) != len(req):
+        out.append("duplicate")
+    if not req:
+        out.append("empty_required")
+    if not set(req) <= set(acc):
+        out.append("not_subset")
+    if MD65 in acc and MD87 in acc:
+        out.append("both_mldsa")
+    if is_uint(gen) and gen > MAX_INT - len(set(acc) - set(req)):
+        out.append("no_room")
+    if order:
+        for ids in (acc, req):
+            known = [i for i in ids if i in ALGS]
+            if known != registry_sorted(known):
+                out.append("order")
+                break
+    if purpose_ids and any(i in ALGS and i not in PURPOSE_IDS for i in acc + req):
+        out.append("purpose_ids")
+    return out
+
+
+def same_policy(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    return (a["generation"] == b["generation"] and a["accepted"] == b["accepted"]
+            and a["required"] == b["required"])
+
+
+def activation_code(kept: dict[str, Any], declared: dict[str, Any], off: frozenset[str]) -> str | None:
+    """The activation rule: for each kept purpose, declared, not lower, not different at the same generation."""
+    for purpose in sorted(kept):
+        mine = kept[purpose]
+        theirs = declared.get(purpose)
+        if not isinstance(theirs, dict) or not is_uint(theirs.get("generation")):
+            if "activation.omitted" not in off:
+                return "activation.omitted"
+            continue
+        lower = theirs["generation"] < mine["generation"]
+        if lower and "activation.lower" not in off:
+            return "activation.lower"
+        differs = theirs["generation"] == mine["generation"] and not same_policy(mine, theirs)
+        if differs and "activation.same_generation" not in off:
+            return "activation.same_generation"
+    return None
+
+
+# --------------------------------------------------------------------------- load
+
+@dataclass
+class Registry:
+    sets: dict[str, dict[str, Any]]  # key_id -> {"status", "keys": {alg: bytes}}
+
+
+def registry_codes(raw: bytes) -> tuple[list[str], Registry | None]:
+    """Every registry rule `raw` breaks, in the text's order, and the registry as far as it reads."""
+    codes: list[str] = []
+    try:
+        doc, defects = parse_json(raw)
+    except ValueError as exc:
+        return [f"reg.json.{exc}"], None
+    if defects:
+        codes.append("reg.json.duplicate")
+    if bad_numbers(doc):
+        codes.append("reg.json.number")
+    if not isinstance(doc, dict):
+        return codes + ["reg.type"], None
+    if {"key_sets", "schema"} - set(doc):
+        codes.append("reg.fields.missing")
+    if set(doc) - {"key_sets", "schema"}:
+        codes.append("reg.fields.unknown")
+    if "schema" in doc and doc["schema"] != REGISTRY_SCHEMA:
+        codes.append("reg.schema")
+    entries = doc.get("key_sets", [])
+    if not isinstance(entries, list):
+        return codes + ["reg.type"], None
+    sets: dict[str, dict[str, Any]] = {}
+    seen_ids: list[Any] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            codes.append("reg.type")
+            continue
+        fields = {"key_id", "keys", "purpose", "status"}
+        if fields - set(entry):
+            codes.append("entry.fields.missing")
+        if set(entry) - fields:
+            codes.append("entry.fields.unknown")
+        key_id = entry.get("key_id")
+        if "key_id" in entry:
+            if not isinstance(key_id, str):
+                codes.append("reg.type")
+            elif key_id in seen_ids:
+                codes.append("reg.key_id.unique")
+            seen_ids.append(key_id)
+        if "purpose" in entry and entry["purpose"] != PURPOSE:
+            codes.append("reg.purpose")
+        if "status" in entry and entry["status"] not in STATUSES:
+            codes.append("reg.status")
+        keys: dict[str, bytes] = {}
+        if "keys" in entry:
+            members = entry["keys"]
+            if not isinstance(members, dict):
+                codes.append("reg.type")
+                members = {}
+            elif not members:
+                codes.append("reg.keys.empty")
+            for name, value in members.items():
+                if name not in PURPOSE_IDS:
+                    codes.append("reg.keys.name")
+                    continue
+                if not isinstance(value, str):
+                    codes.append("reg.keys.type")
+                    continue
+                key = b64_canonical(value)
+                if key is None:
+                    codes.append("reg.keys.base64")
+                    continue
+                if name == ED and ed25519_refusal(key) is not None:
+                    codes.append("reg.ed25519.admission")
+                    continue
+                if name == MD87 and len(key) != ALGS[MD87][0]:
+                    codes.append("reg.mldsa.length")
+                    continue
+                keys[name] = key
+        if isinstance(key_id, str):
+            sets.setdefault(key_id, {"status": entry.get("status"), "keys": keys})
+    ordered = [c for c in REGISTRY_CODES if c in codes]
+    return ordered, Registry(sets)
+
+
+def shared_key(reg: Registry, by_identity: bool = True) -> bool:
+    owner: dict[tuple[str, bytes], str] = {}
+    for key_id, ks in reg.sets.items():
+        for alg, key in ks["keys"].items():
+            ident = key_identity(alg, key) if by_identity else (alg, key)
+            if ident in owner and owner[ident] != key_id:
+                return True
+            owner[ident] = key_id
+    return False
+
+
+def installer_policy_codes(policy: Any, model: Model) -> list[str]:
+    return [f"policy.{c}" if f"policy.{c}" in INSTALLER_POLICY_CODES else "policy.type"
+            for c in policy_codes(policy, order=model.policy_order, purpose_ids=True)]
+
+
+@dataclass
+class Outcome:
+    code: str | None  # None: accepted
+    kept_after: dict[str, Any] | None = None
+
+    @property
+    def reason(self) -> str | None:
+        return None if self.code is None else reason_of(self.code)
+
+
+def decide_load(raw: bytes, policy: Any, model: Model, off: frozenset[str]) -> Outcome:
+    off = off | model.off
+    for step in model.load_steps:
+        if step == "registry":
+            codes, reg = registry_codes(raw)
+            live = [c for c in codes if c not in off]
+            if live:
+                return Outcome(live[0])
+            if reg is None:
+                raise Unprobeable
+        elif step == "shared":
+            _, reg = registry_codes(raw)
+            if reg is not None and "shared" not in off and shared_key(reg, "identity" not in off):
+                return Outcome("shared")
+        else:
+            live = [c for c in installer_policy_codes(policy, model) if c not in off]
+            if live:
+                return Outcome(live[0])
+    return Outcome(None)
+
+
+# --------------------------------------------------------------------------- install
+
+@dataclass
+class Context:
+    registries: dict[str, bytes]
+    material: dict[str, dict[str, tuple[bytes, bytes]]]  # key set id -> alg -> (seed, public)
+
+
+class Install:
+    """One envelope decided under *Verification order*, steps 1 to 5."""
+
+    def __init__(self, inp: dict[str, Any], ctx: Context, model: Model, off: frozenset[str]):
+        self.inp, self.ctx, self.model = inp, ctx, model
+        self.off = off | model.off
+        self.raw = base64.b64decode(inp["envelope_b64"])
+        _, reg = registry_codes(ctx.registries[inp["registry"]])
+        assert reg is not None
+        self.reg = reg
+        self.policy = inp["policy"]
+        self.kept = inp["kept"]
+        self._parsed: tuple[Any, list[str]] | None | str = "unset"
+
+    def guard(self, code: str, broken: bool) -> None:
+        if broken and code not in self.off:
+            raise RefusedAt(code)
+
+    # parsing is shared by steps 2 and 3
+    def parsed(self) -> tuple[Any, list[str]] | None:
+        if self._parsed == "unset":
+            try:
+                self._parsed = parse_json(self.raw)
+            except ValueError as exc:
+                self._parsed = None
+                self._parse_error = str(exc)
+        return self._parsed  # type: ignore[return-value]
+
+    def envelope(self) -> dict[str, Any]:
+        parsed = self.parsed()
+        if parsed is None or not isinstance(parsed[0], dict):
+            raise Unprobeable
+        return parsed[0]
+
+    def step_size(self) -> None:
+        self.guard("size", len(self.raw) > SIZE_CAP)
+
+    def step_version(self) -> None:
+        parsed = self.parsed()
+        if parsed is None:
+            return
+        value, defects = parsed
+        strict = not defects and not bad_numbers(value)
+        self.guard("predates", strict and isinstance(value, dict) and value.get("schema") == SCHEMA_V2)
+
+    def step_form(self) -> None:
+        parsed = self.parsed()
+        if parsed is None:
+            self.guard(f"json.{self._parse_error}", True)
+            raise Unprobeable
+        value, defects = parsed
+        self.guard("json.duplicate", bool(defects))
+        self.guard("not_object", not isinstance(value, dict))
+        if not isinstance(value, dict):
+            raise Unprobeable
+        env = value
+        # Numbers outside the two numeric fields are judged as strict JSON; those two by their own rule.
+        rest = {k: v for k, v in env.items() if k not in ("artifact_size", "signature_policies")}
+        policies = env.get("signature_policies")
+        if isinstance(policies, dict):
+            rest["__policies"] = [{k: v for k, v in p.items() if k != "generation"} if isinstance(p, dict) else p
+                                  for p in policies.values()]
+        else:
+            rest["__policies"] = policies
+        self.guard("json.number", bad_numbers(rest))
+        self.guard("fields.missing", bool(set(ENVELOPE_FIELDS) - set(env)))
+        self.guard("fields.unknown", bool(set(env) - set(ENVELOPE_FIELDS)))
+        self.guard("schema", "schema" in env and env["schema"] != SCHEMA_V3)
+        self.guard("type", any(f in env and not isinstance(env[f], str) for f in STRING_FIELDS))
+        self.guard("sha256", isinstance(env.get("artifact_sha256"), str)
+                   and not SHA256_RE.fullmatch(env["artifact_sha256"]))
+        self.guard("artifact_size", "artifact_size" in env and not is_uint(env["artifact_size"]))
+        if "signature_policies" not in env:
+            return
+        self.guard("policies.type", not isinstance(policies, dict))
+        if not isinstance(policies, dict):
+            raise Unprobeable
+        self.guard("policies.purpose", PURPOSE not in policies)
+        for purpose in sorted(policies):
+            for code in policy_codes(policies[purpose], order=True, purpose_ids=purpose == PURPOSE):
+                self.guard(f"policies.{code}" if code in ("fields", "generation", "lists") else f"declared.{code}",
+                           True)
+        if "signatures" not in env:
+            raise Unprobeable
+
+    def components(self) -> list[tuple[str, bytes]]:
+        env = self.envelope()
+        if "signatures" not in env:
+            raise Unprobeable
+        sigs = env["signatures"]
+        rule1 = not (isinstance(sigs, list) and sigs and all(isinstance(s, str) for s in sigs))
+        self.guard("set.rule1", rule1)
+        if rule1:
+            raise Unprobeable
+        self.guard("set.rule2", any(":" not in s or s.split(":", 1)[0] not in ALGS for s in sigs))
+        if any(":" not in s or s.split(":", 1)[0] not in ALGS for s in sigs):
+            raise Unprobeable
+        pairs = [(s.split(":", 1)[0], s.split(":", 1)[1]) for s in sigs]
+        decoded = [b64_canonical(text) for _, text in pairs]
+        self.guard("set.rule3", any(d is None for d in decoded))
+        if any(d is None for d in decoded):  # rule 3 switched off: read the text leniently
+            try:
+                decoded = [base64.b64decode(text + "=" * (-len(text) % 4)) for _, text in pairs]
+            except binascii.Error as exc:
+                raise Unprobeable from exc
+        self.guard("set.rule4", any(len(d) != ALGS[a][1] for (a, _), d in zip(pairs, decoded, strict=True)))
+        algs = [a for a, _ in pairs]
+        self.guard("set.rule5", len(set(algs)) != len(algs))
+        # Non-decreasing registry order, so that a duplicate breaks rule 5 alone.
+        self.guard("set.rule6", algs != registry_sorted(algs))
+        return [(a, d) for (a, _), d in zip(pairs, decoded, strict=True)]  # type: ignore[misc]
+
+    def step_set(self) -> None:
+        self.components()
+
+    def step_accepted(self) -> None:
+        self.guard("not_accepted", any(a not in self.policy["accepted"] for a, _ in self.components()))
+
+    def step_required(self) -> None:
+        present = {a for a, _ in self.components()}
+        self.guard("missing_required", any(a not in present for a in self.policy["required"]))
+
+    def step_signer(self) -> None:
+        key_id = self.envelope().get("key_id")
+        if not isinstance(key_id, str):  # only reachable with the type guard switched off
+            raise Unprobeable
+        ks = self.reg.sets.get(key_id) if isinstance(key_id, str) else None
+        self.guard("signer.unknown", ks is None)
+        if ks is None:
+            return
+        self.guard("signer.revoked", ks["status"] == "revoked")
+        self.guard("signer.incomplete", any(a not in ks["keys"] for a, _ in self.components()))
+
+    def candidate_keys(self, alg: str) -> list[bytes]:
+        """The key `key_id` selects; with signer selection switched off, any key known for `alg`."""
+        key_id = self.envelope().get("key_id")
+        ks = self.reg.sets.get(key_id) if isinstance(key_id, str) else None
+        if ks is not None and alg in ks["keys"]:
+            return [ks["keys"][alg]]
+        if {"signer.unknown", "signer.incomplete"} & self.off:
+            known = [k["keys"][alg] for k in self.reg.sets.values() if alg in k["keys"]]
+            known += [m[alg][1] for m in self.ctx.material.values() if alg in m]
+            return known
+        return []
+
+    def component_ok(self, alg: str, sig: bytes, data: bytes) -> bool:
+        return any(verify(alg, key, sig, data) for key in self.candidate_keys(alg))
+
+    def step_signature(self) -> None:
+        comps = self.components()
+        algs = registry_sorted([a for a, _ in comps])
+        data = signing_input(algs, envelope_message(self.envelope()))
+        self.guard("signature", not all(self.component_ok(a, s, data) for a, s in comps))
+
+    def declared(self) -> dict[str, Any]:
+        policies = self.envelope().get("signature_policies")
+        return policies if isinstance(policies, dict) else {}
+
+    def step_activation(self) -> None:
+        code = activation_code(self.kept, self.declared(), self.off)
+        if code is not None:
+            raise RefusedAt(code)
+
+    def decide(self) -> Outcome:
+        try:
+            for step in self.model.install_steps:
+                getattr(self, f"step_{step}")()
+        except RefusedAt as refusal:
+            return Outcome(refusal.code)
+        return Outcome(None, kept_after=plain(self.declared()))
+
+
+class RefusedAt(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def plain(value: Any) -> Any:
+    return json.loads(canonical(value)) if not bad_numbers(value) else value
+
+
+def decide_rollback(inp: dict[str, Any], model: Model, off: frozenset[str]) -> Outcome:
+    off = off | model.off
+    prior = inp["prior"]
+    for step in model.rollback_steps:
+        if step == "predates":
+            if not prior["implements_contract"] and "predates" not in off:
+                return Outcome("predates")
+        else:
+            code = activation_code(inp["kept"], prior["policies"], off)
+            if code is not None:
+                return Outcome(code)
+    return Outcome(None)
+
+
+# --------------------------------------------------------------------------- the corpus
+
+def load_corpus(root: pathlib.Path) -> dict[str, Any]:
+    raw = (root / "runtime-release-bundle" / "vectors-v3.json").read_bytes()
+    value, defects = parse_json(raw)
+    if defects or bad_numbers(value):
+        raise Failure("vectors-v3.json is not strict JSON")
+    return value
+
+
+def read_layout(doc: dict[str, Any]) -> Context:
+    if set(doc) != {"contract", "key_sets", "registries", "cases"}:
+        raise Failure(f"layout: top-level fields are {sorted(doc)}")
+    if doc["contract"] != "runtime-release-bundle/v3":
+        raise Failure(f"layout: contract is {doc['contract']!r}")
+    material: dict[str, dict[str, tuple[bytes, bytes]]] = {}
+    for set_id, members in doc["key_sets"].items():
+        material[set_id] = {}
+        for alg, entry in members.items():
+            if alg not in ALGS or set(entry) != {"seed_hex", "public_b64"}:
+                raise Failure(f"layout: key set {set_id} member {alg} is malformed")
+            if not re.fullmatch(r"[0-9a-f]{64}", entry["seed_hex"]):
+                raise Failure(f"layout: key set {set_id} {alg} seed_hex is not 32 bytes of hex")
+            seed = bytes.fromhex(entry["seed_hex"])
+            public = b64_canonical(entry["public_b64"])
+            if public is None or len(public) != ALGS[alg][0] or derive(alg, seed) != public:
+                raise Failure(f"layout: key set {set_id} {alg} public_b64 is not the key its seed derives")
+            material[set_id][alg] = (seed, public)
+    registries: dict[str, bytes] = {}
+    for reg_id, text in doc["registries"].items():
+        raw = b64_canonical(text)
+        if raw is None:
+            raise Failure(f"layout: registry {reg_id} is not standard padded base64")
+        registries[reg_id] = raw
+    return Context(registries, material)
+
+
+def check_policy_input(where: str, policy: Any) -> None:
+    if policy_codes(policy, order=True, purpose_ids=False):
+        raise Failure(f"{where}: is not a policy the contract can hold")
+
+
+@dataclass
+class Record:
+    case: dict[str, Any]
+    outcome: Outcome
+    chain: list[str]
+    complete: bool
+    facts: dict[str, Any] = field(default_factory=dict)
+
+
+def evaluate(case: dict[str, Any], ctx: Context, model: Model) -> Record:
+    kind, inp = case["kind"], case["input"]
+    if kind == "load":
+        if set(inp) != {"registry", "policy"} or inp["registry"] not in ctx.registries:
+            raise Failure(f"case {case['id']}: input is not a load input")
+        raw = ctx.registries[inp["registry"]]
+
+        def run(off: frozenset[str]) -> Outcome:
+            return decide_load(raw, inp["policy"], model, off)
+    elif kind == "install":
+        if set(inp) != {"registry", "policy", "kept", "envelope_b64"} or inp["registry"] not in ctx.registries:
+            raise Failure(f"case {case['id']}: input is not an install input")
+        if b64_canonical(inp["envelope_b64"]) is None:
+            raise Failure(f"case {case['id']}: envelope_b64 is not standard padded base64")
+        if decide_load(ctx.registries[inp["registry"]], inp["policy"], Model(), frozenset()).code is not None:
+            raise Failure(f"case {case['id']}: the install's registry and policy do not load")
+        for purpose, policy in inp["kept"].items():
+            check_policy_input(f"case {case['id']}: kept {purpose}", policy)
+
+        def run(off: frozenset[str]) -> Outcome:
+            return Install(inp, ctx, model, off).decide()
+    elif kind == "rollback":
+        if set(inp) != {"kept", "prior"} or set(inp["prior"]) != {"implements_contract", "policies"} \
+                or type(inp["prior"]["implements_contract"]) is not bool:
+            raise Failure(f"case {case['id']}: input is not a rollback input")
+        for purpose, policy in itertools.chain(inp["kept"].items(), inp["prior"]["policies"].items()):
+            check_policy_input(f"case {case['id']}: policy {purpose}", policy)
+
+        def run(off: frozenset[str]) -> Outcome:
+            return decide_rollback(inp, model, off)
+    else:
+        raise Failure(f"case {case['id']}: unknown kind {kind!r}")
+
+    try:
+        outcome = run(frozenset())
+    except Unprobeable as exc:  # the unmodified model always decides
+        raise Failure(f"case {case['id']}: the model could not decide it") from exc
+    # Probe: switch off each refusing guard in turn; the chain lists every defect reached.
+    chain: list[str] = []
+    off: frozenset[str] = frozenset()
+    current, complete = outcome, False
+    while True:
+        if current.code is None:
+            complete = True
+            break
+        chain.append(current.code)
+        off = off | {current.code}
+        if len(chain) > 8:
+            break
+        try:
+            current = run(off)
+        except Unprobeable:
+            break
+    return Record(case, outcome, chain, complete)
+
+
+def install_facts(rec: Record, ctx: Context, model: Model, accepted_installs: list[Record]) -> None:
+    inp = rec.case["input"]
+    raw = base64.b64decode(inp["envelope_b64"])
+    facts = rec.facts
+    facts["size"] = len(raw)
+    inst = Install(inp, ctx, model, frozenset(rec.chain))
+    try:
+        env = inst.envelope()
+    except Unprobeable:
+        return
+    facts["env"] = env
+    sigs = env.get("signatures")
+    if isinstance(sigs, list) and all(isinstance(s, str) and ":" in s for s in sigs):
+        facts["algs"] = [s.split(":", 1)[0] for s in sigs]
+    key_id = env.get("key_id")
+    ks = inst.reg.sets.get(key_id) if isinstance(key_id, str) else None
+    facts["status"] = ks["status"] if ks else None
+    declared = env.get("signature_policies")
+    facts["declared"] = declared if isinstance(declared, dict) else None
+    # Decided under the declared policy instead of the installer's, for the weaker/stronger items.
+    if isinstance(declared, dict) and isinstance(declared.get(PURPOSE), dict) \
+            and not policy_codes(declared[PURPOSE], order=True, purpose_ids=True):
+        alt = dict(inp, policy=declared[PURPOSE])
+        facts["under_declared"] = Install(alt, ctx, model, frozenset()).decide().reason
+    if rec.chain[:1] == ["signature"]:
+        facts["diagnosis"] = diagnose(inst)
+        facts["field_changed"] = any(
+            a.facts.get("env", {}).get("signatures") == sigs
+            and len({k for k in set(env) | set(a.facts["env"]) if k != "signatures"
+                     and env.get(k) != a.facts["env"].get(k)}) == 1
+            for a in accepted_installs if a is not rec)
+
+
+def diagnose(inst: Install) -> list[str]:
+    """For each component, what its signature verifies over, if not this envelope's signing input."""
+    comps = inst.components()
+    env = inst.envelope()
+    algs = registry_sorted([a for a, _ in comps])
+    message = envelope_message(env)
+    v2_message = SCHEMA_V2.encode() + b"\0" + canonical({k: v for k, v in env.items() if k != "signatures"}).encode()
+    out = []
+    for alg, sig in comps:
+        if inst.component_ok(alg, sig, signing_input(algs, message)):
+            out.append("valid")
+            continue
+        found = None
+        for n in range(1, len(PURPOSE_IDS) + 1):
+            for other in itertools.combinations(PURPOSE_IDS, n):
+                other_l = list(other)
+                if alg in other_l and other_l != algs and inst.component_ok(alg, sig, signing_input(other_l, message)):
+                    found = "stripped" if set(other_l) > set(algs) else "added" if set(other_l) < set(algs) else "suite"
+        if found is None and (inst.component_ok(alg, sig, message) or inst.component_ok(alg, sig, v2_message)):
+            found = "unwrapped"
+        out.append(found or "foreign")
+    return out
+
+
+# --------------------------------------------------------------------------- coverage
+
+S1 = {"generation": 1, "accepted": [ED, MD87], "required": [ED]}
+S3 = {"generation": 2, "accepted": [ED, MD87], "required": [ED, MD87]}
+
+
+def v2_valid(rec: Record, ctx: Context) -> bool:
+    """A v2 envelope under runtime-release-bundle/v2: exact fields, signed over v2's message."""
+    raw = base64.b64decode(rec.case["input"]["envelope_b64"])
+    try:
+        env, defects = parse_json(raw)
+    except ValueError:
+        return False
+    if defects or not isinstance(env, dict) or set(env) != set(V2_FIELDS):
+        return False
+    sig = env["signature"]
+    if not (isinstance(sig, str) and sig.startswith("ed25519:")):
+        return False
+    sig_bytes = b64_canonical(sig[len("ed25519:"):])
+    _, reg = registry_codes(ctx.registries[rec.case["input"]["registry"]])
+    ks = reg.sets.get(env["key_id"]) if reg else None
+    if sig_bytes is None or ks is None or ED not in ks["keys"]:
+        return False
+    body = {k: v for k, v in env.items() if k != "signature"}
+    return verify(ED, ks["keys"][ED], sig_bytes, SCHEMA_V2.encode() + b"\0" + canonical(body).encode())
+
+
+def only(rec: Record, code: str) -> bool:
+    """`code` is the case's only defect: switching its guard off accepts the case, or leaves
+    nothing further the model can decide (for example an identifier no key can verify)."""
+    return rec.chain == [code]
+
+
+def coverage_items(ctx: Context) -> list[tuple[str, Callable[[Record], bool]]]:
+    items: list[tuple[str, Callable[[Record], bool]]] = []
+
+    def add(name: str, kind: str, pred: Callable[[Record], bool]) -> None:
+        items.append((name, lambda r, k=kind, p=pred: r.case["kind"] == k and p(r)))
+
+    # load
+    for name, codes in (
+        ("registry duplicate member", ("reg.json.duplicate",)),
+        ("registry or entry missing field", ("reg.fields.missing", "entry.fields.missing")),
+        ("registry or entry unknown field", ("reg.fields.unknown", "entry.fields.unknown")),
+        ("registry schema", ("reg.schema",)),
+        ("key_id not unique", ("reg.key_id.unique",)),
+        ("purpose", ("reg.purpose",)),
+        ("status", ("reg.status",)),
+        ("keys empty", ("reg.keys.empty",)),
+        ("keys member name", ("reg.keys.name",)),
+        ("key value not a string", ("reg.keys.type",)),
+        ("key value not standard padded base64", ("reg.keys.base64",)),
+        ("a non-admitted Ed25519 key", ("reg.ed25519.admission",)),
+        ("ml-dsa-87 key length", ("reg.mldsa.length",)),
+        ("a shared key", ("shared",)),
+    ):
+        add(f"load: {name}", "load", lambda r, cs=codes: any(only(r, c) for c in cs))
+    policy_conditions = ["unknown_id", "duplicate", "empty_required", "not_subset", "no_room", "purpose_ids"]
+    if INSTALLER_POLICY_REGISTRY_ORDER:
+        policy_conditions.append("order")
+    # "both_mldsa" cannot be a policy's only defect here: accepting ml-dsa-65 also breaks purpose_ids.
+    for cond in policy_conditions:
+        add(f"load: invalid_signature_policy {cond}", "load", lambda r, c=cond: only(r, f"policy.{c}"))
+    add("load: a registry and policy that load", "load", lambda r: r.outcome.code is None)
+
+    # install
+    add("install: exactly 16,384 bytes accepted", "install",
+        lambda r: r.outcome.code is None and r.facts.get("size") == SIZE_CAP)
+    add("install: 16,385 bytes refused", "install", lambda r: only(r, "size") and r.facts.get("size") == SIZE_CAP + 1)
+    add("install: a v2 envelope", "install", lambda r: r.chain[:1] == ["predates"] and v2_valid(r, ctx))
+    for code in ("json.syntax", "not_object"):  # nothing past these can be probed
+        add(f"install form: {code}", "install", lambda r, c=code: r.chain == [c])
+    for code in ("json.duplicate", "fields.missing", "fields.unknown", "schema", "type", "sha256",
+                 "artifact_size", "policies.purpose", "policies.fields", "policies.generation",
+                 "declared.order", "declared.purpose_ids"):
+        add(f"install form: {code}", "install", lambda r, c=code: only(r, c))
+    add("install form: a declared policy breaking a load rule", "install",
+        lambda r: any(only(r, f"declared.{c}") for c in POLICY_RULES))
+    add("install form: a load rule broken by a purpose other than runtime_release_bundle", "install",
+        lambda r: any(only(r, f"declared.{c}") for c in POLICY_RULES)
+        and any(p != PURPOSE and policy_codes(v, order=True, purpose_ids=False)
+                for p, v in (r.facts.get("declared") or {}).items()))
+    for code in ("set.rule1", "set.rule2", "set.rule3", "set.rule6", "not_accepted", "missing_required",
+                 "signer.unknown", "signer.revoked", "signer.incomplete", "signature"):
+        add(f"install step 4: {code}", "install", lambda r, c=code: only(r, c))
+    for variant in ("stripped", "added"):
+        add(f"install step 4: a {variant} component", "install",
+            lambda r, v=variant: only(r, "signature") and v in r.facts.get("diagnosis", []))
+    add("install step 4: a component signed over another message", "install",
+        lambda r: only(r, "signature") and not r.facts.get("field_changed")
+        and any(d in ("foreign", "unwrapped") for d in r.facts.get("diagnosis", [])))
+    add("install step 4: a field changed after signing", "install",
+        lambda r: only(r, "signature") and r.facts.get("field_changed"))
+    add("install step 4: a verify_only key set accepted", "install",
+        lambda r: r.outcome.code is None and r.facts.get("status") == "verify_only")
+    for code in ACTIVATION_CODES:
+        add(f"install step 5: {code}", "install", lambda r, c=code: only(r, c))
+    add("install: a first install with nothing kept", "install",
+        lambda r: r.outcome.code is None and r.case["input"]["kept"] == {})
+    add("install: a raise", "install",
+        lambda r: r.outcome.code is None and PURPOSE in r.case["input"]["kept"]
+        and r.outcome.kept_after[PURPOSE]["generation"] > r.case["input"]["kept"][PURPOSE]["generation"])
+    add("install: a purpose other than runtime_release_bundle recorded", "install",
+        lambda r: r.outcome.code is None and any(p != PURPOSE for p in r.outcome.kept_after))
+    add("install: declared weaker than the installer, decided under the installer's", "install",
+        lambda r: r.facts.get("declared") is not None and "under_declared" in r.facts
+        and r.facts["declared"][PURPOSE]["generation"] < r.case["input"]["policy"]["generation"]
+        and r.facts["under_declared"] != r.outcome.reason)
+    add("install: declared stronger than the installer, decided under the installer's", "install",
+        lambda r: r.facts.get("declared") is not None and "under_declared" in r.facts
+        and r.facts["declared"][PURPOSE]["generation"] > r.case["input"]["policy"]["generation"]
+        and r.facts["under_declared"] != r.outcome.reason)
+    for step, policy, algs in (("S1", S1, [ED]), ("S2", S1, [ED, MD87]), ("S3", S3, [ED, MD87])):
+        add(f"install: accepted at {step}", "install",
+            lambda r, p=policy, a=algs: r.outcome.code is None and r.case["input"]["policy"] == p
+            and r.facts.get("algs") == a)
+    add("install: defects at two steps, refused for the earlier", "install",
+        lambda r: len(r.chain) >= 2 and int(step_of(r.chain[0])) < int(step_of(r.chain[1])))
+
+    # rollback
+    add("rollback: admitted after an upgrade that changed no policy", "rollback",
+        lambda r: r.outcome.code is None and r.case["input"]["prior"]["policies"] == r.case["input"]["kept"])
+    add("rollback: refused after a raise", "rollback", lambda r: only(r, "activation.lower"))
+    add("rollback: a prior release that predates this version", "rollback", lambda r: r.chain[:1] == ["predates"])
+    add("rollback: a prior release omitting a kept purpose", "rollback", lambda r: only(r, "activation.omitted"))
+    add("rollback: a different policy at the same generation", "rollback",
+        lambda r: only(r, "activation.same_generation"))
+    return items
+
+
+# --------------------------------------------------------------------------- the check
+
+_CASE_CACHE: dict[tuple[str, Model], tuple[Record | None, str | None]] = {}
+
+
+def check_corpus(doc: dict[str, Any], model: Model = Model()) -> tuple[list[str], list[Record]]:
+    """Every disagreement between the corpus and the contract, and the evaluated cases."""
+    failures: list[str] = []
+    try:
+        ctx = read_layout(doc)
+    except (Failure, KeyError, TypeError, AttributeError, ValueError) as exc:
+        return [f"layout: {exc}"], []
+    reg_key = json.dumps(doc["registries"], sort_keys=True) + json.dumps(doc["key_sets"], sort_keys=True)
+    records: list[Record] = []
+    ids: set[str] = set()
+    for case in doc["cases"]:
+        try:
+            if not isinstance(case, dict) or set(case) != {"id", "kind", "description", "input", "expected"}:
+                raise Failure(f"case {case.get('id') if isinstance(case, dict) else case!r}: fields are wrong")
+            if case["id"] in ids:
+                raise Failure(f"case {case['id']}: duplicate id")
+            ids.add(case["id"])
+            memo = (reg_key + json.dumps(case, sort_keys=True), model)
+            if memo not in _CASE_CACHE:
+                try:
+                    _CASE_CACHE[memo] = (evaluate(case, ctx, model), None)
+                except (Failure, KeyError, TypeError, AttributeError, ValueError, binascii.Error) as exc:
+                    _CASE_CACHE[memo] = (None, str(exc) or repr(exc))
+            rec, err = _CASE_CACHE[memo]
+            if err is not None:
+                raise Failure(err)
+            assert rec is not None
+            rec = Record(case, rec.outcome, rec.chain, rec.complete)
+            records.append(rec)
+            compare(rec)
+        except Failure as exc:
+            failures.append(str(exc))
+    accepted_installs = [r for r in records if r.case["kind"] == "install" and r.outcome.code is None]
+    for r in accepted_installs:
+        r.facts["env"] = parse_json(base64.b64decode(r.case["input"]["envelope_b64"]))[0]
+    for r in records:
+        if r.case["kind"] == "install":
+            install_facts(r, ctx, model, accepted_installs)
+    for name, pred in coverage_items(ctx):
+        if not any(safe(pred, r) for r in records):
+            failures.append(f"coverage: no case for {name}")
+    return failures, records
+
+
+def safe(pred: Callable[[Record], bool], rec: Record) -> bool:
+    try:
+        return bool(pred(rec))
+    except (KeyError, TypeError, AttributeError, IndexError):
+        return False
+
+
+def compare(rec: Record) -> None:
+    case, out = rec.case, rec.outcome
+    exp = case["expected"]
+    cid = case["id"]
+    if not isinstance(exp, dict) or exp.get("result") not in ("accept", "refuse"):
+        raise Failure(f"case {cid}: expected is malformed")
+    if out.code is None:
+        if exp["result"] != "accept":
+            raise Failure(f"case {cid}: expected refuse {exp.get('reason')}, the contract accepts")
+        want = {"result"} | ({"kept_after"} if case["kind"] == "install" else set())
+        if set(exp) != want:
+            raise Failure(f"case {cid}: expected carries {sorted(exp)}, not {sorted(want)}")
+        if case["kind"] == "install" and exp["kept_after"] != out.kept_after:
+            raise Failure(f"case {cid}: kept_after is {exp['kept_after']}, the contract records {out.kept_after}")
+    else:
+        if exp["result"] != "refuse" or set(exp) != {"result", "reason"}:
+            raise Failure(f"case {cid}: expected {exp}, the contract refuses {out.reason} ({out.code})")
+        if exp["reason"] not in REASONS[case["kind"]]:
+            raise Failure(f"case {cid}: reason {exp['reason']} is not a {case['kind']} reason")
+        if exp["reason"] != out.reason:
+            raise Failure(f"case {cid}: expected {exp['reason']}, the contract refuses {out.reason} ({out.code})")
+
+
+# --------------------------------------------------------------------------- mutations
+
+def envelope_of(case: dict[str, Any]) -> bytes:
+    return base64.b64decode(case["input"]["envelope_b64"])
+
+
+def set_envelope(case: dict[str, Any], raw: bytes) -> None:
+    case["input"]["envelope_b64"] = base64.b64encode(raw).decode()
+
+
+def edit_envelope(case: dict[str, Any], fn: Callable[[dict[str, Any]], None]) -> None:
+    env = json.loads(envelope_of(case))
+    fn(env)
+    set_envelope(case, json.dumps(env, separators=(",", ":"), sort_keys=True).encode())
+
+
+def resign(doc: dict[str, Any], case: dict[str, Any], fn: Callable[[dict[str, Any]], None]) -> None:
+    """Change the envelope and sign it again with the key set its key_id names."""
+    env = json.loads(envelope_of(case))
+    fn(env)
+    algs = registry_sorted([s.split(":", 1)[0] for s in env["signatures"]])
+    material = doc["key_sets"][env["key_id"]]
+    data = signing_input(algs, envelope_message(env))
+    env["signatures"] = [f"{a}:" + base64.b64encode(sign(a, bytes.fromhex(material[a]["seed_hex"]), data)).decode()
+                         for a in algs]
+    set_envelope(case, json.dumps(env, separators=(",", ":"), sort_keys=True).encode())
+
+
+def flip_sig(index: int) -> Callable[[dict[str, Any]], None]:
+    def fn(env: dict[str, Any]) -> None:
+        alg, text = env["signatures"][index].split(":", 1)
+        raw = bytearray(base64.b64decode(text))
+        raw[len(raw) // 2] ^= 0x01
+        env["signatures"][index] = f"{alg}:" + base64.b64encode(bytes(raw)).decode()
+    return fn
+
+
+def corpus_mutants(doc: dict[str, Any], records: list[Record]) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+
+    def mutant(name: str, idx: int, fn: Callable[[dict[str, Any]], None]) -> None:
+        m = copy.deepcopy(doc)
+        try:
+            fn(m["cases"][idx])
+        except (KeyError, IndexError, ValueError, TypeError, json.JSONDecodeError):
+            return  # not applicable to this case
+        out.append((f"{doc['cases'][idx]['id']}: {name}", m))
+
+    for idx, case in enumerate(doc["cases"]):
+        kind, exp = case["kind"], case["expected"]
+        rec = next(r for r in records if r.case["id"] == case["id"])
+        # The expected verdict and every other reason.
+        for reason in REASONS[kind]:
+            if exp.get("reason") != reason:
+                mutant(f"expected reason {reason}", idx,
+                       lambda c, r=reason: c.__setitem__("expected", {"result": "refuse", "reason": r}))
+        if exp["result"] == "refuse":
+            mutant("expected accept", idx, lambda c: c.__setitem__(
+                "expected", {"result": "accept", **({"kept_after": c["input"]["kept"]} if c["kind"] == "install"
+                                                    else {})}))
+        else:
+            if kind == "install":
+                mutant("kept_after is the input kept", idx,
+                       lambda c: c["expected"].__setitem__("kept_after", c["input"]["kept"])
+                       if c["expected"]["kept_after"] != c["input"]["kept"] else (_ for _ in ()).throw(ValueError))
+                mutant("kept_after generation raised", idx,
+                       lambda c: c["expected"]["kept_after"][PURPOSE].__setitem__("generation", 3))
+                mutant("kept_after drops a purpose", idx, lambda c: c["expected"]["kept_after"].pop(PURPOSE))
+                mutant("kept_after adds a purpose", idx,
+                       lambda c: c["expected"]["kept_after"].__setitem__("x", copy.deepcopy(S1)))
+                mutant("kept_after missing", idx, lambda c: c["expected"].pop("kept_after"))
+        # Input mutants that change the verdict while expected stays.
+        if kind == "install":
+            n_sigs = len(rec.facts.get("algs") or [])
+            if rec.outcome.code is None:
+                for i in range(n_sigs):
+                    mutant(f"component {i} signature bit flipped", idx, lambda c, i=i: edit_envelope(c, flip_sig(i)))
+                if n_sigs == 2:
+                    mutant("ml-dsa-87 component stripped", idx,
+                           lambda c: edit_envelope(c, lambda e: e["signatures"].pop()))
+                    mutant("components reversed", idx, lambda c: edit_envelope(c, lambda e: e["signatures"].reverse()))
+                    mutant("installer accepts only ed25519", idx, lambda c: c["input"].__setitem__(
+                        "policy", {"generation": 1, "accepted": [ED], "required": [ED]}))
+                    mutant("ml-dsa-87 component relabelled ml-dsa-65", idx, lambda c: edit_envelope(
+                        c, lambda e: e["signatures"].__setitem__(1, "ml-dsa-65" + e["signatures"][1][9:])))
+                else:
+                    mutant("installer at S3", idx, lambda c: c["input"].__setitem__("policy", copy.deepcopy(S3)))
+                    mutant("key_id names the key set without ml-dsa-87, with an added component", idx,
+                           lambda c: edit_envelope(c, lambda e: e["signatures"].append(
+                               "ml-dsa-87:" + base64.b64encode(b"\0" * 4627).decode())))
+                mutant("component relabelled ed448", idx, lambda c: edit_envelope(
+                    c, lambda e: e["signatures"].__setitem__(0, "ed448" + e["signatures"][0][7:])))
+                mutant("component unpadded", idx, lambda c: edit_envelope(
+                    c, lambda e: e["signatures"].__setitem__(0, e["signatures"][0].rstrip("="))))
+                mutant("signatures empty", idx, lambda c: edit_envelope(c, lambda e: e.__setitem__("signatures", [])))
+                mutant("key_id unknown", idx, lambda c: edit_envelope(c, lambda e: e.__setitem__("key_id", "nobody")))
+                mutant("key_id revoked", idx, lambda c: edit_envelope(c, lambda e: e.__setitem__("key_id", "X")))
+                mutant("artifact_size changed", idx, lambda c: edit_envelope(
+                    c, lambda e: e.__setitem__("artifact_size", e["artifact_size"] + 1)))
+                for f in ENVELOPE_FIELDS:
+                    mutant(f"field {f} dropped", idx, lambda c, f=f: edit_envelope(c, lambda e: e.pop(f)))
+                mutant("field added", idx, lambda c: edit_envelope(c, lambda e: e.__setitem__("note", "x")))
+                mutant("schema is v2's", idx, lambda c: edit_envelope(c, lambda e: e.__setitem__("schema", SCHEMA_V2)))
+                mutant("artifact_sha256 uppercase", idx, lambda c: edit_envelope(
+                    c, lambda e: e.__setitem__("artifact_sha256", "sha256:" + e["artifact_sha256"][7:].upper())))
+                mutant("artifact_size with exponent", idx, lambda c: set_envelope(
+                    c, envelope_of(c).replace(b'"artifact_size":', b'"artifact_size":1e1,"x":', 1)))
+                mutant("artifact_size above 2^53-1", idx, lambda c: edit_envelope(
+                    c, lambda e: e.__setitem__("artifact_size", 2**53)))
+                mutant("duplicate member", idx, lambda c: set_envelope(c, envelope_of(c).replace(
+                    b"{", b'{"target":"t",', 1)))
+                mutant("not UTF-8", idx, lambda c: set_envelope(
+                    c, envelope_of(c).replace(b"ori-runtime", b"ori-\xffuntime", 1)))
+                mutant("padded to 16,385 bytes", idx, lambda c: set_envelope(
+                    c, b"{" + b" " * (SIZE_CAP + 1 - len(envelope_of(c))) + envelope_of(c)[1:]))
+                mutant("declared policy drops runtime_release_bundle", idx, lambda c: edit_envelope(
+                    c, lambda e: e["signature_policies"].pop(PURPOSE)))
+                mutant("declared policy out of order", idx, lambda c: edit_envelope(
+                    c, lambda e: e["signature_policies"][PURPOSE]["accepted"].reverse()))
+                mutant("declared policy accepts ml-dsa-65", idx, lambda c: edit_envelope(
+                    c, lambda e: e["signature_policies"][PURPOSE].__setitem__("accepted", [ED, MD65])))
+                mutant("kept generation above the declared", idx, lambda c: c["input"]["kept"].__setitem__(
+                    PURPOSE, {"generation": 7, "accepted": [ED, MD87], "required": [ED, MD87]}))
+                mutant("kept policy differs at the declared generation", idx, lambda c: c["input"]["kept"].__setitem__(
+                    PURPOSE, dict(json.loads(envelope_of(c))["signature_policies"][PURPOSE], accepted=[ED],
+                                  required=[ED])))
+                mutant("another purpose kept", idx, lambda c: c["input"]["kept"].__setitem__("y", copy.deepcopy(S1)))
+                # Re-signed: the guard must not lean on a signature failure.
+                mutant("re-signed with an extra field", idx, lambda c: resign(
+                    doc, c, lambda e: e.__setitem__("note", "x")))
+                mutant("re-signed with schema v3", idx, lambda c: resign(
+                    doc, c, lambda e: e.__setitem__("schema", "ori.runtime_release_bundle_signature.v3")))
+                mutant("re-signed declaring ml-dsa-65", idx, lambda c: resign(
+                    doc, c, lambda e: e["signature_policies"][PURPOSE].__setitem__("accepted", [ED, MD65])))
+                mutant("re-signed declaring generation 0 under a kept generation 1", idx, lambda c: (
+                    resign(doc, c, lambda e: e["signature_policies"][PURPOSE].__setitem__("generation", 0)),
+                    c["input"]["kept"].__setitem__(PURPOSE, json.loads(envelope_of(c))["signature_policies"][PURPOSE]
+                                                   | {"generation": 1}) if not c["input"]["kept"] else None))
+            else:
+                # A refusal must be reported for its own step: a defect added at an earlier step changes it.
+                first = step_of(rec.chain[0])
+                if rec.outcome.reason != "invalid_signature_envelope":
+                    mutant("padded to 16,385 bytes", idx, lambda c: set_envelope(
+                        c, envelope_of(c)[:1] + b" " * max(0, SIZE_CAP + 1 - len(envelope_of(c))) + envelope_of(c)[1:]))
+                if first > 3:
+                    mutant("schema is v2's", idx, lambda c: edit_envelope(
+                        c, lambda e: e.__setitem__("schema", SCHEMA_V2)))
+                    mutant("field added", idx, lambda c: edit_envelope(c, lambda e: e.__setitem__("note", "x")))
+                if first > 4.1:
+                    mutant("signatures empty", idx, lambda c: edit_envelope(
+                        c, lambda e: e.__setitem__("signatures", [])))
+                if first > 4.3 and n_sigs == 1:
+                    mutant("installer at S3", idx, lambda c: c["input"].__setitem__("policy", copy.deepcopy(S3)))
+                if first > 4.4:
+                    mutant("key_id unknown", idx, lambda c: edit_envelope(
+                        c, lambda e: e.__setitem__("key_id", "nobody")))
+                if rec.chain[0] == "size":
+                    mutant("trimmed to 16,384 bytes", idx, lambda c: set_envelope(
+                        c, envelope_of(c)[:1] + envelope_of(c)[1 + len(envelope_of(c)) - SIZE_CAP:]))
+                if rec.chain[0].startswith("activation."):
+                    mutant("nothing kept", idx, lambda c: c["input"].__setitem__("kept", {}))
+                if rec.chain[0] == "missing_required":
+                    mutant("installer at S1", idx, lambda c: c["input"].__setitem__("policy", copy.deepcopy(S1)))
+                if rec.chain[0] == "not_accepted":
+                    mutant("installer accepts both", idx, lambda c: c["input"].__setitem__("policy", copy.deepcopy(S1)))
+        elif kind == "load":
+            if rec.outcome.code is None:
+                for reg_id in doc["registries"]:
+                    if doc["registries"][reg_id] != doc["registries"][case["input"]["registry"]]:
+                        mutant(f"registry {reg_id}", idx, lambda c, r=reg_id: c["input"].__setitem__("registry", r))
+                for name, pol in (("empty required", {"generation": 1, "accepted": [ED, MD87], "required": []}),
+                                  ("ml-dsa-65", {"generation": 1, "accepted": [ED, MD65], "required": [ED]}),
+                                  ("both ML-DSA", {"generation": 1, "accepted": [ED, MD65, MD87], "required": [ED]}),
+                                  ("generation 2^53-1 with one optional",
+                                   {"generation": MAX_INT, "accepted": [ED, MD87], "required": [ED]}),
+                                  ("unknown identifier", {"generation": 1, "accepted": [ED, "x"], "required": [ED]})):
+                    mutant(f"policy {name}", idx, lambda c, p=pol: c["input"].__setitem__("policy", p))
+            else:
+                if rec.chain[0].startswith("policy."):
+                    mutant("registry shares a key", idx,
+                           lambda c: c["input"].__setitem__("registry", "load-shared-key"))
+                    mutant("policy valid", idx, lambda c: c["input"].__setitem__("policy", copy.deepcopy(S1)))
+                if rec.chain[0] == "shared" or rec.chain[0].startswith("policy."):
+                    mutant("registry invalid", idx, lambda c: c["input"].__setitem__("registry", "load-unknown-status"))
+                if rec.chain[0] in REGISTRY_CODES or rec.chain[0] == "shared":
+                    mutant("registry valid", idx, lambda c: c["input"].__setitem__("registry", "main"))
+        else:
+            if rec.outcome.code is None:
+                mutant("prior predates", idx, lambda c: c["input"]["prior"].__setitem__("implements_contract", False))
+                mutant("prior generation lowered", idx, lambda c: c["input"]["prior"]["policies"][PURPOSE].__setitem__(
+                    "generation", c["input"]["prior"]["policies"][PURPOSE]["generation"] - 1))
+                mutant("prior omits the purpose", idx, lambda c: c["input"]["prior"]["policies"].pop(PURPOSE))
+                mutant("prior differs at the same generation", idx, lambda c: c["input"]["prior"]["policies"][
+                    PURPOSE].__setitem__("required", list(c["input"]["prior"]["policies"][PURPOSE]["accepted"]))
+                    if c["input"]["prior"]["policies"][PURPOSE]["required"] != c["input"]["prior"]["policies"][PURPOSE][
+                        "accepted"] else c["input"]["prior"]["policies"][PURPOSE].__setitem__("required", [ED]))
+            else:
+                mutant("prior carries the kept policies", idx, lambda c: (
+                    c["input"]["prior"].__setitem__("policies", copy.deepcopy(c["input"]["kept"])),
+                    c["input"]["prior"].__setitem__("implements_contract", True)))
+                if rec.chain[0] != "predates":
+                    mutant("prior predates", idx,
+                           lambda c: c["input"]["prior"].__setitem__("implements_contract", False))
+    # Layout.
+    for name, fn in (("contract renamed", lambda m: m.__setitem__("contract", "runtime-release-bundle/v2")),
+                     ("a public key replaced", lambda m: m["key_sets"]["R1"][ED].__setitem__(
+                         "public_b64", m["key_sets"]["R2"][ED]["public_b64"])),
+                     ("a seed replaced", lambda m: m["key_sets"]["R2"][MD87].__setitem__(
+                         "seed_hex", m["key_sets"]["V"][MD87]["seed_hex"])),
+                     ("a registry not base64", lambda m: m["registries"].__setitem__(
+                         "main", m["registries"]["main"] + "\n")),
+                     ("a case duplicated", lambda m: m["cases"].append(copy.deepcopy(m["cases"][0]))),
+                     ("a case field added", lambda m: m["cases"][0].__setitem__("note", "x"))):
+        m = copy.deepcopy(doc)
+        fn(m)
+        out.append((f"layout: {name}", m))
+    # The sole witness of each coverage item.
+    ctx = read_layout(doc)
+    for name, pred in coverage_items(ctx):
+        witnesses = [i for i, r in enumerate(records) if safe(pred, r)]
+        if len(witnesses) == 1:
+            m = copy.deepcopy(doc)
+            del m["cases"][witnesses[0]]
+            out.append((f"coverage: sole witness of {name} ({records[witnesses[0]].case['id']}) removed", m))
+    return out
+
+
+def model_mutants(records: list[Record]) -> tuple[list[tuple[str, Model]], list[tuple[str, Model]]]:
+    """Required mutants (each switches off a guard some case exercises), and informational ones:
+    guards no case exercises and step reorderings, whose survival shows a corpus gap."""
+    required: list[tuple[str, Model]] = []
+    info: list[tuple[str, Model]] = []
+    fired = {c for r in records for c in r.chain}
+    all_codes = (set(REGISTRY_CODES) | {"shared"} | set(INSTALLER_POLICY_CODES) | {"size", "predates"}
+                 | set(FORM_CODES) | set(SET_CODES) | {"not_accepted", "missing_required", "signer.unknown",
+                                                       "signer.revoked", "signer.incomplete", "signature"}
+                 | set(ACTIVATION_CODES))
+    for code in sorted(all_codes):
+        (required if code in fired else info).append((f"guard {code} off", Model(off=frozenset({code}))))
+    base = Model()
+    for i in range(len(base.load_steps) - 1):
+        steps = list(base.load_steps)
+        steps[i], steps[i + 1] = steps[i + 1], steps[i]
+        info.append((f"load steps {steps[i + 1]}/{steps[i]} swapped", Model(load_steps=tuple(steps))))
+    for i in range(len(base.install_steps) - 1):
+        steps = list(base.install_steps)
+        steps[i], steps[i + 1] = steps[i + 1], steps[i]
+        info.append((f"install steps {steps[i + 1]}/{steps[i]} swapped", Model(install_steps=tuple(steps))))
+    info.append(("rollback steps swapped", Model(rollback_steps=("activation", "predates"))))
+    info.append(("Ed25519 shared keys compared by bytes, not identity", Model(off=frozenset({"identity"}))))
+    return required, info
+
+
+def run_mutations(doc: dict[str, Any], baseline: set[str], records: list[Record], verbose: bool) -> int:
+    survivors: list[str] = []
+    total = 0
+    # A case that already disagrees cannot show a mutant of itself refused; it is reported above.
+    disputed = {r.case["id"] for r in records if any(f.startswith(f"case {r.case['id']}:") for f in baseline)}
+    skipped = 0
+    for name, mutated in corpus_mutants(doc, records):
+        if name.split(":", 1)[0] in disputed:
+            skipped += 1
+            continue
+        total += 1
+        failures, _ = check_corpus(mutated)
+        if not set(failures) - baseline:
+            survivors.append(name)
+    required, info = model_mutants(records)
+    for name, model in required:
+        total += 1
+        failures, _ = check_corpus(doc, model)
+        if not set(failures) - baseline:
+            survivors.append(f"model: {name}")
+    info_survivors = []
+    for name, model in info:
+        failures, _ = check_corpus(doc, model)
+        if not set(failures) - baseline:
+            info_survivors.append(name)
+    for s in survivors:
+        print(f"survived: {s}", file=sys.stderr)
+    if verbose or info_survivors:
+        print(f"informational: {len(info) - len(info_survivors)} of {len(info)} model mutants outside the "
+              f"coverage list refused; untested: {', '.join(info_survivors) or 'none'}")
+    if skipped:
+        print(f"skipped {skipped} mutants of the disagreeing case(s) {', '.join(sorted(disputed))}")
+    print(f"{total - len(survivors)} of {total} mutants refused")
+    return 1 if survivors else 0
+
+
+# --------------------------------------------------------------------------- main
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
+    parser.add_argument("--mutations", action="store_true")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+    try:
+        doc = load_corpus(args.root)
+    except (Failure, OSError, ValueError) as exc:
+        print(f"check-runtime-release-bundle-vectors-v3: {exc}", file=sys.stderr)
+        return 1
+    failures, records = check_corpus(doc)
+    if args.verbose:
+        for r in records:
+            print(f"{r.case['id']}: {r.outcome.reason or 'accept'} chain={r.chain}"
+                  f"{'' if r.complete else ' (probe stopped)'} {r.facts.get('diagnosis', '')}"
+                  f"{' field_changed' if r.facts.get('field_changed') else ''}")
+    for f in failures:
+        print(f"FAIL {f}", file=sys.stderr)
+    items = len(coverage_items(read_layout(doc)))
+    status = 1 if failures else 0
+    if args.mutations:
+        status |= run_mutations(doc, set(failures), records, args.verbose)
+    if failures:
+        print(f"runtime-release-bundle/v3: {len(failures)} disagreement(s) in {len(records)} cases")
+    else:
+        print(f"runtime-release-bundle/v3: {len(records)} cases agree with the contract; "
+              f"{items} coverage items held")
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())
