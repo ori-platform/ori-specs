@@ -1,0 +1,381 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the gateway-api/v2 export encryption corpus: `ori.gateway_export.v1`.
+
+Every case is declared here with its expected outcome, and a small model of
+gateway-api/v2 `### Export Encryption` opens each one under pyca/cryptography;
+the corpus is written only when the two agree. Nothing here is shared with the
+checker, which carries its own AES-GCM and HKDF and reads the constants and the
+order of refusals from the contract's text.
+
+    python3 scripts/generate-gateway-export-encryption-vectors-v2          # write
+    python3 scripts/generate-gateway-export-encryption-vectors-v2 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import pathlib
+import re
+import sys
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "gateway-api" / "vectors" / "export-encryption-v2.json"
+
+FORMAT = "ori.gateway_export.v1"
+SALT = b"ori-runtime-gateway-mqtt-v1"
+KEY_INFO = b"ori.gateway-mqtt.export-encryption.v1"
+KEY_ID_INFO = b"ori.gateway_export.key_id.v1"
+MESSAGE_TYPE = "export_response"
+ACCEPT = "accepted"
+
+# Secrets as configured, surrounding white space included where a case needs it.
+IKM = {
+    "current": "export-current-secret-0123456789abcdef",
+    "previous": "export-previous-secret-fedcba9876543210",
+    "other": "export-other-site-secret-00112233445566",
+}
+
+
+WHITE_SPACE = ("\t\n\x0b\x0c\r \x85\xa0\u1680" + "".join(chr(c) for c in range(0x2000, 0x200B))
+               + "\u2028\u2029\u202f\u205f\u3000")
+EXCLUDED = "\x1c\x1d\x1e\x1f"
+
+
+def ikm_bytes(raw: str) -> bytes:
+    return raw.strip(WHITE_SPACE).encode("utf-8")
+
+
+def hkdf(ikm: bytes, info: bytes, length: int) -> bytes:
+    return HKDF(algorithm=hashes.SHA256(), length=length, salt=SALT, info=info).derive(ikm)
+
+
+def derive(name: str) -> dict:
+    ikm = ikm_bytes(IKM[name])
+    return {"key": hkdf(ikm, KEY_INFO, 32), "key_id": "hkdf-sha256:" + hkdf(ikm, KEY_ID_INFO, 16).hex()}
+
+
+KEYS = {name: derive(name) for name in IKM}
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def b64url(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def aad(device_id: str, request_id: str, export_type: str, key_id: str, *, fmt: str = FORMAT,
+        message_type: str = MESSAGE_TYPE) -> bytes:
+    return canonical({"device_id": device_id, "export_type": export_type, "format": fmt, "key_id": key_id,
+                      "message_type": message_type, "request_id": request_id})
+
+
+REQUEST = {"device_id": "site-a-edge-01", "request_id": "6f1c2a9e0b7d4c3f8e5a1b2c3d4e5f60",
+           "export_type": "action_log"}
+
+
+def page(device_id: str = REQUEST["device_id"], request_id: str = REQUEST["request_id"],
+         export_type: str = REQUEST["export_type"]) -> dict:
+    return {"complete": True, "device_id": device_id, "error": None, "export_type": export_type,
+            "items": [{"action_name": "notify_operator", "approved": True, "device_id": device_id,
+                       "executed": True, "tier": "B", "timestamp": "2026-12-05T10:00:00Z"}],
+            "next_page_token": "", "request_id": request_id}
+
+
+def nonce(n: int) -> bytes:
+    return bytes([n]) * 12
+
+
+_NEXT = [16]
+
+
+def fresh() -> bytes:
+    """A nonce no other sealing in this corpus uses, under any key."""
+    _NEXT[0] += 1
+    return nonce(_NEXT[0])
+
+
+def seal(plaintext: bytes, *, key: str = "current", nonce_bytes: bytes, aad_bytes: bytes | None = None,
+         clear: dict | None = None, key_id: str | None = None) -> dict:
+    """An envelope as a runtime publishes it, routing members in the clear."""
+    k = KEYS[key]
+    kid = key_id if key_id is not None else k["key_id"]
+    route = dict(REQUEST) if clear is None else clear
+    if aad_bytes is None:
+        aad_bytes = aad(route["device_id"], route["request_id"], route["export_type"], k["key_id"])
+    sealed = AESGCM(k["key"]).encrypt(nonce_bytes, plaintext, aad_bytes)
+    return {"device_id": route["device_id"], "encrypted": True,
+            "encryption": {"ciphertext": b64url(sealed), "format": FORMAT, "key_id": kid,
+                           "nonce": b64url(nonce_bytes)},
+            "export_type": route["export_type"], "request_id": route["request_id"]}
+
+
+# --- the model -------------------------------------------------------------
+
+B64URL = re.compile(r"[A-Za-z0-9_-]*\Z")
+
+
+def decode(text: object) -> bytes | None:
+    if not isinstance(text, str) or not B64URL.match(text) or len(text) % 4 == 1:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (binascii.Error, ValueError):
+        return None
+    return raw if b64url(raw) == text else None
+
+
+def plaintext_reason(raw: bytes) -> str | None:
+    """The Payload Member Rule, for the faults this corpus uses: duplicate members."""
+    def hook(pairs: list) -> dict:
+        names = [k for k, _ in pairs]
+        if len(names) != len(set(names)):
+            raise KeyError("duplicate_member")
+        return dict(pairs)
+    try:
+        json.loads(raw.decode("utf-8"), object_pairs_hook=hook)
+    except KeyError as exc:
+        return exc.args[0]
+    return None
+
+
+def open_page(response: dict, request: dict, held: list[str]) -> tuple[str, dict | None]:
+    enc = response.get("encryption")
+    if response.get("encrypted") is not True or not isinstance(enc, dict) or enc.get("format") != FORMAT:
+        return "export_format_unknown", None
+    chosen = [n for n in held if KEYS[n]["key_id"] == enc.get("key_id")]
+    if not isinstance(enc.get("key_id"), str) or not chosen:
+        return "export_key_unknown", None
+    raw_nonce, raw_ct = decode(enc.get("nonce")), decode(enc.get("ciphertext"))
+    if raw_nonce is None or raw_ct is None or len(raw_nonce) != 12 or len(raw_ct) < 16:
+        return "export_encoding_malformed", None
+    if any(response.get(m) != request[m] for m in ("device_id", "request_id", "export_type")):
+        return "export_destination_mismatch", None
+    k = KEYS[chosen[0]]
+    try:
+        plain = AESGCM(k["key"]).decrypt(raw_nonce, raw_ct, aad(request["device_id"], request["request_id"],
+                                                                 request["export_type"], k["key_id"]))
+    except InvalidTag:
+        return "export_decryption_failed", None
+    reason = plaintext_reason(plain)
+    if reason:
+        return reason, None
+    decoded = json.loads(plain)
+    if any(decoded.get(m) != request[m] for m in ("device_id", "request_id", "export_type")):
+        return "export_destination_mismatch", None
+    return ACCEPT, decoded
+
+
+# --- the cases -------------------------------------------------------------
+
+CASES: list[dict] = []
+
+
+def case(name: str, description: str, response: dict, expected: str, *, request: dict | None = None,
+         held: tuple[str, ...] = ("current", "previous")) -> None:
+    req = dict(REQUEST) if request is None else request
+    got, plain = open_page(response, req, list(held))
+    if got != expected:
+        raise SystemExit(f"{name}: declared {expected}, model gives {got}")
+    entry = {"name": name, "description": description, "reader": {"request": req, "holds": list(held)},
+             "response": response, "expected": expected}
+    if plain is not None:
+        entry["plaintext"] = plain
+    CASES.append(entry)
+
+
+PLAIN = canonical(page())
+OTHER = {"device_id": "site-a-edge-02", "request_id": "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+         "export_type": "reasoning_log"}
+
+
+def with_enc(env: dict, **changes: object) -> dict:
+    out = json.loads(json.dumps(env))
+    for k, v in changes.items():
+        if v is None:
+            out["encryption"].pop(k, None)
+        else:
+            out["encryption"][k] = v
+    return out
+
+
+def with_clear(env: dict, **changes: object) -> dict:
+    out = json.loads(json.dumps(env))
+    out.update(changes)
+    return out
+
+
+def alphabet_nonce() -> bytes:
+    """A nonce whose ciphertext's encoding holds `-` or `_`, so the standard alphabet differs."""
+    for n in range(128, 256):
+        if re.search(r"[-_]", seal(PLAIN, nonce_bytes=nonce(n))["encryption"]["ciphertext"]):
+            return nonce(n)
+    raise SystemExit("no nonce gives a URL-safe character")
+
+
+GOOD = seal(PLAIN, nonce_bytes=nonce(1))
+GOOD_CT = GOOD["encryption"]["ciphertext"]
+RAW_CT = base64.urlsafe_b64decode(GOOD_CT + "=" * (-len(GOOD_CT) % 4))
+
+case("known_answer_current", "Sealed under the current secret and opened.", GOOD, ACCEPT)
+case("known_answer_previous", "Sealed under the previous secret, which the gateway still holds.",
+     seal(PLAIN, key="previous", nonce_bytes=nonce(2)), ACCEPT)
+
+case("format_unknown", "A format identifier the reader does not know.",
+     with_enc(GOOD, format="ori.gateway_export.v2"), "export_format_unknown")
+case("format_absent_earlier_envelope", "The earlier envelope: a scheme, no format and no key_id.",
+     with_enc(with_enc(GOOD, format=None, key_id=None), scheme="aes-256-gcm"), "export_format_unknown")
+case("not_encrypted", "A sensitive export response in the clear.", page(), "export_format_unknown")
+case("encryption_not_object", "encryption is a string.",
+     with_clear(GOOD, encryption=GOOD_CT), "export_format_unknown")
+
+case("key_unknown", "A key_id of a secret the gateway does not hold.",
+     seal(PLAIN, key="other", nonce_bytes=nonce(3)), "export_key_unknown")
+case("key_previous_not_held", "Sealed under the previous secret after the gateway dropped it.",
+     seal(PLAIN, key="previous", nonce_bytes=nonce(4)), "export_key_unknown", held=("current",))
+case("key_id_uppercase", "The current key_id in upper-case hex.",
+     with_enc(GOOD, key_id="hkdf-sha256:" + KEYS["current"]["key_id"][12:].upper()), "export_key_unknown")
+case("key_id_absent", "No key_id.", with_enc(GOOD, key_id=None), "export_key_unknown")
+
+case("nonce_padded", "The nonce with Base64 padding appended.",
+     with_enc(GOOD, nonce=GOOD["encryption"]["nonce"] + "="), "export_encoding_malformed")
+ALPHA = seal(PLAIN, nonce_bytes=alphabet_nonce())
+case("ciphertext_standard_alphabet", "The ciphertext in the standard Base64 alphabet.",
+     with_enc(ALPHA, ciphertext=ALPHA["encryption"]["ciphertext"].replace("-", "+").replace("_", "/")),
+     "export_encoding_malformed")
+case("nonce_line_break", "The nonce with a line break in its middle.",
+     with_enc(GOOD, nonce=GOOD["encryption"]["nonce"][:8] + "\n" + GOOD["encryption"]["nonce"][8:]),
+     "export_encoding_malformed")
+assert len(RAW_CT) % 3, "the ciphertext must leave unused bits in its last character"
+_URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+case("ciphertext_trailing_bits", "The ciphertext with a non-zero unused bit in its last character.",
+     with_enc(GOOD, ciphertext=GOOD_CT[:-1] + _URL[_URL.index(GOOD_CT[-1]) | 1]),
+     "export_encoding_malformed")
+case("nonce_eleven_bytes", "A nonce of 11 bytes.", with_enc(GOOD, nonce=b64url(bytes(11))),
+     "export_encoding_malformed")
+case("ciphertext_shorter_than_tag", "A ciphertext of 15 bytes.",
+     with_enc(GOOD, ciphertext=b64url(RAW_CT[:15])), "export_encoding_malformed")
+case("ciphertext_length_remainder_one", "An encoding whose length leaves a remainder of 1.",
+     with_enc(GOOD, ciphertext=GOOD_CT + "A" * ((1 - len(GOOD_CT)) % 4)), "export_encoding_malformed")
+case("nonce_not_string", "A nonce that is a number.", with_enc(GOOD, nonce=12), "export_encoding_malformed")
+
+for member, value in (("device_id", OTHER["device_id"]), ("request_id", OTHER["request_id"]),
+                      ("export_type", OTHER["export_type"])):
+    case(f"clear_{member}_changed", f"The clear {member} changed after sealing.",
+         with_clear(GOOD, **{member: value}), "export_destination_mismatch")
+
+KID = KEYS["current"]["key_id"]
+R = REQUEST
+for member, aad_bytes in (
+        ("device_id", aad(OTHER["device_id"], R["request_id"], R["export_type"], KID)),
+        ("request_id", aad(R["device_id"], OTHER["request_id"], R["export_type"], KID)),
+        ("export_type", aad(R["device_id"], R["request_id"], OTHER["export_type"], KID)),
+        ("format", aad(R["device_id"], R["request_id"], R["export_type"], KID, fmt="ori.gateway_export.v0")),
+        ("key_id", aad(R["device_id"], R["request_id"], R["export_type"], KEYS["previous"]["key_id"])),
+        ("message_type", aad(R["device_id"], R["request_id"], R["export_type"], KID,
+                             message_type="reasoning_response"))):
+    case(f"aad_{member}_changed", f"Sealed with associated data whose {member} differs from the reader's.",
+         seal(PLAIN, nonce_bytes=fresh(), aad_bytes=aad_bytes), "export_decryption_failed")
+
+case("truncated_ciphertext", "The ciphertext with its last byte removed.",
+     with_enc(GOOD, ciphertext=b64url(RAW_CT[:-1])), "export_decryption_failed")
+case("tag_bit_flipped", "The low bit of the tag's last byte flipped.",
+     with_enc(GOOD, ciphertext=b64url(RAW_CT[:-1] + bytes([RAW_CT[-1] ^ 1]))), "export_decryption_failed")
+case("key_id_names_another_held_secret", "Sealed under the previous secret, labelled with the current key_id.",
+     seal(PLAIN, key="previous", nonce_bytes=nonce(6), key_id=KID), "export_decryption_failed")
+
+for member in ("request_id", "export_type", "device_id"):
+    other_request = dict(REQUEST, **{member: OTHER[member]})
+    moved = seal(canonical(page(**other_request)), nonce_bytes=fresh(), clear=other_request)
+    case(f"moved_{member}_header_copied", f"A page sealed for another {member}, its header copied along.",
+         moved, "export_destination_mismatch")
+    case(f"moved_{member}_header_rewritten",
+         f"A page sealed for another {member}, its clear header rewritten to the reader's request.",
+         with_clear(moved, **{member: REQUEST[member]}), "export_decryption_failed")
+
+case("plaintext_names_another_device", "Sealed for the request, but the plaintext names another device.",
+     seal(canonical(page(device_id=OTHER["device_id"])), nonce_bytes=nonce(8)), "export_destination_mismatch")
+DUP = PLAIN.replace(b'"complete":true', b'"complete":true,"complete":false', 1)
+case("plaintext_duplicate_member", "Sealed for the request, but the plaintext holds a duplicate member.",
+     seal(DUP, nonce_bytes=nonce(9)), "duplicate_member")
+
+
+# --- key derivation and the secret floor -----------------------------------
+
+def floor(raw: str) -> str:
+    if any(c in EXCLUDED for c in raw):
+        return "refused"
+    return "starts" if len(ikm_bytes(raw)) >= 32 else "refused"
+
+
+FLOOR_CASES = []
+for name, raw in (("thirty_two_ascii", "a" * 32), ("thirty_one_ascii", "a" * 31),
+                  ("thirty_one_with_surrounding_space", "  " + "a" * 31 + "\t\n"),
+                  ("eleven_three_byte_characters", "€" * 11), ("ten_three_byte_characters", "€" * 10),
+                  ("thirty_one_inside_no_break_spaces", "\xa0" + "a" * 31 + "\xa0"),
+                  ("thirty_two_inside_ideographic_spaces", "\u3000" + "a" * 32 + "\u3000"),
+                  ("unit_separator_at_end", "a" * 40 + "\x1f"),
+                  ("file_separator_inside", "a" * 20 + "\x1c" + "a" * 20)):
+    FLOOR_CASES.append({"name": name, "secret": raw, "utf8_length_after_strip": len(ikm_bytes(raw)),
+                         "expected": floor(raw)})
+
+KNOWN = {
+    name: {"secret": IKM[name], "key_hex": KEYS[name]["key"].hex(), "key_id": KEYS[name]["key_id"]}
+    for name in ("current", "previous")
+}
+STRIP = {"secret": "\u3000\xa0 " + IKM["current"] + "\r\n\u2028", "key_id": derive("current")["key_id"]}
+assert KEYS["current"]["key_id"] == STRIP["key_id"]
+KNOWN_AEAD = {
+    "key_hex": KEYS["current"]["key"].hex(), "nonce_hex": nonce(1).hex(),
+    "aad": aad(R["device_id"], R["request_id"], R["export_type"], KID).decode("utf-8"),
+    "plaintext": PLAIN.decode("utf-8"), "ciphertext_hex": RAW_CT.hex(),
+}
+
+
+def corpus() -> dict:
+    return {
+        "contract": "gateway-api/v2",
+        "section": "Export Encryption",
+        "format": FORMAT,
+        "secrets": {"current": IKM["current"], "previous": IKM["previous"], "other": IKM["other"]},
+        "derived": KNOWN,
+        "derivation_strips_white_space": STRIP,
+        "known_answer": KNOWN_AEAD,
+        "secret_floor": FLOOR_CASES,
+        "cases": CASES,
+    }
+
+
+def render() -> str:
+    return json.dumps(corpus(), indent=2, ensure_ascii=False) + "\n"
+
+
+def main(argv: list[str]) -> int:
+    text = render()
+    if argv[1:] == ["--check"]:
+        if OUT.read_text(encoding="utf-8") != text:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces ({len(CASES)} cases)")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.write_text(text, encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)} ({len(CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
