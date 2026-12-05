@@ -13,6 +13,10 @@ Run from the repository root, then run the checker:
     python3 scripts/generate-evidence-vectors
     python3 scripts/check-evidence-vectors
 
+`--check` regenerates in memory and fails if the file on disk differs. The
+script drops the cases it generates before generating them, so a second run
+reproduces the first.
+
 Each rejection case carries exactly one defect. Where the defect is the hash or
 the signature, that value is left corrupt rather than recomputed; everything
 else is recomputed so no case violates a second rule by accident.
@@ -25,12 +29,14 @@ import hashlib
 import json
 import pathlib
 import sys
+import uuid
 from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 TARGET = ROOT / "evidence" / "vectors" / "chain-row-v3.json"
+EVENT_ID_NAMESPACE = uuid.UUID("3f3d6f03-be9c-50ac-b655-db9540cb5c45")
 
 AUTHORITIES: dict[str, dict[str, Any]] = {
     "tier_c_approval": {"kind": "tier_c_approval", "proposal_id": "AB12CD34"},
@@ -54,6 +60,51 @@ AUTHORITIES: dict[str, dict[str, Any]] = {
         "fixture_hash": "sha256:" + "b" * 64,
     },
 }
+
+CREDENTIAL = {
+    "kind": "registry_credential",
+    "credential_id": "cred-7f3a",
+    "identity_epoch": "q83vEjRWeJCrze8SNFZ4kA==",
+    "registry_revision": 7,
+    "channel": "sms",
+}
+PROPOSED = {
+    "action": "trip_relay",
+    "outcome": "open_protected_circuit",
+    "zone_id": "zone-feeder-a",
+}
+
+
+def declined(
+    proposal_id: str, decision: str, *, executed: bool = True,
+    attestation: str = "at_emission", replied_by: Any = None,
+) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "kind": "tier_c_declined",
+        "attestation": attestation,
+        "proposal_id": proposal_id,
+        "decision": decision,
+        "proposed": dict(PROPOSED),
+        "safe_default": {"action": "log_to_dashboard", "executed": executed},
+    }
+    if replied_by is not None:
+        payload["replied_by"] = replied_by
+    return payload
+
+
+# One row per decision; together they carry both kinds of replied_by, a safe
+# default that failed, and a row written late by a later process.
+DECLINED: list[dict[str, Any]] = [
+    declined("X1K5CT9Z", "rejected", replied_by=dict(CREDENTIAL)),
+    declined("U1B8NOQU", "proposal_expired", executed=False),
+    declined("R3ST4RT0", "proposal_aborted_restart", attestation="reconciled_late"),
+    declined("B1ND1NG0", "approval_binding_changed", replied_by={"kind": "offline_token"}),
+    declined(
+        "BL0CKED0",
+        "proposal_blocked_uncertain_outcome",
+        replied_by={**CREDENTIAL, "channel": "lan_ed25519", "registry_revision": 9},
+    ),
+]
 
 
 def canonical(obj: Any) -> bytes:
@@ -105,10 +156,36 @@ def main() -> int:
         row = seal(envelope, key)
         rows.append(row)
         previous = row["event_hash"]
+    # ── accept rows: one TIER_C_DECLINED row per decision, chained after ──────
+    device = template["device_id"]
+    for index, payload in enumerate(DECLINED, start=len(rows)):
+        envelope = json.loads(json.dumps(template))
+        envelope["event_type"] = "TIER_C_DECLINED"
+        envelope["sequence_num"] = index + 1
+        envelope["prev_event_hash"] = previous
+        envelope["payload"] = payload
+        envelope["event_id"] = str(
+            uuid.uuid5(
+                EVENT_ID_NAMESPACE,
+                f"{device}:tier_c_declined:{payload['proposal_id']}",
+            )
+        )
+        if payload["attestation"] == "reconciled_late":
+            # Appended after a restart, so its event time precedes the row
+            # before it in the chain, as the contract permits.
+            envelope["emitted_at_ms"] = template["emitted_at_ms"] - 60_000
+        row = seal(envelope, key)
+        rows.append(row)
+        previous = row["event_hash"]
     document["rows"] = rows
     first_hash = rows[0]["event_hash"]
 
     # ── existing rejection cases: give each a conforming authority ────────────
+    # Cases from rule 14 on are generated below, so drop them first: the script
+    # then reproduces its own output rather than appending a second copy.
+    document["rejection_cases"] = [
+        case for case in document["rejection_cases"] if int(case["rule"]) < 14
+    ]
     for case in document["rejection_cases"]:
         rule = case["rule"]
         row = case["row"]
@@ -243,7 +320,94 @@ def main() -> int:
         ),
     ]
 
-    TARGET.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    # ── new rejection cases, one per TIER_C_DECLINED rule ─────────────────────
+    def declined_case(
+        rule: int, name: str, note: str, payload: Any, event_type: str = "TIER_C_DECLINED"
+    ) -> dict:
+        envelope = json.loads(json.dumps(template))
+        envelope["event_type"] = event_type
+        envelope["sequence_num"] = 1
+        envelope["prev_event_hash"] = genesis
+        envelope["payload"] = payload
+        envelope["event_id"] = str(
+            uuid.uuid5(EVENT_ID_NAMESPACE, f"{device}:tier_c_declined:X1K5CT9Z")
+        )
+        sealed = seal(envelope, key)
+        columns = {
+            "seq": envelope["sequence_num"],
+            "prev_event_hash": envelope["prev_event_hash"],
+            "event_id": envelope["event_id"],
+            "event_type": envelope["event_type"],
+            "device_id": envelope["device_id"],
+            "emitted_at_ms": envelope["emitted_at_ms"],
+        }
+        return {
+            "rule": rule,
+            "name": name,
+            "expected": "reject",
+            "authenticator": "valid",
+            "note": note,
+            "row": {
+                **sealed,
+                "row_columns": columns,
+                "payload_json": json.dumps(
+                    payload, sort_keys=True, separators=(",", ":")
+                ),
+            },
+            "chain_context": {
+                "expected_sequence_num": 1,
+                "expected_prev_event_hash": genesis,
+            },
+        }
+
+    good = DECLINED[0]
+    document["rejection_cases"] += [
+        declined_case(
+            20,
+            "a declined payload filed as a physical action",
+            "The payload is a well-formed tier_c_declined payload and every other "
+            "rule holds; only its event_type is SAFETY_ACTION_EXECUTED.",
+            good,
+            event_type="SAFETY_ACTION_EXECUTED",
+        ),
+        declined_case(
+            21,
+            "a required nested field is absent",
+            "safe_default is an object and carries only permitted fields; executed "
+            "is missing from it, which is rule 21 and not rule 22.",
+            {**good, "safe_default": {"action": "log_to_dashboard"}},
+        ),
+        declined_case(
+            22,
+            "decision outside the five declined states",
+            "Every field is present and permitted. decision names a post-approval "
+            "state, which is outside this event's vocabulary.",
+            {**good, "decision": "approval_expired_undispatched"},
+        ),
+        declined_case(
+            23,
+            "replied_by on a decision that forbids it",
+            "replied_by is well formed and every field valid; only the decision, "
+            "proposal_expired, forbids it.",
+            {**good, "decision": "proposal_expired"},
+        ),
+        declined_case(
+            24,
+            "proposed carries a field it does not permit",
+            "Every required field is present and valid; proposed also carries "
+            "target, which the field set does not permit.",
+            {**good, "proposed": {**PROPOSED, "target": "relay-gpio-26"}},
+        ),
+    ]
+
+    text = json.dumps(document, indent=2) + "\n"
+    if sys.argv[1:] == ["--check"]:
+        if TARGET.read_text(encoding="utf-8") != text:
+            print("generate-evidence-vectors: chain-row-v3.json does not reproduce", file=sys.stderr)
+            return 1
+        print("generate-evidence-vectors: chain-row-v3.json reproduces")
+        return 0
+    TARGET.write_text(text, encoding="utf-8")
     print(
         f"generate-evidence-vectors: wrote {len(document['rows'])} accept rows and "
         f"{len(document['rejection_cases'])} rejection cases"
