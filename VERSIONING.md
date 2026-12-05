@@ -568,6 +568,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | firmware-commands | v2 | `draft` | `amendable` | — |
 | firmware-command-result | v1 | `draft` | `amendable` | — |
 | firmware-mqtt-provisioning | v1 | `draft` | `frozen` | claiming-merge, runtime `92e8620`, 2026-07-23; audit complete |
+| firmware-mqtt-provisioning | v2 | `draft` | `amendable` | — |
 | firmware-telemetry | v1 | `draft` | `frozen` | claiming-merge, runtime `8aefc63`, 2026-07-16; audit complete |
 | firmware-telemetry | v2 | `draft` | `amendable` | — |
 | gateway-api | v1 | `draft` | `frozen` | claiming-merge, gateway `663c99f`, 2026-06-04; audit complete |
