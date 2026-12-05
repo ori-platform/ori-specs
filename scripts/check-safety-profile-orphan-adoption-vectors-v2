@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Hold safety-profile/vectors/orphan-adoption-v2.json to safety-profile/v2 *Orphans and adoption*.
+
+    python3 scripts/check-safety-profile-orphan-adoption-vectors-v2              # check the corpus
+    python3 scripts/check-safety-profile-orphan-adoption-vectors-v2 --mutations  # and prove it refuses each mutant
+
+The actuator fields an adoption compares and the order of reset refusals are read from the contract text; the
+sentences that make the rest binding are pinned. The model here is this checker's own and shares no code with
+scripts/generate-safety-profile-orphan-adoption-vectors-v2. Every expectation in every case is recomputed, a
+declined adoption must break exactly the one condition its `declined_by` names, and the corpus must cover
+every condition, refusal and event the section defines.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "safety-profile" / "v2.md"
+CORPUS = ROOT / "safety-profile" / "vectors" / "orphan-adoption-v2.json"
+
+# Sentences that make binding what this checker's model evaluates. Each guards only its own sentence.
+PINS = (
+    "A tripped pair is orphaned when the binding in force\nis not the binding the pair is held under",
+    "the binding its trip was\ncommanded under, or, once it has adopted one, the binding it last adopted.",
+    "the retry loop makes no attempt for it",
+    "reset is refused with `orphaned` and commands nothing.",
+    "The registry may adopt the\nbinding in force for an orphaned pair only when both of these hold:",
+    "not provisional, and carries the pair's zone.",
+    "A consumer that holds no verified record of the binding the\n   pair is held under cannot show the path unchanged, and does not adopt.",
+    "Until that record commits,\nthe pair stays orphaned.",
+    "an attempt commands `open_protected_circuit` only, never a close",
+    "a further adoption is judged against the adopted binding.",
+    "it is refused with `not_orphaned` when the pair is not orphaned",
+    "never a return to `armed`, never adopted, and never a licence to actuate.",
+    "The pair stays latched and orphaned, so its reset is still refused with\n  `orphaned`.",
+    "| `zone.rated_capacity.value × multiplier` | `reading > trip point` |",
+)
+LATER_FIELDS = "A field that\n   a later binding grammar adds to the actuator record is part of the\n   comparison."
+IDENTITY_GRAMMAR = {"gpio_pin", "active_high", "firmware_device_id", "channel"}
+MAPPING_GRAMMAR = {"open_protected_circuit", "close_protected_circuit", "de_energised_terminal_state"}
+DECLINES = {"not_in_force", "zone_absent", "not_retained", "retired", "not_orphaned"}
+EVENTS = {"startup", "restart", "binding_replaced", "adoption_attempt", "retry_tick", "reading", "reset_attempt",
+          "orphan_retirement"}
+
+MUTANTS: dict[str, bool] = {}
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse(message: str) -> None:
+    raise Refused(message)
+
+
+def read_text() -> dict:
+    text = " ".join(CONTRACT.read_text(encoding="utf-8").split())
+    missing = [p for p in PINS if " ".join(p.split()) not in text]
+    if missing:
+        refuse(f"safety-profile/v2.md no longer says: {missing[0]!r}")
+    unchanged = re.search(r"identical in both: (.+?)A field that", text, re.DOTALL)
+    order = re.search(r"It is refused, in this order, with (.+?)\. A successful reset", text)
+    if not unchanged or not order:
+        refuse("safety-profile/v2.md no longer states the compared fields or the reset refusal order")
+    tokens = set(re.findall(r"`([a-z_]+)`", unchanged.group(1)))
+    if "identity" not in tokens or "commissioned_mapping" not in tokens or "kind" not in tokens:
+        refuse("the compared fields no longer name kind, identity and commissioned_mapping")
+    resets = re.findall(r"`([a-z_]+)`", order.group(1))
+    return {
+        "kind": "kind" in tokens,
+        "identity": tokens & IDENTITY_GRAMMAR,
+        "mapping": tokens & MAPPING_GRAMMAR,
+        "later_fields": " ".join(LATER_FIELDS.split()) in text,
+        "reset_order": resets,
+    }
+
+
+def path_breaks(rules: dict, old: dict, new: dict) -> set[str]:
+    broken = set()
+    if rules["kind"] and not MUTANTS.get("kind ignored") and old.get("kind") != new.get("kind"):
+        broken.add("actuator.kind")
+    identity = set(rules["identity"])
+    if MUTANTS.get("polarity ignored"):
+        identity.discard("active_high")
+    if MUTANTS.get("pin ignored"):
+        identity.discard("gpio_pin")
+    keys = set(old.get("identity", {})) | set(new.get("identity", {}))
+    if rules["later_fields"]:
+        identity |= keys - IDENTITY_GRAMMAR
+    for key in identity:
+        if old.get("identity", {}).get(key) != new.get("identity", {}).get(key):
+            broken.add(f"actuator.identity.{key}")
+    mapping = set(rules["mapping"])
+    if MUTANTS.get("mapping ignored"):
+        mapping = set()
+    for key in mapping:
+        if old.get("commissioned_mapping", {}).get(key) != new.get("commissioned_mapping", {}).get(key):
+            broken.add("actuator.commissioned_mapping")
+    return broken
+
+
+class Pair:
+    def __init__(self, rules: dict, corpus: dict, case: dict) -> None:
+        self.rules = rules
+        self.zone = corpus["zone"]["zone_id"]
+        self.trip_point = corpus["trip_point"]
+        self.trip = case["trip"]
+        self.bindings = {b["binding_seq"]: b for b in case["bindings"]}
+        self.in_force = case["in_force_at_startup"]
+        self.held_under = self.trip["binding_seq"]
+        self.tripped = True
+        self.status = self.trip["command_status"]
+        self.retired = False
+        self.adopted = False
+        self.reading: float | None = None
+        self.durable = {"held_under": self.held_under, "adopted": False}
+
+    def orphaned(self) -> bool:
+        if MUTANTS.get("zone_id decides orphan"):
+            current = self.bindings.get(self.in_force)
+            return self.tripped and (current is None or self.zone not in current["zones"])
+        return self.tripped and self.held_under != self.in_force
+
+    def broken(self, seq: int) -> set[str]:
+        """Every adoption condition the attempt breaks."""
+        broken = set()
+        if not self.orphaned():
+            return {"not_orphaned"}
+        if self.retired:
+            broken.add("retired")
+        target = self.bindings.get(seq)
+        provisional_ok = MUTANTS.get("provisional adoptable")
+        if target is None or (seq != self.in_force and not provisional_ok) or (
+                target["provisional"] and not provisional_ok):
+            broken.add("not_in_force")
+            return broken
+        if self.zone not in target["zones"]:
+            broken.add("zone_absent")
+            return broken
+        origin_seq = self.trip["binding_seq"] if MUTANTS.get("continuity against the trip only") else self.held_under
+        origin = self.bindings.get(origin_seq)
+        if origin is None or self.zone not in origin["zones"]:
+            if not MUTANTS.get("missing record adoptable"):
+                broken.add("not_retained")
+            return broken
+        broken |= path_breaks(self.rules, origin["zones"][self.zone]["actuator"],
+                              target["zones"][self.zone]["actuator"])
+        return broken
+
+    def run(self, event: dict, label: str) -> None:
+        kind = event["event"]
+        if kind not in EVENTS:
+            refuse(f"{label}: unknown event {kind!r}")
+        out: dict = {}
+        if kind in ("startup", "restart"):
+            self.held_under = self.durable["held_under"]
+            self.reading = None
+            out["expect_health"] = {"latched": self.tripped, "binding_mismatch": self.orphaned(),
+                                    "accepted_open_under_binding_in_force":
+                                        self.status == "command_issued" and not self.orphaned()}
+        elif kind == "binding_replaced":
+            seq = event["binding_seq"]
+            if seq not in self.bindings or self.bindings[seq]["provisional"]:
+                refuse(f"{label}: a provisional or unretained binding is never put in force")
+            self.in_force = seq
+        elif kind == "adoption_attempt":
+            broken = self.broken(event["binding_seq"])
+            committed = event["commit"] == "committed"
+            if event["commit"] not in ("committed", "crash_before_commit"):
+                refuse(f"{label}: unknown commit {event['commit']!r}")
+            if not broken:
+                if committed or MUTANTS.get("adoption effective before commit"):
+                    self.held_under = event["binding_seq"]
+                    self.adopted = True
+                if committed:
+                    self.durable = {"held_under": self.held_under, "adopted": True}
+                out["expect_adopted"] = committed
+            else:
+                if len(broken) != 1:
+                    refuse(f"{label}: the attempt breaks {sorted(broken)}, not exactly one condition")
+                out["expect_adopted"] = False
+                out["declined_by"] = next(iter(broken))
+        elif kind == "retry_tick":
+            stop = (not self.tripped or self.status == "command_issued" or self.retired
+                    or (self.orphaned() and not MUTANTS.get("retry while orphaned")))
+            if stop:
+                out["expect_retry"] = "skipped"
+            else:
+                out["expect_retry"] = "attempted"
+                out["expect_outcome"] = ("close_protected_circuit" if MUTANTS.get("adopted retry closes")
+                                         and self.adopted else "open_protected_circuit")
+                if self.adopted:
+                    out["expect_intent"] = {
+                        "binding_seq": self.trip["binding_seq"] if MUTANTS.get("intent keeps the trip binding")
+                        else self.held_under,
+                        "adopted_from": {"binding_seq": self.trip["binding_seq"],
+                                         "attempt_id": self.trip["attempt_id"]}}
+                self.status = "command_issued" if event["driver_result"] == "accepted" else "driver_refused"
+        elif kind == "reading":
+            self.reading = float(event["value"])
+        elif kind == "reset_attempt":
+            checks = {
+                "not_tripped": not self.tripped,
+                "orphaned": self.orphaned() and not MUTANTS.get("reset ignores orphan"),
+                "no_credible_reading": self.reading is None,
+                "condition_active": self.reading is not None and self.reading > self.trip_point,
+            }
+            order = [r for r in self.rules["reset_order"] if r in checks]
+            if MUTANTS.get("reading before orphan"):
+                order = [r for r in order if r != "orphaned"] + ["orphaned"]
+            refusal = next((r for r in order if checks[r]), None)
+            if refusal:
+                out["expect_refusal"] = refusal
+            else:
+                self.tripped = False
+                out["expect_outcome"] = "close_protected_circuit"
+        elif kind == "orphan_retirement":
+            bound = self.zone in self.bindings.get(self.in_force, {"zones": {}})["zones"]
+            if MUTANTS.get("retirement refused while the zone is bound") and bound and not self.adopted:
+                out["expect_refusal"] = "not_orphaned"
+            elif self.orphaned() and not self.retired:
+                self.retired = True
+            else:
+                out["expect_refusal"] = "not_orphaned"
+        out["expect_state"] = "tripped" if self.tripped else "armed"
+        out["expect_orphaned"] = self.orphaned()
+        out["expect_command_status"] = self.status
+        if self.retired:
+            out["expect_retired"] = True
+        inputs = {k: v for k, v in event.items() if not k.startswith("expect_") and k != "declined_by"}
+        want = dict(inputs, **out)
+        if want != event:
+            refuse(f"{label}: the corpus says {json.dumps(event, sort_keys=True)}; the contract gives "
+                   f"{json.dumps(want, sort_keys=True)}")
+
+
+def consistent(act: dict) -> bool:
+    mapping = act["commissioned_mapping"]
+    if mapping["open_protected_circuit"] == mapping["close_protected_circuit"]:
+        return False
+    opener = mapping["open_protected_circuit"] == "de_energised"
+    return mapping["de_energised_terminal_state"] == ("open" if opener else "closed")
+
+
+def check(rules: dict, corpus: dict) -> str:
+    if corpus.get("contract") != "safety-profile/v2" or corpus.get("section") != "Orphans and adoption":
+        refuse("the corpus names another contract or section")
+    profile, zone = corpus["profile"], corpus["zone"]
+    if profile["status"] != "ratified" or profile["condition"]["kind"] != "upper_capacity_multiplier":
+        refuse("the fixture profile must be a ratified upper_capacity_multiplier")
+    if zone["rated_capacity"]["value"] * profile["condition"]["multiplier"] != corpus["trip_point"]:
+        refuse("trip_point is not rated capacity × multiplier")
+    seen: dict[str, set] = {"declined": set(), "refusal": set(), "event": set(), "flag": set()}
+    names = set()
+    for case in corpus["cases"]:
+        name = case["name"]
+        if name in names:
+            refuse(f"duplicate case {name}")
+        names.add(name)
+        for b in case["bindings"]:
+            for z in b["zones"].values():
+                if not consistent(z["actuator"]):
+                    refuse(f"{name}: binding {b['binding_seq']} carries an inconsistent mapping")
+        put_in_force = {case["in_force_at_startup"]} | {
+            e["binding_seq"] for e in case["events"] if e["event"] == "binding_replaced"}
+        for b in case["bindings"]:
+            if b["binding_seq"] in put_in_force and any(
+                    z["actuator"]["kind"] != "local_gpio" for z in b["zones"].values()):
+                refuse(f"{name}: binding {b['binding_seq']} is put in force with a zone that cannot be in force")
+        start = case["in_force_at_startup"]
+        if start is not None and (start not in {b["binding_seq"] for b in case["bindings"]} or next(
+                b for b in case["bindings"] if b["binding_seq"] == start)["provisional"]):
+            refuse(f"{name}: the binding in force at startup is provisional or not retained")
+        if not case["events"] or case["events"][0]["event"] != "startup":
+            refuse(f"{name}: the first event must be startup")
+        pair = Pair(rules, corpus, case)
+        for i, event in enumerate(case["events"]):
+            pair.run(event, f"{name} event {i}")
+            seen["event"].add(event["event"])
+            if "declined_by" in event:
+                seen["declined"].add(event["declined_by"])
+            if "expect_refusal" in event:
+                seen["refusal"].add(event["expect_refusal"])
+            for flag in ("expect_intent", "expect_retired"):
+                if flag in event:
+                    seen["flag"].add(flag)
+            if event.get("commit") == "crash_before_commit":
+                seen["flag"].add("crash")
+            if event.get("expect_adopted"):
+                seen["flag"].add("adopted")
+            if event.get("expect_outcome") == "close_protected_circuit":
+                seen["flag"].add("close_after_adoption" if pair.adopted else "close")
+    wanted_declines = (DECLINES - {"not_orphaned"}) | {
+        "actuator.identity.gpio_pin", "actuator.identity.active_high", "actuator.commissioned_mapping"}
+    gaps = sorted((wanted_declines - seen["declined"]) | ({"orphaned", "not_orphaned", "condition_active"}
+                  - seen["refusal"]) | (EVENTS - seen["event"])
+                  | ({"expect_intent", "expect_retired", "crash", "adopted", "close_after_adoption"} - seen["flag"]))
+    if gaps:
+        refuse(f"the corpus does not cover {gaps}")
+    return f"{len(corpus['cases'])} cases"
+
+
+def corpus_mutants(corpus: dict) -> list[tuple[str, dict]]:
+    out: list[tuple[str, dict]] = []
+
+    def m(name: str, case: str, edit: Callable[[list], None]) -> None:
+        c = copy.deepcopy(corpus)
+        edit(next(x for x in c["cases"] if x["name"] == case)["events"])
+        out.append((name, c))
+
+    def at(events: list, kind: str, n: int = 0) -> dict:
+        return [e for e in events if e["event"] == kind][n]
+
+    m("declined adoption marked adopted", "polarity_changed_stays_orphaned",
+      lambda e: at(e, "adoption_attempt").update(expect_adopted=True))
+    m("declined_by names a field that did not change", "polarity_changed_stays_orphaned",
+      lambda e: at(e, "adoption_attempt").update(declined_by="actuator.identity.gpio_pin"))
+    m("orphan retries", "unchanged_path_adopted_then_fresh_open",
+      lambda e: at(e, "retry_tick").update(expect_retry="attempted"))
+    m("orphan reset refused for its reading", "reset_refused_while_orphaned_whatever_the_reading",
+      lambda e: at(e, "reset_attempt", 2).update(expect_refusal="condition_active"))
+    m("bound orphan retirement refused", "bound_orphan_retired_locally",
+      lambda e: at(e, "orphan_retirement").update(expect_refusal="not_orphaned"))
+    m("crash adopts", "crash_before_adoption_commits",
+      lambda e: at(e, "adoption_attempt").update(expect_adopted=True, expect_orphaned=False))
+    m("adopted intent under the trip binding", "unchanged_path_adopted_then_fresh_open",
+      lambda e: at(e, "retry_tick", 1)["expect_intent"].update(binding_seq=3))
+    m("adopted retry closes", "possibly_accepted_attempt_reopens_never_closes",
+      lambda e: at(e, "retry_tick").update(expect_outcome="close_protected_circuit"))
+    m("provisional adopted", "provisional_binding_never_adopted",
+      lambda e: at(e, "adoption_attempt").update(expect_adopted=True))
+    m("retired pair adopted", "bound_orphan_retired_locally",
+      lambda e: at(e, "adoption_attempt").update(expect_adopted=True))
+    m("live replacement does not orphan", "live_replacement_orphans_then_adopts",
+      lambda e: at(e, "binding_replaced").update(expect_orphaned=False))
+    m("re-orphaned pair adopts a changed path", "adopted_pair_orphaned_again_by_a_changed_path",
+      lambda e: at(e, "adoption_attempt", 1).update(expect_adopted=True))
+    return out
+
+
+# Two model changes are equivalent on every valid corpus and so have no mutant: ignoring `kind` (a
+# firmware_channel zone is never in force under commissioned-safety-binding/v2, which check() enforces, so a
+# kind change never reaches a binding in force), and judging continuity against the trip's binding rather than
+# the adopted one (an adopted binding's actuator record is identical to it, so the two comparisons agree).
+MODEL_MUTANTS = ("polarity ignored", "pin ignored", "mapping ignored", "zone_id decides orphan",
+                 "provisional adoptable", "missing record adoptable", "adoption effective before commit",
+                 "retry while orphaned", "adopted retry closes", "intent keeps the trip binding",
+                 "reset ignores orphan", "reading before orphan", "retirement refused while the zone is bound")
+
+
+def mutations(rules: dict, corpus: dict) -> int:
+    survivors = []
+    for name, mutated in corpus_mutants(corpus):
+        try:
+            check(rules, mutated)
+            survivors.append(f"corpus mutant {name!r}")
+        except Refused:
+            pass
+    for name in MODEL_MUTANTS:
+        MUTANTS.clear()
+        MUTANTS[name] = True
+        try:
+            check(rules, corpus)
+            survivors.append(f"model mutant {name!r}")
+        except Refused:
+            pass
+        finally:
+            MUTANTS.clear()
+    for name, edit in (("the polarity field dropped from the text", lambda r: r["identity"].discard("active_high")),
+                       ("reset order with orphaned last", lambda r: r.update(
+                           reset_order=[x for x in r["reset_order"] if x != "orphaned"] + ["orphaned"]))):
+        mutated = copy.deepcopy(rules)
+        edit(mutated)
+        try:
+            check(mutated, corpus)
+            survivors.append(f"text mutant {name!r}")
+        except Refused:
+            pass
+    if survivors:
+        refuse("mutants survived: " + "; ".join(survivors))
+    return len(corpus_mutants(corpus)) + len(MODEL_MUTANTS) + 2
+
+
+def main(argv: list[str]) -> int:
+    if argv[1:] not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        rules = read_text()
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        summary = check(rules, corpus)
+        if argv[1:] == ["--mutations"]:
+            summary += f"; {mutations(rules, corpus)} mutants refused"
+    except Refused as error:
+        print(f"safety-profile/v2 orphan adoption corpus: {error}", file=sys.stderr)
+        return 1
+    print(f"safety-profile/v2 orphan adoption corpus: {summary}, held to Orphans and adoption")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
