@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the gateway-api/v2 export encryption corpus against the contract text.
+
+Reads the format identifier, the HKDF salt and info strings, the secret floor
+and the order of refusals from gateway-api/v2 `### Export Encryption`, and
+opens every case with its own AES-256 (FIPS 197), GCM (NIST SP 800-38D) and
+HKDF (RFC 5869) built on the standard library. It shares no code with
+scripts/generate-gateway-export-encryption-vectors-v2.
+
+    python3 scripts/check-gateway-export-encryption-vectors-v2              # check
+    python3 scripts/check-gateway-export-encryption-vectors-v2 --mutations  # and prove it refuses each mutant
+
+Not proved: that a gateway or runtime implements this format; the Payload
+Member Rule beyond the duplicate-member fault the corpus seals; and nonce
+freshness, which no corpus can show.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "gateway-api" / "v2.md"
+CORPUS = ROOT / "gateway-api" / "vectors" / "export-encryption-v2.json"
+
+
+class Failure(Exception):
+    pass
+
+
+# --- AES-256, FIPS 197 -----------------------------------------------------
+
+def _sbox() -> list[int]:
+    box = [0] * 256
+    p = q = 1
+    while True:
+        p = p ^ ((p << 1) & 0xFF) ^ (0x1B if p & 0x80 else 0)
+        q ^= q << 1
+        q ^= q << 2
+        q ^= q << 4
+        q &= 0xFF
+        if q & 0x80:
+            q ^= 0x09
+        x = q ^ ((q << 1) | (q >> 7)) & 0xFF ^ ((q << 2) | (q >> 6)) & 0xFF \
+            ^ ((q << 3) | (q >> 5)) & 0xFF ^ ((q << 4) | (q >> 4)) & 0xFF
+        box[p] = (x ^ 0x63) & 0xFF
+        if p == 1:
+            break
+    box[0] = 0x63
+    return box
+
+
+SBOX = _sbox()
+assert SBOX[0x00] == 0x63 and SBOX[0x53] == 0xED and SBOX[0xFF] == 0x16
+
+
+def _xtime(b: int) -> int:
+    return ((b << 1) ^ 0x1B) & 0xFF if b & 0x80 else b << 1
+
+
+def _expand(key: bytes) -> list[list[int]]:
+    assert len(key) == 32
+    words = [list(key[i:i + 4]) for i in range(0, 32, 4)]
+    rcon = 1
+    for i in range(8, 60):
+        t = list(words[i - 1])
+        if i % 8 == 0:
+            t = [SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= rcon
+            rcon = _xtime(rcon)
+        elif i % 8 == 4:
+            t = [SBOX[b] for b in t]
+        words.append([a ^ b for a, b in zip(words[i - 8], t)])
+    return [[b for w in words[r * 4:r * 4 + 4] for b in w] for r in range(15)]
+
+
+def _encrypt_block(rounds: list[list[int]], block: bytes) -> bytes:
+    s = [b ^ k for b, k in zip(block, rounds[0])]
+    for r in range(1, 15):
+        s = [SBOX[b] for b in s]
+        s = [s[(i + 4 * (i % 4)) % 16] for i in range(16)]  # ShiftRows, column-major state
+        if r != 14:
+            out = []
+            for c in range(4):
+                a = s[4 * c:4 * c + 4]
+                t = a[0] ^ a[1] ^ a[2] ^ a[3]
+                out += [a[i] ^ t ^ _xtime(a[i] ^ a[(i + 1) % 4]) for i in range(4)]
+            s = out
+        s = [b ^ k for b, k in zip(s, rounds[r])]
+    return bytes(s)
+
+
+# FIPS 197 Appendix C.3.
+_R = _expand(bytes(range(32)))
+assert _encrypt_block(_R, bytes.fromhex("00112233445566778899aabbccddeeff")).hex() == \
+    "8ea2b7ca516745bfeafc49904b496089"
+
+
+# --- GCM, NIST SP 800-38D ----------------------------------------------------
+
+def _gmul(x: int, y: int) -> int:
+    r = 0xE1 << 120
+    z, v = 0, y
+    for i in range(127, -1, -1):
+        if (x >> i) & 1:
+            z ^= v
+        v = (v >> 1) ^ r if v & 1 else v >> 1
+    return z
+
+
+def _ghash(h: int, aad: bytes, ct: bytes) -> int:
+    def blocks(data: bytes) -> list[bytes]:
+        data = data + bytes(-len(data) % 16)
+        return [data[i:i + 16] for i in range(0, len(data), 16)]
+    y = 0
+    for b in blocks(aad) + blocks(ct) + [(len(aad) * 8).to_bytes(8, "big") + (len(ct) * 8).to_bytes(8, "big")]:
+        y = _gmul(y ^ int.from_bytes(b, "big"), h)
+    return y
+
+
+def _ctr(rounds: list[list[int]], j0: bytes, data: bytes) -> bytes:
+    out = bytearray()
+    counter = int.from_bytes(j0[12:], "big")
+    for i in range(0, len(data), 16):
+        counter = (counter + 1) & 0xFFFFFFFF
+        ks = _encrypt_block(rounds, j0[:12] + counter.to_bytes(4, "big"))
+        out += bytes(a ^ b for a, b in zip(data[i:i + 16], ks))
+    return bytes(out)
+
+
+def gcm_seal(key: bytes, nonce: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    rounds = _expand(key)
+    h = int.from_bytes(_encrypt_block(rounds, bytes(16)), "big")
+    j0 = nonce + b"\x00\x00\x00\x01"
+    ct = _ctr(rounds, j0, plaintext)
+    tag = (_ghash(h, aad, ct) ^ int.from_bytes(_encrypt_block(rounds, j0), "big")).to_bytes(16, "big")
+    return ct + tag
+
+
+def gcm_open(key: bytes, nonce: bytes, sealed: bytes, aad: bytes) -> bytes | None:
+    rounds = _expand(key)
+    ct, tag = sealed[:-16], sealed[-16:]
+    h = int.from_bytes(_encrypt_block(rounds, bytes(16)), "big")
+    j0 = nonce + b"\x00\x00\x00\x01"
+    want = (_ghash(h, aad, ct) ^ int.from_bytes(_encrypt_block(rounds, j0), "big")).to_bytes(16, "big")
+    if not hmac.compare_digest(want, tag):
+        return None
+    return _ctr(rounds, j0, ct)
+
+
+# The GCM test case 16 of the original GCM specification (McGrew and Viega), AES-256 with associated data.
+_K = bytes.fromhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+_P = bytes.fromhex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525"
+                   "b16aedf5aa0de657ba637b39")
+_A = bytes.fromhex("feedfacedeadbeeffeedfacedeadbeefabaddad2")
+_N = bytes.fromhex("cafebabefacedbaddecaf888")
+assert gcm_seal(_K, _N, _P, _A).hex() == (
+    "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838"
+    "c5f61e6393ba7a0abcc9f662" "76fc6ece0f4e1768cddf8853bb2d551b")
+
+
+# --- HKDF, RFC 5869 ----------------------------------------------------------
+
+def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, t, i = b"", b"", 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        out += t
+        i += 1
+    return out[:length]
+
+
+# RFC 5869 A.1.
+assert hkdf_sha256(bytes([0x0B] * 22), bytes(range(13)), bytes(range(0xF0, 0xFA)), 42).hex() == (
+    "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865")
+
+
+# --- the contract's text ----------------------------------------------------
+
+def section_text() -> str:
+    text = CONTRACT.read_text(encoding="utf-8")
+    m = re.search(r"^### Export Encryption\n(.*?)^## ", text, re.DOTALL | re.MULTILINE)
+    if not m:
+        raise Failure("gateway-api/v2 has no `### Export Encryption` section ending at a `## ` heading")
+    return m.group(1)
+
+
+def read_model() -> dict:
+    sec = section_text()
+    fmt = re.search(r"under the format `([a-z0-9_.]+)`", sec)
+    block = re.search(r"```text\n(.*?)```", sec, re.DOTALL)
+    if not fmt or not block:
+        raise Failure("Export Encryption: format identifier or derivation block not found")
+    b = block.group(1)
+    key_m = re.search(r'key\s+= HKDF-SHA256\(ikm = secret,\s+salt = "([^"]+)" as ASCII,\s+'
+                      r'info = "([^"]+)" as ASCII,\s+length = (\d+) bytes\)', b)
+    kid_m = re.search(r'key_id = "(hkdf-sha256:)" \|\| lowercase_hex\(HKDF-SHA256\(ikm = secret,\s+'
+                      r'salt = "([^"]+)" as ASCII,\s+info = "([^"]+)" as ASCII,\s+length = (\d+) bytes\)\)', b)
+    if not key_m or not kid_m:
+        raise Failure("Export Encryption: the key or key_id derivation does not parse")
+    floor = re.search(r"each hold at least (\d+) bytes once leading and trailing white\s+space is\s+removed", sec)
+    if not floor:
+        raise Failure("Export Encryption: the secret floor sentence is missing")
+    aad_rows = re.findall(r"^\| `([a-z_]+)` \| (The request's `[a-z_]+`\.|`[a-z0-9_.]+`|The `key_id` of the secret "
+                          r"sealing or opening\.) \|$", sec.split("**Associated data.**")[1].split("**")[0], re.MULTILINE)
+    order = re.findall(r"^\| (\d) \| .* \| (`[a-z_]+`|that rule's reason) \|$",
+                       sec.split("**Opening.**")[1].split("A refused response")[0], re.MULTILINE)
+    return {
+        "format": fmt.group(1),
+        "key_salt": key_m.group(1).encode(), "key_info": key_m.group(2).encode(), "key_len": int(key_m.group(3)),
+        "kid_prefix": kid_m.group(1), "kid_salt": kid_m.group(2).encode(), "kid_info": kid_m.group(3).encode(),
+        "kid_len": int(kid_m.group(4)),
+        "floor": int(floor.group(1)),
+        "aad_members": [name for name, _ in aad_rows],
+        "message_type": next((v.strip("`") for n, v in aad_rows if n == "message_type"), None),
+        "order": [r.strip("`") for _, r in order],
+    }
+
+
+EXPECTED_ORDER = ["export_format_unknown", "export_key_unknown", "export_encoding_malformed",
+                  "export_destination_mismatch", "export_decryption_failed", "that rule's reason",
+                  "export_destination_mismatch"]
+ROUTING = ("device_id", "request_id", "export_type")
+
+# A model mutant changes one rule; the corpus must refuse each.
+MODEL_MUTANTS: dict[str, bool] = {}
+
+
+def mutant(name: str) -> bool:
+    if MODEL_MUTANTS.get("destination from the envelope") and name in (
+            "aad from the clear header", "clear header unchecked", "plaintext routing unchecked"):
+        return True
+    return MODEL_MUTANTS.get(name, False)
+
+
+# --- the reader --------------------------------------------------------------
+
+STRIP = " \t\n\r\x0b\x0c"
+URLSAFE = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+STD = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/")
+
+
+def unb64url(text: object) -> bytes | None:
+    if not isinstance(text, str):
+        return None
+    alphabet = (URLSAFE | STD) if mutant("standard alphabet admitted") else URLSAFE
+    if mutant("padding admitted"):
+        text = text.rstrip("=")
+    if any(c not in alphabet for c in text) or len(text) % 4 == 1:
+        return None
+    table = {c: i for i, c in enumerate("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")}
+    table.update({"+": 62, "/": 63})
+    bits, n, out = 0, 0, bytearray()
+    for c in text:
+        bits = (bits << 6) | table[c]
+        n += 6
+        if n >= 8:
+            n -= 8
+            out.append((bits >> n) & 0xFF)
+    return bytes(out)
+
+
+def derive(model: dict, raw: str) -> tuple[bytes, str]:
+    secret = (raw if mutant("secret not stripped") else raw.strip(STRIP)).encode("utf-8")
+    key = hkdf_sha256(secret, model["key_salt"], model["key_info"], model["key_len"])
+    info = model["key_info"] if mutant("key_id from the key's info") else model["kid_info"]
+    kid = model["kid_prefix"] + hkdf_sha256(secret, model["kid_salt"], info, model["kid_len"]).hex()
+    return key, kid
+
+
+def build_aad(model: dict, route: dict, kid: str) -> bytes:
+    obj = {"device_id": route["device_id"], "export_type": route["export_type"], "format": model["format"],
+           "key_id": kid, "message_type": model["message_type"], "request_id": route["request_id"]}
+    if mutant("aad without key_id"):
+        del obj["key_id"]
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def duplicate_member(raw: bytes) -> bool:
+    found = []
+
+    def hook(pairs: list) -> dict:
+        names = [k for k, _ in pairs]
+        if len(set(names)) != len(names):
+            found.append(True)
+        return dict(pairs)
+    json.loads(raw.decode("utf-8"), object_pairs_hook=hook)
+    return bool(found)
+
+
+def read(model: dict, secrets: dict, case: dict) -> tuple[str, dict | None]:
+    request, response = case["reader"]["request"], case["response"]
+    held = {name: derive(model, secrets[name]) for name in case["reader"]["holds"]}
+    enc = response.get("encryption")
+    if response.get("encrypted") is not True or not isinstance(enc, dict) or (
+            enc.get("format") != model["format"] and not mutant("format unchecked")):
+        return "export_format_unknown", None
+    if mutant("trial decryption"):
+        chosen = list(held.values())
+    else:
+        chosen = [v for v in held.values() if v[1] == enc.get("key_id")]
+        if not chosen:
+            return "export_key_unknown", None
+    nonce, sealed = unb64url(enc.get("nonce")), unb64url(enc.get("ciphertext"))
+    if nonce is None or sealed is None or len(nonce) != 12 or len(sealed) < 16:
+        return "export_encoding_malformed", None
+    route = response if mutant("aad from the clear header") else request
+    if not mutant("clear header unchecked") and any(response.get(m) != request[m] for m in ROUTING):
+        return "export_destination_mismatch", None
+    plain = None
+    for key, kid in chosen:
+        plain = gcm_open(key, nonce, sealed, build_aad(model, route, kid))
+        if plain is not None:
+            break
+    if plain is None:
+        return "export_decryption_failed", None
+    if duplicate_member(plain):
+        return "duplicate_member", None
+    decoded = json.loads(plain)
+    if not mutant("plaintext routing unchecked") and any(decoded.get(m) != request[m] for m in ROUTING):
+        return "export_destination_mismatch", None
+    return "accepted", decoded
+
+
+# --- the checks --------------------------------------------------------------
+
+COVERAGE: dict[str, Callable[[dict], bool]] = {
+    "a known answer under the current secret": lambda c: c["expected"] == "accepted"
+    and c["reader"]["holds"] == ["current", "previous"] and c["name"].endswith("current"),
+    "a known answer under the previous secret": lambda c: c["expected"] == "accepted"
+    and c["name"].endswith("previous"),
+    "an unknown format": lambda c: isinstance(c["response"].get("encryption"), dict)
+    and c["response"]["encryption"].get("format") not in (None, "ori.gateway_export.v1"),
+    "the earlier envelope": lambda c: isinstance(c["response"].get("encryption"), dict)
+    and "scheme" in c["response"]["encryption"] and "format" not in c["response"]["encryption"],
+    "an unknown key_id": lambda c: c["expected"] == "export_key_unknown",
+    "padding": lambda c: isinstance(c["response"].get("encryption"), dict)
+    and "=" in str(c["response"]["encryption"].get("nonce", "")),
+    "the standard alphabet": lambda c: isinstance(c["response"].get("encryption"), dict)
+    and re.search(r"[+/]", str(c["response"]["encryption"].get("ciphertext", ""))) is not None,
+    "a truncated ciphertext": lambda c: c["name"] == "truncated_ciphertext"
+    and c["expected"] == "export_decryption_failed",
+    "a flipped tag bit": lambda c: c["name"] == "tag_bit_flipped" and c["expected"] == "export_decryption_failed",
+    "a plaintext naming another destination": lambda c: c["name"].startswith("plaintext_names")
+    and c["expected"] == "export_destination_mismatch",
+}
+for _m in ("device_id", "request_id", "export_type", "format", "key_id", "message_type"):
+    COVERAGE[f"associated data with {_m} changed"] = (
+        lambda c, m=_m: c["name"] == f"aad_{m}_changed" and c["expected"] == "export_decryption_failed")
+for _m in ("device_id", "request_id", "export_type"):
+    COVERAGE[f"a clear {_m} changed"] = (
+        lambda c, m=_m: c["name"] == f"clear_{m}_changed" and c["expected"] == "export_destination_mismatch")
+    COVERAGE[f"a page moved to another {_m}, header copied"] = (
+        lambda c, m=_m: c["name"] == f"moved_{m}_header_copied" and c["expected"] == "export_destination_mismatch")
+    COVERAGE[f"a page moved to another {_m}, header rewritten"] = (
+        lambda c, m=_m: c["name"] == f"moved_{m}_header_rewritten" and c["expected"] == "export_decryption_failed")
+
+
+def check(model: dict, corpus: dict) -> str:
+    if model["order"] != EXPECTED_ORDER:
+        raise Failure(f"Export Encryption: refusal order is {model['order']}, this checker models {EXPECTED_ORDER}")
+    if sorted(model["aad_members"]) != ["device_id", "export_type", "format", "key_id", "message_type",
+                                       "request_id"]:
+        raise Failure(f"Export Encryption: associated data members are {model['aad_members']}")
+    if corpus.get("format") != model["format"]:
+        raise Failure("corpus format differs from the contract's")
+    secrets = corpus["secrets"]
+    for name, want in corpus["derived"].items():
+        key, kid = derive(model, secrets[name])
+        if key.hex() != want["key_hex"] or kid != want["key_id"]:
+            raise Failure(f"derived {name}: key or key_id differs from the contract's derivation")
+    strip = corpus["derivation_strips_white_space"]
+    if derive(model, strip["secret"])[1] != strip["key_id"]:
+        raise Failure("a secret with surrounding white space derives another key_id")
+    ka = corpus["known_answer"]
+    key = bytes.fromhex(ka["key_hex"])
+    if gcm_seal(key, bytes.fromhex(ka["nonce_hex"]), ka["plaintext"].encode(), ka["aad"].encode()).hex() \
+            != ka["ciphertext_hex"]:
+        raise Failure("known answer: ciphertext differs")
+    ka_request = {"device_id": json.loads(ka["aad"])["device_id"], "request_id": json.loads(ka["aad"])["request_id"],
+                  "export_type": json.loads(ka["aad"])["export_type"]}
+    if build_aad(model, ka_request, derive(model, secrets["current"])[1]).decode() != ka["aad"]:
+        raise Failure("known answer: associated data differs from the contract's construction")
+    for fc in corpus["secret_floor"]:
+        length = len(fc["secret"].strip(STRIP).encode("utf-8"))
+        got = "starts" if length >= model["floor"] else "refused"
+        if length != fc["utf8_length_after_strip"] or got != fc["expected"]:
+            raise Failure(f"secret floor {fc['name']}: {got} at {length} bytes, corpus says {fc['expected']}")
+    if {"starts", "refused"} - {fc["expected"] for fc in corpus["secret_floor"]}:
+        raise Failure("secret floor: both outcomes must be covered")
+    for c in corpus["cases"]:
+        got, plain = read(model, secrets, c)
+        if got != c["expected"]:
+            raise Failure(f"{c['name']}: reader gives {got}, corpus says {c['expected']}")
+        if got == "accepted" and plain != c.get("plaintext"):
+            raise Failure(f"{c['name']}: plaintext differs")
+    reasons = {c["expected"] for c in corpus["cases"]}
+    for reason in set(EXPECTED_ORDER) - {"that rule's reason"}:
+        if reason not in reasons:
+            raise Failure(f"coverage: no case refused as {reason}")
+    for label, pred in COVERAGE.items():
+        if not any(pred(c) for c in corpus["cases"]):
+            raise Failure(f"coverage: no case for {label}")
+    return f"{len(corpus['cases'])} cases and {len(corpus['secret_floor'])} secret-floor cases"
+
+
+def corpus_mutants(corpus: dict) -> list[tuple[str, dict]]:
+    out = []
+
+    def m(name: str, edit: Callable[[dict], None]) -> None:
+        c = copy.deepcopy(corpus)
+        edit(c)
+        out.append((name, c))
+
+    def by(c: dict, name: str) -> dict:
+        return next(x for x in c["cases"] if x["name"] == name)
+    m("a refusal relabelled", lambda c: by(c, "key_unknown").update(expected="export_decryption_failed"))
+    m("a tag-flip accepted", lambda c: by(c, "tag_bit_flipped").update(expected="accepted"))
+    m("the previous secret dropped from a known answer",
+      lambda c: by(c, "known_answer_previous")["reader"].update(holds=["current"]))
+    m("a derived key_id altered", lambda c: c["derived"]["current"].update(
+        key_id=c["derived"]["current"]["key_id"][:-1] + "0"))
+    m("the known-answer AAD altered", lambda c: c["known_answer"].update(
+        aad=c["known_answer"]["aad"].replace("export_response", "export_request")))
+    m("a floor verdict flipped", lambda c: c["secret_floor"][1].update(expected="starts"))
+    m("a coverage case dropped", lambda c: c.update(
+        cases=[x for x in c["cases"] if x["name"] != "aad_message_type_changed"]))
+    m("an accepted plaintext altered", lambda c: by(c, "known_answer_current")["plaintext"].update(complete=False))
+    return out
+
+
+MODEL_MUTANT_NAMES = ("standard alphabet admitted", "padding admitted", "secret not stripped",
+                      "key_id from the key's info", "aad without key_id", "format unchecked", "trial decryption",
+                      "clear header unchecked", "plaintext routing unchecked",
+                      # Building the associated data from the clear header alone is equivalent while the
+                      # header is checked first; the fault is a reader that trusts the envelope throughout.
+                      "destination from the envelope")
+
+
+def mutations(model: dict, corpus: dict) -> int:
+    survived = []
+    for name, mutated in corpus_mutants(corpus):
+        try:
+            check(model, mutated)
+            survived.append(f"corpus: {name}")
+        except Failure:
+            pass
+    for name in MODEL_MUTANT_NAMES:
+        MODEL_MUTANTS.clear()
+        MODEL_MUTANTS[name] = True
+        try:
+            check(model, corpus)
+            survived.append(f"model: {name}")
+        except Failure:
+            pass
+        finally:
+            MODEL_MUTANTS.clear()
+    if survived:
+        raise Failure("mutants survived: " + "; ".join(survived))
+    return len(corpus_mutants(corpus)) + len(MODEL_MUTANT_NAMES)
+
+
+def main(argv: list[str]) -> int:
+    if argv[1:] not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        model = read_model()
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        summary = check(model, corpus)
+        extra = ""
+        if argv[1:] == ["--mutations"]:
+            extra = f"; {mutations(model, corpus)} mutants refused"
+    except Failure as exc:
+        print(f"gateway-api/v2 export encryption: {exc}", file=sys.stderr)
+        return 1
+    print(f"gateway-api/v2 export encryption corpus: {summary} held, opened from the contract's text{extra}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
