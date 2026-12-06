@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check gateway-operator-socket/vectors/incidents-v1.json against the contract.
+
+Shares no code with scripts/generate-gateway-operator-socket-vectors. It parses
+each request with its own JSON reader, written here from RFC 8259 and the
+contract's member rules, and replays every case through a model of the
+gateway read from gateway-operator-socket/v1.md.
+
+Held to:
+
+- the text: the bound, the page sizes, the order of refusal, the
+  closed code list and the archiving pairs are parsed from v1.md, and the
+  pairs are matched against the evidence-transport/v2.md refusal policy rows
+  that archive; the sentences each rule rests on are held word for word
+  (whitespace collapsed);
+- every case: each answer, compared whole for a success and by code for a
+  refusal, the incidents after the last step, and every answer's size with
+  every non-ASCII character escaped;
+- the corpus: exact key sets, unique ids, the header against the text, every
+  code but `internal_error` answered, every operation accepted, and an answer
+  at the bound for both pages.
+
+    python3 scripts/check-gateway-operator-socket-vectors
+    python3 scripts/check-gateway-operator-socket-vectors --mutations
+
+`--mutations` alters the corpus (each case's answers and final incidents), the
+text (each held sentence's last word, each parsed value) and the model (each
+planted defect); every mutant must be refused.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+TEXT = ROOT / "gateway-operator-socket" / "v1.md"
+TRANSPORT = ROOT / "evidence-transport" / "v2.md"
+CORPUS = ROOT / "gateway-operator-socket" / "vectors" / "incidents-v1.json"
+LIMIT = 9007199254740991
+
+HELD = [
+    "A request is at most 16,384 bytes, not counting its LF, counted in UTF-8 bytes as they arrive.",
+    "A request over the bound is refused `payload_too_large` before any of it is parsed.",
+    "A request of exactly 16,384 bytes is parsed.",
+    "Every answer is at most 16,384 bytes, not counting its LF: the page sizes below are fixed so that the largest answer, with every field at its bound, fits.",
+    "The request is the bytes before the first LF, and the gateway ignores any bytes after it.",
+    "A connection that ends before any LF is refused `invalid_arguments`.",
+    "It admits one caller: a peer whose effective user ID is `0`.",
+    "Any other peer, or a connection whose peer credentials the gateway cannot read, is refused `unauthenticated`.",
+    "Member names are compared byte for byte after JSON unescaping, so a name that differs from an accepted name only in case is not accepted.",
+    "Each such refusal is decided from the request alone, before the caller is established.",
+    "A key naming any other pair names no incident that can exist, and is `invalid_arguments`.",
+    "Every integer member is written as a JSON integer, with no fraction or exponent, and is at most 2^53 − 1 (9007199254740991); `true` and `false` are not integers.",
+    "`start` is an integer, at least 0.",
+    "Incidents are ordered by their keys: by `device_id`, then `anchor_epoch_id`, then `artifact_type`, then `refusal_status`, then `reason`.",
+    "Strings are compared as their UTF-8 bytes, so `\"\"` sorts first, and `refusal_status` is compared as a number.",
+    "`after` is `null` for the first page, and otherwise an incident key.",
+    "`next`, the key of the page's last entry when an incident after it existed when the page was read, and `null` otherwise.",
+    "`next`, the index after the page's last member when the incident held more members when the page was read, and `null` otherwise.",
+    "On an unacknowledged incident, the gateway records an acknowledgement, with `at_ms`, `uid` and `count` as above, and answers once it is recorded.",
+    "On an incident already acknowledged, it records nothing and answers with the acknowledgement it holds.",
+    "An acknowledgement covers the members the incident held when it was recorded, and promises nothing about the members a client read before it sent the request.",
+    "A digest archived again that is already a member changes nothing, and reopens nothing.",
+    "In this version `uid` is always `0`.",
+    "A refusal decided before an acknowledgement begins to be recorded records nothing.",
+    "An `acknowledge` whose recording fails is refused `store_unavailable`, and an unexpected fault in the gateway is `internal_error`.",
+    "Once recording has begun, either refusal leaves it unknown whether the acknowledgement was recorded: an acknowledgement found recorded afterwards is whole, as *Durability* states, and the client follows [Retrying](#retrying).",
+    "Only a success says it is recorded.",
+    "Neither does a client whose `acknowledge` was refused `store_unavailable` or `internal_error`.",
+    "`incidents` never answers `unknown_incident`.",
+]
+
+
+def collapse(s: str) -> str:
+    return " ".join(s.split())
+
+
+# ----- the text
+
+
+class TextModel:
+    pass
+
+
+def read_text(text: str, transport: str) -> tuple[TextModel, list[str]]:
+    errs = []
+    flat = collapse(text)
+    for h in HELD:
+        if h not in flat:
+            errs.append(f"held sentence missing: {h[:70]}")
+    m = TextModel()
+    b = re.search(r"A request is at most ([0-9,]+) bytes", flat)
+    m.bound = int(b.group(1).replace(",", "")) if b else -1
+    p = re.search(r"in that order; `after` need not", flat)
+    pi = re.search(r"at most ([0-9]+) of them, in that order;", flat)
+    pm = re.search(r"member digests from index `start`, at most ([0-9]+) of them", flat)
+    m.page_incidents = int(pi.group(1)) if pi and p else -1
+    m.page_members = int(pm.group(1)) if pm else -1
+    c = re.search(r"The operations answer only these `error.code` values, and the list is closed: (.*?)\.", flat)
+    m.codes = re.findall(r"`([a-z_]+)`", c.group(1)) if c else []
+    sec = text.split("### Order of refusal", 1)[-1].split("###", 1)[0]
+    m.order = re.findall(r"^[0-9]+\. .*?: `([a-z_]+)`;?\.?$", sec, re.MULTILINE)
+    pairs_m = re.search(r"refusal policy: (`400` `malformed`; .*?)\. A key", flat)
+    m.pairs = set()
+    if pairs_m:
+        for grp in pairs_m.group(1).split(";"):
+            st = re.search(r"`([0-9]{3})`", grp)
+            for r in re.findall(r"`([a-z_]+)`", grp):
+                m.pairs.add((int(st.group(1)), r))
+    arch = set()
+    for row in re.findall(r"^\| ([0-9]{3}) \| (.*?) \| Archive once retained", transport, re.MULTILINE):
+        for r in re.findall(r"`([a-z_]+)`", row[1]):
+            arch.add((int(row[0]), r))
+    if not arch or m.pairs != arch:
+        errs.append(f"archiving pairs {sorted(m.pairs)} differ from the refusal policy {sorted(arch)}")
+    ops = re.findall(r"^\| `(incidents|incident_members|acknowledge)` \| (.*?) \|$", text, re.MULTILINE)
+    m.ops = {o: set(re.findall(r"`([a-z_]+)`", rest)) for o, rest in ops}
+    m.types = set(re.findall(r"`([a-z_]+)`", re.search(r"\| `artifact_type` \| (.*?) \|", text).group(1)))
+    want = {
+        "bound": 16384, "page_incidents": 4, "page_members": 128,
+        "order": ["payload_too_large", "invalid_arguments", "unauthenticated", "stopping",
+                  "store_unavailable", "unknown_incident"],
+        "codes": ["payload_too_large", "invalid_arguments", "unauthenticated", "stopping",
+                  "store_unavailable", "unknown_incident", "internal_error"],
+        "ops": {"incidents": {"after"}, "incident_members": {"incident", "start"}, "acknowledge": {"incident"}},
+        "types": {"anchor_registration", "delivery_envelope", "checkpoint"},
+    }
+    for name, v in want.items():
+        if getattr(m, name) != v:
+            errs.append(f"text: {name} reads {getattr(m, name)!r}")
+    return m, errs
+
+
+# ----- a JSON reader with the contract's rules
+
+
+class Bad(Exception):
+    pass
+
+
+class Num:
+    def __init__(self, text: str, integral: bool):
+        self.text, self.integral = text, integral
+
+
+class Reader:
+    WS = " \t\n\r"
+
+    # Every accepted request is at most two levels deep, so any deeper request
+    # is refused invalid_arguments by the member rules; the reader stops at
+    # this depth rather than recursing on hostile nesting.
+    MAX_LEVEL = 64
+
+    def __init__(self, s: str, defects=frozenset()):
+        self.s, self.i, self.defects = s, 0, defects
+
+    def ws(self):
+        while self.i < len(self.s) and self.s[self.i] in self.WS:
+            self.i += 1
+
+    def doc(self):
+        self.ws()
+        v = self.value(1)
+        self.ws()
+        if self.i != len(self.s):
+            raise Bad("trailing text")
+        return v
+
+    def value(self, level):
+        if self.i >= len(self.s):
+            raise Bad("end")
+        ch = self.s[self.i]
+        if ch == "{":
+            return self.obj(level)
+        if ch == "[":
+            return self.arr(level)
+        if ch == '"':
+            return self.string()
+        for lit, v in (("true", True), ("false", False), ("null", None)):
+            if self.s.startswith(lit, self.i):
+                self.i += len(lit)
+                return v
+        digits = r"\d" if "unicode-digits" in self.defects else "[0-9]"
+        mt = re.compile(rf"-?(0|[1-9]{digits}*)(\.{digits}+)?([eE][+-]?{digits}+)?").match(self.s, self.i)
+        if not mt or mt.end() == self.i:
+            raise Bad("not a value")
+        self.i = mt.end()
+        return Num(mt.group(0), mt.group(2) is None and mt.group(3) is None)
+
+    def obj(self, level):
+        if level > self.MAX_LEVEL:
+            raise Bad("nesting")
+        self.i += 1
+        out, names = {}, []
+        self.ws()
+        if self.s[self.i : self.i + 1] == "}":
+            self.i += 1
+            return out
+        while True:
+            self.ws()
+            if self.s[self.i : self.i + 1] != '"':
+                raise Bad("name")
+            name = self.string()
+            if name in out:
+                raise Bad("duplicate")
+            self.ws()
+            if self.s[self.i : self.i + 1] != ":":
+                raise Bad("colon")
+            self.i += 1
+            self.ws()
+            out[name] = self.value(level + 1)
+            names.append(name)
+            self.ws()
+            ch = self.s[self.i : self.i + 1]
+            self.i += 1
+            if ch == "}":
+                return out
+            if ch != ",":
+                raise Bad("comma")
+
+    def arr(self, level):
+        if level > self.MAX_LEVEL:
+            raise Bad("nesting")
+        self.i += 1
+        out = []
+        self.ws()
+        if self.s[self.i : self.i + 1] == "]":
+            self.i += 1
+            return out
+        while True:
+            self.ws()
+            out.append(self.value(level + 1))
+            self.ws()
+            ch = self.s[self.i : self.i + 1]
+            self.i += 1
+            if ch == "]":
+                return out
+            if ch != ",":
+                raise Bad("comma")
+
+    def string(self):
+        self.i += 1
+        units = []
+        esc = {'"': 0x22, "\\": 0x5C, "/": 0x2F, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9}
+        while True:
+            if self.i >= len(self.s):
+                raise Bad("unterminated")
+            ch = self.s[self.i]
+            if ch == '"':
+                self.i += 1
+                break
+            if ord(ch) < 0x20:
+                raise Bad("control in string")
+            if ch == "\\":
+                e = self.s[self.i + 1 : self.i + 2]
+                if e == "u":
+                    h = self.s[self.i + 2 : self.i + 6]
+                    if not re.fullmatch(r"[0-9a-fA-F]{4}", h):
+                        raise Bad("escape")
+                    units.append(int(h, 16))
+                    self.i += 6
+                elif e in esc:
+                    units.append(esc[e])
+                    self.i += 2
+                else:
+                    raise Bad("escape")
+            else:
+                c = ord(ch)
+                if c > 0xFFFF:
+                    c -= 0x10000
+                    units += [0xD800 + (c >> 10), 0xDC00 + (c & 0x3FF)]
+                else:
+                    units.append(c)
+                self.i += 1
+        out, j = [], 0
+        while j < len(units):
+            u = units[j]
+            if 0xD800 <= u <= 0xDBFF and j + 1 < len(units) and 0xDC00 <= units[j + 1] <= 0xDFFF:
+                out.append(chr(0x10000 + ((u - 0xD800) << 10) + (units[j + 1] - 0xDC00)))
+                j += 2
+            elif 0xD800 <= u <= 0xDFFF:
+                raise Bad("lone surrogate")
+            else:
+                out.append(chr(u))
+                j += 1
+        return "".join(out)
+
+
+# ----- the gateway model
+
+
+SPACE = {0x20, 0x85, 0xA0, 0x1680, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000} | set(range(9, 14)) | set(range(0x2000, 0x200B))
+FIELDS = ["device_id", "anchor_epoch_id", "artifact_type", "refusal_status", "reason"]
+
+
+class Gateway:
+    def __init__(self, t: TextModel, defects=frozenset()):
+        self.t, self.x = t, defects
+
+    def integer(self, v):
+        if not isinstance(v, Num) or (not v.integral and "float-int" not in self.x):
+            return None
+        digits = v.text.lstrip("-")
+        if v.integral and len(digits) > 16:
+            return None
+        if not v.integral:
+            try:
+                n = int(float(v.text))
+            except (OverflowError, ValueError):
+                return None
+        else:
+            n = int(v.text)
+        return n if abs(n) <= LIMIT or "no-int-limit" in self.x else None
+
+    def device_ok(self, s):
+        if not isinstance(s, str) or not (1 <= len(s) <= 128 or ("len-129" in self.x and len(s) == 129)):
+            return False
+        for ch in s:
+            c = ord(ch)
+            if "allow-space" in self.x and ch == " ":
+                continue
+            if c <= 0x1F or 0x7F <= c <= 0x9F or c in SPACE or ch in "/+#":
+                return False
+        return True
+
+    def key(self, v):
+        if not isinstance(v, dict) or sorted(v) != sorted(FIELDS):
+            raise Refusal("invalid_arguments")
+        e = v["anchor_epoch_id"]
+        ok_epoch = isinstance(e, str) and (e == "" or re.fullmatch(r"sha256:[0-9a-f]{64}", e) is not None)
+        st = self.integer(v["refusal_status"])
+        if not (self.device_ok(v["device_id"]) and ok_epoch
+                and isinstance(v["artifact_type"], str) and v["artifact_type"] in self.t.types
+                and st is not None and isinstance(v["reason"], str)):
+            raise Refusal("invalid_arguments")
+        if (st, v["reason"]) not in self.t.pairs and "any-pair" not in self.x:
+            raise Refusal("invalid_arguments")
+        return (v["device_id"], e, v["artifact_type"], st, v["reason"])
+
+    def request(self, conn: bytes):
+        cut = conn.split(b"\n", 1)
+        bound = self.t.bound + (1 if "bound+1" in self.x else 0)
+        if len(cut) == 1:
+            raise Refusal("payload_too_large" if len(conn) > bound else "invalid_arguments")
+        raw = cut[0]
+        if len(raw) > bound:
+            raise Refusal("payload_too_large")
+        try:
+            s = raw.decode("utf-8")
+            req = Reader(s, self.x).doc()
+        except (UnicodeDecodeError, Bad, IndexError):
+            raise Refusal("invalid_arguments")
+        if not isinstance(req, dict) or not isinstance(req.get("operation"), str) \
+                or req["operation"] not in self.t.ops:
+            raise Refusal("invalid_arguments")
+        op = req["operation"]
+        if set(req) != self.t.ops[op] | {"operation"} and "open-members" not in self.x:
+            raise Refusal("invalid_arguments")
+        r = {"op": op}
+        if op == "incidents":
+            r["after"] = None if req.get("after") is None else self.key(req["after"])
+        else:
+            r["key"] = self.key(req.get("incident"))
+        if op == "incident_members":
+            n = self.integer(req.get("start"))
+            if n is None or n < 0:
+                raise Refusal("invalid_arguments")
+            r["start"] = n
+        return r
+
+    def sort_key(self, k):
+        if "utf16-order" in self.x:
+            return tuple(x.encode("utf-16-be") if isinstance(x, str) else x for x in k)
+        return (k[0].encode("utf-8"), k[1].encode("utf-8"), k[2].encode("utf-8"), k[3], k[4].encode("utf-8"))
+
+    def shown(self, inc):
+        a = inc["acknowledgement"]
+        if a is None:
+            return None
+        if a["count"] != len(inc["members"]) and "ack-ignores-count" not in self.x:
+            return None
+        return dict(a)
+
+    def entry(self, k, inc):
+        return {
+            **dict(zip(FIELDS, k)), "count": len(inc["members"]),
+            "first_refused_at_ms": inc["first_refused_at_ms"], "last_refused_at_ms": inc["last_refused_at_ms"],
+            "first_digest": inc["members"][0], "latest_digest": inc["members"][-1],
+            "acknowledgement": self.shown(inc),
+        }
+
+    def answer(self, store, conn, uid, stopping, condition, at_ms):
+        checks = {
+            "unauthenticated": lambda: uid != 0,
+            "stopping": lambda: stopping,
+            "store_unavailable": lambda: condition == "unreadable",
+        }
+        order = list(self.t.order)
+        if "swap-stop-store" in self.x:
+            i, j = order.index("stopping"), order.index("store_unavailable")
+            order[i], order[j] = order[j], order[i]
+        if "store-before-caller" in self.x:
+            order.remove("store_unavailable")
+            order.insert(order.index("unauthenticated"), "store_unavailable")
+        try:
+            req = None
+            for code in order:
+                if code in ("payload_too_large", "invalid_arguments"):
+                    if req is None:
+                        req = self.request(conn)
+                elif code in checks:
+                    if checks[code]():
+                        raise Refusal(code)
+                elif (
+                    code == "unknown_incident"
+                    and req["op"] != "incidents"
+                    and req["key"] not in store
+                ):
+                    raise Refusal(code)
+            return self.serve(store, req, uid, condition, at_ms)
+        except Refusal as r:
+            return {"schema_version": 1, "ok": False, "error": {"code": r.code}}
+
+    def serve(self, store, req, uid, condition, at_ms):
+        if req["op"] == "incidents":
+            keys = sorted(store, key=self.sort_key)
+            if req["after"] is not None:
+                keys = [k for k in keys if self.sort_key(k) > self.sort_key(req["after"])]
+            n = self.t.page_incidents
+            page = keys[:n]
+            more = len(keys) > n if "next-when-full" not in self.x else len(page) == n
+            nxt = dict(zip(FIELDS, page[-1])) if page and more else None
+            return ok({"incidents": [self.entry(k, store[k]) for k in page], "next": nxt})
+        inc = store[req["key"]]
+        if req["op"] == "incident_members":
+            s = req["start"]
+            got = inc["members"][s : s + self.t.page_members]
+            end = s + len(got)
+            if "members-off-by-one" in self.x:
+                got = got[:-1] if len(got) > 1 else got
+                end = s + len(got)
+            nxt = end if len(inc["members"]) > end else None
+            return ok({"incident": self.entry(req["key"], inc), "members": got, "next": nxt})
+        if self.shown(inc) is not None and "reack" not in self.x:
+            return ok({"incident": self.entry(req["key"], inc)})
+        if condition == "write_fails_unrecorded" or (
+                condition == "write_fails_recorded" and "recorded-as-unrecorded" in self.x):
+            raise Refusal("store_unavailable")
+        inc["acknowledgement"] = {"at_ms": at_ms, "uid": uid, "count": len(inc["members"])}
+        if condition == "write_fails_recorded":
+            raise Refusal("store_unavailable")
+        return ok({"incident": self.entry(req["key"], inc)})
+
+    def archive(self, store, k, member, at_ms):
+        if k not in store:
+            store[k] = {"members": [member], "first_refused_at_ms": at_ms, "last_refused_at_ms": at_ms,
+                        "acknowledgement": None}
+        elif member not in store[k]["members"] or "dup-appends" in self.x:
+            store[k]["members"].append(member)
+            store[k]["last_refused_at_ms"] = at_ms
+
+
+class Refusal(Exception):
+    def __init__(self, code):
+        self.code = code
+
+
+def ok(result):
+    return {"schema_version": 1, "ok": True, "result": result}
+
+
+def load_store(rows):
+    store = {}
+    for r in rows:
+        k = tuple(r[f] for f in FIELDS)
+        if k in store:
+            raise Bad("two incidents share a key")
+        store[k] = {"members": list(r["members"]), "first_refused_at_ms": r["first_refused_at_ms"],
+                    "last_refused_at_ms": r["last_refused_at_ms"],
+                    "acknowledgement": None if r["acknowledgement"] is None else dict(r["acknowledgement"])}
+    return store
+
+
+def dump_store(store):
+    return sorted(
+        (json.dumps({**dict(zip(FIELDS, k)), **v}, sort_keys=True, ensure_ascii=False) for k, v in store.items())
+    )
+
+
+# readable; unreadable; an acknowledgement's recording failing before its
+# record lands; and failing after it lands, which Order of refusal leaves unknown.
+STORE_CONDITIONS = {"readable", "unreadable", "write_fails_unrecorded", "write_fails_recorded"}
+CASE_KEYS = {"id", "description", "incidents", "steps", "final_incidents"}
+REQ_KEYS = {"request_b64", "caller_uid", "stopping", "store", "at_ms", "answer"}
+ROW_KEYS = set(FIELDS) | {"members", "first_refused_at_ms", "last_refused_at_ms", "acknowledgement"}
+
+
+def check(doc, t: TextModel, defects=frozenset()) -> list[str]:
+    errs = []
+    gw = Gateway(t, defects)
+    if set(doc) != {"contract", "description", "bound", "page_sizes", "codes", "cases"}:
+        errs.append("header keys")
+    if doc.get("contract") != "gateway-operator-socket/v1" or doc.get("bound") != t.bound \
+            or doc.get("page_sizes") != {"incidents": t.page_incidents, "incident_members": t.page_members} \
+            or doc.get("codes") != t.codes:
+        errs.append("header differs from the text")
+    seen, answered, accepted, full_pages, conditions = set(), set(), set(), set(), set()
+    for case in doc.get("cases", []):
+        cid = case.get("id")
+        if set(case) != CASE_KEYS or cid in seen:
+            errs.append(f"{cid}: keys or duplicate id")
+            continue
+        seen.add(cid)
+        try:
+            for row in case["incidents"] + case["final_incidents"]:
+                if set(row) != ROW_KEYS:
+                    raise Bad("row keys")
+            store = load_store(case["incidents"])
+        except Bad as e:
+            errs.append(f"{cid}: {e}")
+            continue
+        for n, step in enumerate(case["steps"]):
+            if set(step) == {"archive"}:
+                a = step["archive"]
+                gw.archive(store, tuple(a["incident"][f] for f in FIELDS), a["member"], a["at_ms"])
+                continue
+            if set(step) != REQ_KEYS:
+                errs.append(f"{cid} step {n}: keys")
+                continue
+            if step["store"] not in STORE_CONDITIONS:
+                errs.append(f"{cid} step {n}: store {step['store']!r}")
+                continue
+            conditions.add(step["store"])
+            conn = base64.b64decode(step["request_b64"], validate=True)
+            want = gw.answer(store, conn, step["caller_uid"], step["stopping"], step["store"], step["at_ms"])
+            got = step["answer"]
+            if got != want:
+                errs.append(f"{cid} step {n}: answer differs")
+            size = len(json.dumps(got, separators=(",", ":"), ensure_ascii=True).encode())
+            if size > t.bound:
+                errs.append(f"{cid} step {n}: answer of {size} bytes")
+            if got.get("ok"):
+                res = got["result"]
+                op = "incidents" if "incidents" in res else ("incident_members" if "members" in res else "acknowledge")
+                accepted.add(op)
+                try:
+                    at_bound = [len(e["device_id"]) == 128 for e in res.get("incidents", [res.get("incident")])]
+                except (TypeError, KeyError):
+                    at_bound = [False]
+                if all(at_bound) and ((op == "incidents" and len(res["incidents"]) == t.page_incidents)
+                                      or (op == "incident_members" and len(res["members"]) == t.page_members)):
+                    full_pages.add(op)
+            else:
+                answered.add(got.get("error", {}).get("code"))
+        if dump_store(store) != dump_store(load_store(case["final_incidents"])):
+            errs.append(f"{cid}: final incidents differ")
+    if answered != set(t.codes) - {"internal_error"}:
+        errs.append(f"codes answered: {sorted(answered)}")
+    if conditions != STORE_CONDITIONS:
+        errs.append(f"store conditions exercised: {sorted(conditions)}")
+    if accepted != set(t.ops):
+        errs.append(f"operations accepted: {sorted(accepted)}")
+    if full_pages != {"incidents", "incident_members"}:
+        errs.append("no full page of 128-scalar device IDs for each listing")
+    errs += worst_case(t)
+    return errs
+
+
+def worst_case(t: TextModel) -> list[str]:
+    """The largest answers the text allows, every non-ASCII character escaped."""
+    key = {"device_id": "\U0001f600" * 128, "anchor_epoch_id": "sha256:" + "f" * 64,
+           "artifact_type": max(t.types, key=len), "refusal_status": 999,
+           "reason": max((r for _, r in t.pairs), key=len)}
+    d = "sha256:" + "f" * 64
+    entry = {**key, "count": LIMIT, "first_refused_at_ms": LIMIT, "last_refused_at_ms": LIMIT,
+             "first_digest": d, "latest_digest": d, "acknowledgement": {"at_ms": LIMIT, "uid": 4294967295, "count": LIMIT}}
+    pages = {
+        "incidents": ok({"incidents": [entry] * t.page_incidents, "next": key}),
+        "incident_members": ok({"incident": entry, "members": [d] * t.page_members, "next": LIMIT}),
+        "acknowledge": ok({"incident": entry}),
+    }
+    out = []
+    for name, a in pages.items():
+        size = len(json.dumps(a, separators=(",", ":"), ensure_ascii=True).encode())
+        if size > t.bound:
+            out.append(f"the largest {name} answer is {size} bytes, over the bound")
+    return out
+
+
+DEFECTS = ["float-int", "no-int-limit", "len-129", "allow-space", "any-pair", "bound+1",
+           "open-members", "utf16-order", "ack-ignores-count", "swap-stop-store", "store-before-caller",
+           "next-when-full", "members-off-by-one", "reack", "dup-appends",
+           "unicode-digits", "recorded-as-unrecorded"]
+
+
+def mutate_corpus(doc):
+    for ci, case in enumerate(doc["cases"]):
+        for si, step in enumerate(case["steps"]):
+            if "answer" not in step:
+                continue
+            a = step["answer"]
+            if a["ok"]:
+                res = a["result"]
+                for name in res:
+                    m = json.loads(json.dumps(doc))
+                    r = m["cases"][ci]["steps"][si]["answer"]["result"]
+                    v = r[name]
+                    r[name] = (v[:-1] if v else ["x"]) if isinstance(v, list) else (None if v is not None else 0)
+                    yield f"{case['id']} step {si} result.{name}", m
+            else:
+                m = json.loads(json.dumps(doc))
+                e = m["cases"][ci]["steps"][si]["answer"]["error"]
+                e["code"] = "internal_error"
+                yield f"{case['id']} step {si} code", m
+        if case["final_incidents"]:
+            m = json.loads(json.dumps(doc))
+            m["cases"][ci]["final_incidents"][0]["acknowledgement"] = (
+                None if case["final_incidents"][0]["acknowledgement"] else {"at_ms": 1, "uid": 0, "count": 1})
+            yield f"{case['id']} final", m
+
+
+def mutations(doc, text, transport) -> int:
+    t, _ = read_text(text, transport)
+    failed = 0
+    count = 0
+    for name, m in mutate_corpus(doc):
+        count += 1
+        if not check(m, t):
+            print(f"corpus mutant accepted: {name}")
+            failed += 1
+    for d in DEFECTS:
+        count += 1
+        if not check(doc, t, frozenset([d])):
+            print(f"model defect accepted: {d}")
+            failed += 1
+    for h in HELD:
+        count += 1
+        words = h.split()
+        pat = r"\s+".join(re.escape(w) for w in words)
+        found = re.search(pat, text)
+        assert found, h
+        at = found.end() - 1 if h[-1] in ".:;" else found.end()
+        cut = text[:at] + "x" + text[at:]
+        _, errs = read_text(cut, transport)
+        if not errs:
+            print(f"text mutant accepted: {h[:60]}")
+            failed += 1
+    for old, new in (("16,384 bytes", "16,385 bytes"), ("most 4 of them", "most 5 of them"),
+                     ("at most 128 of them", "at most 127 of them"),
+                     ("`stopping`;", "`stopped`;"), ("`unknown_incident` and `internal_error`", "`internal_error`"),
+                     ("`binding_mismatch` or `commissioning_digest_mismatch`", "`binding_mismatch`"),
+                     ("| `acknowledge` | `incident` |", "| `acknowledge` | `incident`, `uid` |")):
+        count += 1
+        assert old in text, old
+        _, errs = read_text(text.replace(old, new), transport)
+        if not errs:
+            print(f"text value mutant accepted: {old}")
+            failed += 1
+    for pages in ((9, 128), (4, 256)):
+        count += 1
+        big = TextModel()
+        big.__dict__.update(t.__dict__)
+        big.page_incidents, big.page_members = pages
+        if not worst_case(big):
+            print(f"page sizes {pages} fit the bound")
+            failed += 1
+    count += 1
+    _, errs = read_text(text, transport.replace("| 409 | `conflict` | Archive once retained", "| 409 | `conflict` | Hold"))
+    if not errs:
+        print("refusal policy mutant accepted")
+        failed += 1
+    print(f"{count} mutants, {failed} accepted")
+    return failed
+
+
+def main(argv):
+    path = CORPUS
+    if "--corpus" in argv:
+        path = Path(argv[argv.index("--corpus") + 1])
+    text, transport = TEXT.read_text(), TRANSPORT.read_text()
+    doc = json.loads(path.read_text())
+    t, errs = read_text(text, transport)
+    errs += check(doc, t)
+    for e in errs:
+        print(e)
+    if errs:
+        return 1
+    print(f"{path.name}: {len(doc['cases'])} cases agree with gateway-operator-socket/v1.md")
+    if "--mutations" in argv:
+        return 1 if mutations(doc, text, transport) else 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

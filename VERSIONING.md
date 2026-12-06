@@ -576,6 +576,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-config | v1 | `draft` | `frozen` | conservative-baseline, gateway `a2e462d`, 2026-06-09; audit complete |
 | gateway-config | v2 | `draft` | `amendable` | — |
 | gateway-evidence-carriage | v1 | `draft` | `amendable` | — |
+| gateway-operator-socket | v1 | `draft` | `amendable` | — |
 | gateway-mqtt-canonical-json | v1 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | lan-app-api | v1 | `draft` | `amendable` | — |
 | offline-tokens | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |

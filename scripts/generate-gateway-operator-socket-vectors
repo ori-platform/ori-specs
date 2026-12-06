@@ -1,0 +1,609 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate gateway-operator-socket/vectors/incidents-v1.json.
+
+Every case is a sequence of steps run against an initial set of incidents:
+`archive` steps archive a member as the courier does, and `request` steps send
+the bytes of one connection to the socket and give the answer the gateway
+writes. The checker, scripts/check-gateway-operator-socket-vectors, shares no
+code with this generator.
+
+    python3 scripts/generate-gateway-operator-socket-vectors          # write
+    python3 scripts/generate-gateway-operator-socket-vectors --check  # compare
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "gateway-operator-socket" / "vectors" / "incidents-v1.json"
+
+BOUND = 16384
+PAGE_INCIDENTS = 4
+PAGE_MEMBERS = 128
+MAX_INT = 2**53 - 1
+ARCHIVING = [
+    (400, "malformed"),
+    (409, "conflict"),
+    (422, "bad_authenticator"),
+    (422, "binding_mismatch"),
+    (422, "commissioning_digest_mismatch"),
+]
+TYPES = ("anchor_registration", "delivery_envelope", "checkpoint")
+OPERATIONS = {
+    "incidents": ("after",),
+    "incident_members": ("incident", "start"),
+    "acknowledge": ("incident",),
+}
+KEY_FIELDS = ("device_id", "anchor_epoch_id", "artifact_type", "refusal_status", "reason")
+WHITE_SPACE = (
+    set(range(0x09, 0x0E)) | {0x20, 0x85, 0xA0, 0x1680} | set(range(0x2000, 0x200B))
+    | {0x2028, 0x2029, 0x202F, 0x205F, 0x3000}
+)
+EPOCH_A = "sha256:" + "a" * 64
+EPOCH_B = "sha256:" + "b" * 64
+
+
+def digest(label: str) -> str:
+    return "sha256:" + hashlib.sha256(label.encode()).hexdigest()
+
+
+# ----- the gateway, as the contract states it
+
+
+class Refused(Exception):
+    def __init__(self, code: str):
+        self.code = code
+
+
+def _no_dups(pairs):
+    seen = set()
+    for name, _ in pairs:
+        if name in seen:
+            raise Refused("invalid_arguments")
+        seen.add(name)
+    return dict(pairs)
+
+
+def _reject_constant(_):
+    raise Refused("invalid_arguments")
+
+
+class _Float:
+    pass
+
+
+def _strings_ok(v):
+    if isinstance(v, str):
+        v.encode("utf-8")
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            k.encode("utf-8")
+            _strings_ok(x)
+    elif isinstance(v, list):
+        for x in v:
+            _strings_ok(x)
+
+
+def _is_int(v):
+    return type(v) is int and abs(v) <= MAX_INT
+
+
+def _device_id_ok(s):
+    if not isinstance(s, str) or not 1 <= len(s) <= 128:
+        return False
+    for ch in s:
+        c = ord(ch)
+        if c < 0x20 or 0x7F <= c <= 0x9F or c in WHITE_SPACE or ch in "/+#":
+            return False
+    return True
+
+
+def _key(v):
+    if not isinstance(v, dict) or set(v) != set(KEY_FIELDS):
+        raise Refused("invalid_arguments")
+    if not _device_id_ok(v["device_id"]):
+        raise Refused("invalid_arguments")
+    e = v["anchor_epoch_id"]
+    if not isinstance(e, str) or not (
+        e == "" or (len(e) == 71 and e.startswith("sha256:") and all(c in "0123456789abcdef" for c in e[7:]))
+    ):
+        raise Refused("invalid_arguments")
+    if not isinstance(v["artifact_type"], str) or v["artifact_type"] not in TYPES:
+        raise Refused("invalid_arguments")
+    if not _is_int(v["refusal_status"]) or not isinstance(v["reason"], str):
+        raise Refused("invalid_arguments")
+    if (v["refusal_status"], v["reason"]) not in ARCHIVING:
+        raise Refused("invalid_arguments")
+    return tuple(v[f] for f in KEY_FIELDS)
+
+
+def parse(conn: bytes):
+    lf = conn.find(b"\n")
+    if lf < 0:
+        raise Refused("payload_too_large" if len(conn) > BOUND else "invalid_arguments")
+    raw = conn[:lf]
+    if len(raw) > BOUND:
+        raise Refused("payload_too_large")
+    try:
+        text = raw.decode("utf-8")
+        req = json.loads(
+            text, object_pairs_hook=_no_dups, parse_constant=_reject_constant,
+            parse_float=lambda s: _Float(),
+        )
+        _strings_ok(req)
+    except Refused:
+        raise
+    except (ValueError, UnicodeError, RecursionError):
+        raise Refused("invalid_arguments")
+    if not isinstance(req, dict):
+        raise Refused("invalid_arguments")
+    op = req.get("operation")
+    if not isinstance(op, str) or op not in OPERATIONS:
+        raise Refused("invalid_arguments")
+    if set(req) != {"operation", *OPERATIONS[op]}:
+        raise Refused("invalid_arguments")
+    out = {"operation": op}
+    if op == "incidents":
+        out["after"] = None if req["after"] is None else _key(req["after"])
+    else:
+        out["incident"] = _key(req["incident"])
+    if op == "incident_members":
+        s = req["start"]
+        if not _is_int(s) or s < 0:
+            raise Refused("invalid_arguments")
+        out["start"] = s
+    return out
+
+
+def order_key(k):
+    return (k[0].encode(), k[1].encode(), k[2].encode(), k[3], k[4].encode())
+
+
+def rec_key(r):
+    return tuple(r[f] for f in KEY_FIELDS)
+
+
+def key_obj(k):
+    return dict(zip(KEY_FIELDS, k))
+
+
+def entry(r):
+    e = key_obj(rec_key(r))
+    e.update(
+        count=len(r["members"]),
+        first_refused_at_ms=r["first_refused_at_ms"],
+        last_refused_at_ms=r["last_refused_at_ms"],
+        first_digest=r["members"][0],
+        latest_digest=r["members"][-1],
+    )
+    a = r["acknowledgement"]
+    e["acknowledgement"] = dict(a) if a is not None and a["count"] == len(r["members"]) else None
+    return e
+
+
+def serve(state, conn, caller_uid, stopping, store, at_ms):
+    """Answer one connection; returns (answer, new_state)."""
+    try:
+        req = parse(conn)
+        if caller_uid != 0:
+            raise Refused("unauthenticated")
+        if stopping:
+            raise Refused("stopping")
+        if store == "unreadable":
+            raise Refused("store_unavailable")
+        ordered = sorted(state, key=lambda r: order_key(rec_key(r)))
+        op = req["operation"]
+        if op == "incidents":
+            after = req["after"]
+            rest = [r for r in ordered if after is None or order_key(rec_key(r)) > order_key(after)]
+            page = rest[:PAGE_INCIDENTS]
+            nxt = key_obj(rec_key(page[-1])) if len(rest) > len(page) else None
+            return ok({"incidents": [entry(r) for r in page], "next": nxt}), state
+        found = [r for r in state if rec_key(r) == req["incident"]]
+        if not found:
+            raise Refused("unknown_incident")
+        r = found[0]
+        if op == "incident_members":
+            s = req["start"]
+            members = r["members"][s : s + PAGE_MEMBERS]
+            nxt = s + len(members) if len(r["members"]) > s + len(members) else None
+            return ok({"incident": entry(r), "members": members, "next": nxt}), state
+        if entry(r)["acknowledgement"] is not None:
+            return ok({"incident": entry(r)}), state
+        if store == "write_fails_unrecorded":
+            raise Refused("store_unavailable")
+        new = copy.deepcopy(state)
+        nr = next(x for x in new if rec_key(x) == req["incident"])
+        nr["acknowledgement"] = {"at_ms": at_ms, "uid": caller_uid, "count": len(nr["members"])}
+        if store == "write_fails_recorded":
+            # The record landed, then a later step of recording failed.
+            return {"schema_version": 1, "ok": False, "error": {"code": "store_unavailable"}}, new
+        return ok({"incident": entry(nr)}), new
+    except Refused as r:
+        return {"schema_version": 1, "ok": False, "error": {"code": r.code}}, state
+
+
+def ok(result):
+    return {"schema_version": 1, "ok": True, "result": result}
+
+
+def archive(state, key, member, at_ms):
+    new = copy.deepcopy(state)
+    for r in new:
+        if rec_key(r) == key:
+            if member not in r["members"]:
+                r["members"].append(member)
+                r["last_refused_at_ms"] = at_ms
+            return new
+    r = key_obj(key)
+    r.update(members=[member], first_refused_at_ms=at_ms, last_refused_at_ms=at_ms, acknowledgement=None)
+    new.append(r)
+    return new
+
+
+# ----- building cases
+
+
+def rec(device_id, n_members=1, epoch=EPOCH_A, kind="delivery_envelope", status=409, reason="conflict",
+        first=1787000000000, ack=None, label=None):
+    label = label or f"{device_id}/{epoch}/{kind}/{status}/{reason}"
+    members = [digest(f"{label}#{i}") for i in range(n_members)]
+    return {
+        "device_id": device_id, "anchor_epoch_id": epoch, "artifact_type": kind,
+        "refusal_status": status, "reason": reason, "members": members,
+        "first_refused_at_ms": first, "last_refused_at_ms": first + n_members - 1,
+        "acknowledgement": ack,
+    }
+
+
+def line(obj) -> bytes:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+
+
+def k(r):
+    return key_obj(rec_key(r))
+
+
+class Case:
+    def __init__(self, cid, description, state):
+        self.cid, self.description = cid, description
+        self.initial = copy.deepcopy(state)
+        self.state = copy.deepcopy(state)
+        self.steps = []
+
+    def req(self, conn, uid=0, stopping=False, store="readable", at_ms=1787100000000, expect=None):
+        if not isinstance(conn, bytes):
+            conn = line(conn)
+        answer, self.state = serve(self.state, conn, uid, stopping, store, at_ms)
+        if expect is not None:
+            got = answer["error"]["code"] if not answer["ok"] else "ok"
+            assert got == expect, (self.cid, got, expect)
+        self.steps.append({
+            "request_b64": base64.b64encode(conn).decode(),
+            "caller_uid": uid, "stopping": stopping, "store": store, "at_ms": at_ms,
+            "answer": answer,
+        })
+        return answer
+
+    def arch(self, key, member, at_ms):
+        self.state = archive(self.state, tuple(key[f] for f in KEY_FIELDS), member, at_ms)
+        self.steps.append({"archive": {"incident": key, "member": member, "at_ms": at_ms}})
+
+    def out(self):
+        return {"id": self.cid, "description": self.description, "incidents": self.initial,
+                "steps": self.steps, "final_incidents": self.state}
+
+
+def build():
+    cases = []
+
+    def one(cid, desc, conn, expect, state=None, **kw):
+        c = Case(cid, desc, state or [rec("site-a-edge-01")])
+        c.req(conn, expect=expect, **kw)
+        cases.append(c)
+
+    base = rec("site-a-edge-01")
+    key = k(base)
+    LIST = {"operation": "incidents", "after": None}
+
+    # Framing and the bound.
+    one("frame-no-lf", "A connection that ends before any LF is refused.", b'{"operation":"incidents","after":null}', "invalid_arguments")
+    one("frame-no-lf-over-bound", "No LF and more than the bound received: payload_too_large.", b"{" + b" " * BOUND, "payload_too_large")
+    body = b'{"operation":"incidents","after":null'
+    pad = BOUND - len(body) - 1
+    one("bound-exact", "A request of exactly 16,384 bytes is parsed.", body + b" " * pad + b"}\n", "ok")
+    one("bound-over", "A request one byte over the bound is refused before parsing.", body + b" " * (pad + 1) + b"}\n", "payload_too_large")
+    one("bound-over-unadmitted", "The bound is decided before the caller.", body + b" " * (pad + 1) + b"}\n", "payload_too_large", uid=1000)
+    one("bound-exact-unadmitted", "A request at the bound from an unadmitted caller is parsed, then refused unauthenticated.", body + b" " * pad + b"}\n", "unauthenticated", uid=1000)
+    one("frame-bytes-after-lf", "Bytes after the first LF are ignored.", line(LIST) + b"not json at all", "ok")
+    one("frame-lf-inside", "An LF inside the JSON text cuts the request short.", b'{"operation":\n"incidents","after":null}\n', "invalid_arguments")
+    one("frame-empty", "An empty request.", b"\n", "invalid_arguments")
+    one("parse-not-utf8", "Bytes with no UTF-8 decoding.", b'{"operation":"incidents","after":null,"\xff":1}\n', "invalid_arguments")
+    one("parse-not-json", "Text that is not JSON.", b"operation=incidents\n", "invalid_arguments")
+    one("parse-array", "A JSON array, not an object.", b'["incidents"]\n', "invalid_arguments")
+    one("parse-lone-surrogate", "A string with no UTF-8 form.", b'{"operation":"acknowledge","incident":{"device_id":"\\ud800","anchor_epoch_id":"","artifact_type":"checkpoint","refusal_status":409,"reason":"conflict"}}\n', "invalid_arguments")
+    deep = b'{"operation":"incidents","after":null,"x":' + b"[" * 32 + b"]" * 32 + b"}\n"
+    one("parse-deep-nesting", "Deep nesting in an unaccepted member, from an unadmitted caller: decided from the request alone.", deep, "invalid_arguments", uid=1000)
+    one("parse-nan", "A non-JSON constant.", b'{"operation":"incident_members","incident":' + json.dumps(key).encode() + b',"start":NaN}\n', "invalid_arguments")
+
+    # Members.
+    # Values of the wrong JSON type, deep nesting and long integers, each refused
+    # invalid_arguments however a reader would trip on them.
+    for name, rq in (("operation-array", {"operation": [], "after": None}),
+                     ("operation-object", {"operation": {}, "after": None}),
+                     ("after-array", {"operation": "incidents", "after": []})):
+        one(f"type-{name}", "A member of the wrong JSON type.", rq, "invalid_arguments")
+    for field, vals in (("device_id", ([], {}, 1, None)), ("anchor_epoch_id", ([], {}, 1)),
+                        ("artifact_type", ([], {}, 1, None)), ("refusal_status", ([], {}, None)),
+                        ("reason", ([], {}, 409, None))):
+        for v in vals:
+            one(f"type-{field}-{type(v).__name__}", f"{field} of the wrong JSON type.",
+                {"operation": "acknowledge", "incident": {**key, field: v}}, "invalid_arguments")
+    for v in ([], {}, None):
+        one(f"type-start-{type(v).__name__}", "start of the wrong JSON type.",
+            {"operation": "incident_members", "incident": key, "start": v}, "invalid_arguments")
+    one("parse-deep-nesting-1100", "1,100 levels of nesting, within the bound.",
+        b'{"operation":"incidents","after":null,"x":' + b"[" * 1100 + b"]" * 1100 + b"}\n", "invalid_arguments")
+    one("parse-deep-nesting-in-key", "Deep nesting inside the incident key.",
+        b'{"operation":"acknowledge","incident":' + b"[" * 2000 + b"]" * 2000 + b"}\n", "invalid_arguments")
+    one("int-5000-digits-start", "A 5,000-digit start.",
+        b'{"operation":"incident_members","incident":' + json.dumps(key).encode() + b',"start":' + b"9" * 5000 + b"}\n", "invalid_arguments")
+    one("int-5000-digits-status", "A 5,000-digit refusal_status.",
+        b'{"operation":"acknowledge","incident":{"device_id":"site-a-edge-01","anchor_epoch_id":"","artifact_type":"checkpoint","refusal_status":' + b"4" * 5000 + b',"reason":"conflict"}}\n', "invalid_arguments")
+    for name, num in (("int", "1\u0662"), ("int-lead", "\u0661"), ("fraction", "0.\u0665"), ("exponent", "1e\u0662"),
+                      ("fullwidth", "\uff11")):
+        one(f"digits-non-ascii-start-{name}", "A number holding a non-ASCII digit is not JSON.",
+            b'{"operation":"incident_members","incident":' + json.dumps(key).encode() + b',"start":' + num.encode() + b"}\n", "invalid_arguments")
+    one("digits-non-ascii-status", "A refusal_status holding non-ASCII digits is not JSON.",
+        ('{"operation":"acknowledge","incident":{"device_id":"site-a-edge-01","anchor_epoch_id":"","artifact_type":"checkpoint","refusal_status":'
+         + "\u0664\u0660\u0669" + ',"reason":"conflict"}}\n').encode(), "invalid_arguments")
+
+    one("members-duplicate-operation", "The operation named twice.", b'{"operation":"incidents","operation":"incidents","after":null}\n', "invalid_arguments")
+    one("members-duplicate-in-key", "A member named twice inside the incident key.", b'{"operation":"acknowledge","incident":{"device_id":"site-a-edge-01","device_id":"site-a-edge-01","anchor_epoch_id":"' + EPOCH_A.encode() + b'","artifact_type":"delivery_envelope","refusal_status":409,"reason":"conflict"}}\n', "invalid_arguments")
+    one("members-operation-absent", "No operation.", {"after": None}, "invalid_arguments")
+    one("members-operation-not-string", "The operation is not a string.", {"operation": 1, "after": None}, "invalid_arguments")
+    one("members-operation-unknown", "An operation outside the three.", {"operation": "close", "incident": key}, "invalid_arguments")
+    one("members-operation-case", "An operation that differs only in case.", {"operation": "Incidents", "after": None}, "invalid_arguments")
+    one("members-name-case", "A member name that differs only in case.", {"operation": "incidents", "After": None}, "invalid_arguments")
+    one("members-name-escaped", "Member names compare after JSON unescaping.", b'{"\\u006fperation":"incidents","after":null}\n', "ok")
+    one("members-extra", "A member the operation does not accept.", {"operation": "incidents", "after": None, "uid": 0}, "invalid_arguments")
+    one("members-missing-after", "`after` is required, null for the first page.", {"operation": "incidents"}, "invalid_arguments")
+    one("members-missing-start", "`start` is required.", {"operation": "incident_members", "incident": key}, "invalid_arguments")
+    one("members-ack-extra-uid", "An acknowledgement cannot name its own user ID.", {"operation": "acknowledge", "incident": key, "uid": 0}, "invalid_arguments")
+    one("key-empty-object", "A key with no members.", {"operation": "acknowledge", "incident": {}}, "invalid_arguments")
+    one("key-missing-member", "A key without its reason.", {"operation": "acknowledge", "incident": {f: key[f] for f in KEY_FIELDS[:4]}}, "invalid_arguments")
+    one("key-extra-member", "A key with a sixth member.", {"operation": "acknowledge", "incident": {**key, "count": 1}}, "invalid_arguments")
+    one("after-not-key", "`after` that is neither null nor a key.", {"operation": "incidents", "after": "site-a-edge-01"}, "invalid_arguments")
+
+    def bad_key(cid, desc, **over):
+        one(cid, desc, {"operation": "acknowledge", "incident": {**key, **over}}, "invalid_arguments")
+
+    bad_key("device-empty", "An empty device_id.", device_id="")
+    bad_key("device-129", "A device_id of 129 scalar values.", device_id="d" * 129)
+    for name, ch in (("slash", "/"), ("plus", "+"), ("hash", "#"), ("space", " "), ("tab", "\t"),
+                     ("nbsp", "\u00a0"), ("nel", "\u0085"), ("del", "\u007f"), ("ideographic-space", "\u3000"),
+                     ("line-separator", "\u2028")):
+        bad_key(f"device-{name}", f"A device_id holding {name}.", device_id="site" + ch + "a")
+    bad_key("epoch-upper-hex", "An anchor_epoch_id in upper-case hex.", anchor_epoch_id="sha256:" + "A" * 64)
+    bad_key("epoch-short", "An anchor_epoch_id one digit short.", anchor_epoch_id="sha256:" + "a" * 63)
+    bad_key("epoch-null", "An anchor_epoch_id of null.", anchor_epoch_id=None)
+    bad_key("type-inbound", "An inbound artifact type.", artifact_type="custody_acknowledgement")
+    bad_key("status-string", "A refusal_status written as a string.", refusal_status="409")
+    bad_key("status-true", "A refusal_status of true.", refusal_status=True)
+    bad_key("pair-non-terminal", "A pair that retains rather than archives.", refusal_status=401, reason="unknown_key")
+    bad_key("pair-crossed", "A reason the status does not archive.", refusal_status=400, reason="conflict")
+    bad_key("reason-case", "A reason that differs only in case.", reason="Conflict")
+    one("status-fraction", "A refusal_status written with a fraction.", b'{"operation":"acknowledge","incident":{"device_id":"site-a-edge-01","anchor_epoch_id":"' + EPOCH_A.encode() + b'","artifact_type":"delivery_envelope","refusal_status":409.0,"reason":"conflict"}}\n', "invalid_arguments")
+    one("status-exponent", "A refusal_status written with an exponent.", b'{"operation":"acknowledge","incident":{"device_id":"site-a-edge-01","anchor_epoch_id":"' + EPOCH_A.encode() + b'","artifact_type":"delivery_envelope","refusal_status":4.09e2,"reason":"conflict"}}\n', "invalid_arguments")
+    for cid, s, exp in (("start-negative", -1, "invalid_arguments"), ("start-true", True, "invalid_arguments"),
+                        ("start-max", MAX_INT, "ok"), ("start-over-max", MAX_INT + 1, "invalid_arguments"),
+                        ("start-string", "0", "invalid_arguments")):
+        one(cid, f"start of {s!r}.", {"operation": "incident_members", "incident": key, "start": s}, exp)
+    one("start-fraction", "start written with a fraction.", b'{"operation":"incident_members","incident":' + json.dumps(key).encode() + b',"start":0.0}\n', "invalid_arguments")
+    for i, (st, rs) in enumerate(ARCHIVING):
+        r = rec("site-a-edge-01", status=st, reason=rs)
+        one(f"pair-archives-{st}-{rs}", "Every archiving pair names an incident.", {"operation": "incident_members", "incident": k(r), "start": 0}, "ok", state=[r])
+    for t in TYPES:
+        r = rec("site-a-edge-01", kind=t, epoch="")
+        one(f"type-{t}", "Every outbound type, with an empty anchor_epoch_id.", {"operation": "incident_members", "incident": k(r), "start": 0}, "ok", state=[r])
+    astral = "\U0001f600" * 128
+    one("device-128-astral", "A device_id of 128 scalar values outside the BMP is in form.", {"operation": "acknowledge", "incident": {**key, "device_id": astral}}, "unknown_incident")
+
+    # Admission, stop and store, for every operation.
+    reqs = {
+        "incidents": LIST,
+        "incident_members": {"operation": "incident_members", "incident": key, "start": 0},
+        "acknowledge": {"operation": "acknowledge", "incident": key},
+    }
+    unknown = {**key, "device_id": "site-z"}
+    for op, rq in reqs.items():
+        one(f"admit-uid-1000-{op}", "A caller other than root.", rq, "unauthenticated", uid=1000)
+        one(f"admit-uid-unreadable-{op}", "Peer credentials the gateway cannot read.", rq, "unauthenticated", uid=None)
+        one(f"admit-before-stop-and-store-{op}", "unauthenticated whatever the stop and the store.", rq, "unauthenticated", uid=65534, stopping=True, store="unreadable")
+        one(f"stopping-{op}", "Once the gateway decides to stop.", rq, "stopping", stopping=True, store="unreadable")
+        one(f"store-unreadable-{op}", "The outbound store cannot be read.", rq, "store_unavailable", store="unreadable")
+    one("admit-before-unknown", "unauthenticated before the key is looked up.", {"operation": "acknowledge", "incident": unknown}, "unauthenticated", uid=1000)
+    one("stopping-before-unknown", "stopping before the key is looked up.", {"operation": "acknowledge", "incident": unknown}, "stopping", stopping=True)
+    one("store-before-unknown", "store_unavailable before the key is looked up.", {"operation": "acknowledge", "incident": unknown}, "store_unavailable", store="unreadable")
+    one("ack-write-fails-unrecorded", "An acknowledgement whose recording fails before the record lands: store_unavailable, and nothing is recorded.", reqs["acknowledge"], "store_unavailable", store="write_fails_unrecorded")
+    one("ack-write-fails-recorded", "An acknowledgement whose recording fails after the record lands: store_unavailable, and the acknowledgement is recorded.", reqs["acknowledge"], "store_unavailable", store="write_fails_recorded")
+    one("unknown-members", "incident_members for a key that names no incident.", {"operation": "incident_members", "incident": unknown, "start": 0}, "unknown_incident")
+    one("unknown-ack", "acknowledge for a key that names no incident.", {"operation": "acknowledge", "incident": unknown}, "unknown_incident")
+    c = Case("incidents-empty", "No incidents.", [])
+    c.req(LIST, expect="ok")
+    cases.append(c)
+
+    # Order of incidents and pages.
+    ordering = [
+        rec("B-edge"), rec("a-edge"), rec("a-edge", epoch=""), rec("a-edge", epoch=EPOCH_B),
+        rec("a-edge", kind="checkpoint"), rec("a-edge", kind="anchor_registration"),
+        rec("a-edge", status=400, reason="malformed"), rec("a-edge", status=422, reason="bad_authenticator"),
+        rec("a-edge", status=422, reason="binding_mismatch"), rec("\u00e9-edge"), rec("\U0001f600-edge"), rec("\uff21-edge"), rec("z-edge"),
+    ]
+    c = Case("order-and-pages", "Thirteen incidents listed four to a page, in key order: device_id, then anchor_epoch_id, then artifact_type, then refusal_status as a number, then reason, strings by their UTF-8 bytes.", ordering)
+    a = c.req(LIST, expect="ok")
+    while a["result"]["next"] is not None:
+        a = c.req({"operation": "incidents", "after": a["result"]["next"]}, expect="ok")
+    cases.append(c)
+
+    four = [rec(f"dev-{i}") for i in range(4)]
+    c = Case("page-exactly-four", "Exactly four incidents: next is null.", four)
+    c.req(LIST, expect="ok")
+    cases.append(c)
+    c = Case("page-five", "Five incidents: next names the fourth, and the second page holds the fifth.", four + [rec("dev-4")])
+    a = c.req(LIST, expect="ok")
+    c.req({"operation": "incidents", "after": a["result"]["next"]}, expect="ok")
+    cases.append(c)
+    c = Case("after-names-no-incident", "after need not name an incident that exists.", four)
+    c.req({"operation": "incidents", "after": {**k(four[1]), "device_id": "dev-1a"}}, expect="ok")
+    c.req({"operation": "incidents", "after": {**k(four[3]), "device_id": "zzz"}}, expect="ok")
+    cases.append(c)
+
+    # Live listing, no snapshot.
+    six = [rec(f"dev-{i}") for i in (1, 3, 5, 7, 9)]
+    c = Case("live-insert-before-and-after-cursor", "Between pages, an incident is archived before the cursor (not listed) and one after it (listed).", six)
+    a = c.req(LIST, expect="ok")
+    c.arch(k(rec("dev-0")), digest("dev-0 new"), 1787000100000)
+    c.arch(k(rec("dev-8")), digest("dev-8 new"), 1787000100001)
+    c.req({"operation": "incidents", "after": a["result"]["next"]}, expect="ok")
+    c.req(LIST, expect="ok")
+    cases.append(c)
+    c = Case("live-member-between-pages", "A member archived to a listed incident before its next page is read shows in the later entry.", six)
+    a = c.req(LIST, expect="ok")
+    c.arch(k(six[4]), digest("dev-9 second"), 1787000100002)
+    c.arch(k(six[0]), digest("dev-1 second"), 1787000100003)
+    c.req({"operation": "incidents", "after": a["result"]["next"]}, expect="ok")
+    cases.append(c)
+
+    big = rec("site-a-edge-01", n_members=130)
+    bk = k(big)
+    c = Case("members-pages", "130 members: 128, then 2, in archive order; a start at or past count is an empty page.", [big])
+    for s in (0, 128, 130, 131, 129):
+        c.req({"operation": "incident_members", "incident": bk, "start": s}, expect="ok")
+    cases.append(c)
+    c = Case("members-append-between-pages", "A member appended between pages keeps every index and is listed on a later page.", [big])
+    c.req({"operation": "incident_members", "incident": bk, "start": 0}, expect="ok")
+    c.arch(bk, digest("appended"), 1787000200000)
+    c.arch(bk, big["members"][5], 1787000200001)
+    c.req({"operation": "incident_members", "incident": bk, "start": 128}, expect="ok")
+    cases.append(c)
+
+    # Acknowledge.
+    two = rec("site-a-edge-01", n_members=2)
+    tk = k(two)
+    ack = {"operation": "acknowledge", "incident": tk}
+    c = Case("ack-record-and-idempotent", "An acknowledgement records the time, uid 0 and the count; a second records nothing and answers the first.", [two])
+    c.req(ack, at_ms=1787100000000, expect="ok")
+    c.req(ack, at_ms=1787100005000, expect="ok")
+    c.req(LIST, expect="ok")
+    cases.append(c)
+    c = Case("ack-duplicate-member-no-reopen", "A digest archived again that is already a member reopens nothing.", [two])
+    c.req(ack, at_ms=1787100000000, expect="ok")
+    c.arch(tk, two["members"][0], 1787100001000)
+    c.req(LIST, expect="ok")
+    cases.append(c)
+    c = Case("ack-reopen-and-reacknowledge", "A distinct member archived after the acknowledgement reopens the incident; a new acknowledgement covers the members it now holds.", [two])
+    c.req(ack, at_ms=1787100000000, expect="ok")
+    c.arch(tk, digest("after ack"), 1787100001000)
+    c.req(LIST, expect="ok")
+    c.req({"operation": "incident_members", "incident": tk, "start": 0}, expect="ok")
+    c.req(ack, at_ms=1787100002000, expect="ok")
+    cases.append(c)
+    c = Case("ack-covers-at-commit", "A member archived after the client read the incident and before the acknowledgement is recorded is covered by it.", [two])
+    c.req(LIST, expect="ok")
+    c.arch(tk, digest("between read and ack"), 1787100000500)
+    c.req(ack, at_ms=1787100001000, expect="ok")
+    cases.append(c)
+    c = Case("ack-retry-after-lost-answer", "An acknowledgement whose answer the client lost: re-reading shows it recorded, and acknowledge answers the one held.", [two])
+    c.req(ack, at_ms=1787100000000, expect="ok")
+    c.req(LIST, expect="ok")
+    c.req(ack, at_ms=1787100009000, expect="ok")
+    cases.append(c)
+    c = Case("ack-retry-after-reopen", "An acknowledgement whose answer was lost, then a reopen: re-reading shows the incident unacknowledged with the new member.", [two])
+    c.req(ack, at_ms=1787100000000, expect="ok")
+    c.arch(tk, digest("reopen while unseen"), 1787100001000)
+    c.req({"operation": "incident_members", "incident": tk, "start": 0}, expect="ok")
+    cases.append(c)
+    c = Case("ack-refused-records-nothing", "Acknowledgements refused before recording begins record nothing.", [two])
+    c.req(ack, uid=1000, expect="unauthenticated")
+    c.req(ack, stopping=True, expect="stopping")
+    c.req(ack, store="write_fails_unrecorded", expect="store_unavailable")
+    c.req(LIST, expect="ok")
+    cases.append(c)
+    c = Case("ack-failed-after-record-reread", "store_unavailable after the record landed leaves the outcome unknown: re-reading shows it recorded, and acknowledge answers the one held.", [two])
+    c.req(ack, at_ms=1787100000000, store="write_fails_recorded", expect="store_unavailable")
+    c.req(LIST, expect="ok")
+    c.req(ack, at_ms=1787100009000, expect="ok")
+    cases.append(c)
+    c = Case("ack-failed-before-record-reread", "store_unavailable before the record landed: re-reading shows the incident unacknowledged, and a new acknowledge records it.", [two])
+    c.req(ack, at_ms=1787100000000, store="write_fails_unrecorded", expect="store_unavailable")
+    c.req(LIST, expect="ok")
+    c.req(ack, at_ms=1787100009000, expect="ok")
+    cases.append(c)
+    c = Case("ack-one-of-many", "Acknowledging one incident changes no other.", four)
+    c.req({"operation": "acknowledge", "incident": k(four[2])}, expect="ok")
+    c.req(LIST, expect="ok")
+    cases.append(c)
+    c = Case("ack-held-preexisting", "An incident that holds an acknowledgement covering all its members is acknowledged; one whose acknowledgement covers fewer is not.",
+             [rec("dev-x", n_members=3, ack={"at_ms": 1787050000000, "uid": 0, "count": 3}),
+              rec("dev-y", n_members=3, ack={"at_ms": 1787050000000, "uid": 0, "count": 2})])
+    c.req(LIST, expect="ok")
+    cases.append(c)
+
+    # The largest answers fit the bound.
+    worst = [rec(("\U0001f600" * 120) + "-" + "\U0001f600" * 6 + f"{i}", n_members=PAGE_MEMBERS + 1, kind="anchor_registration",
+                 status=422, reason="commissioning_digest_mismatch", first=MAX_INT - 1000,
+                 ack={"at_ms": MAX_INT, "uid": 0, "count": PAGE_MEMBERS + 1}) for i in range(PAGE_INCIDENTS + 1)]
+    c = Case("largest-answers", "Every field near its bound: a full incidents page and a full members page each fit 16,384 bytes with every non-ASCII character escaped.", worst)
+    a = c.req(LIST, expect="ok")
+    c.req({"operation": "incident_members", "incident": k(worst[0]), "start": 0}, expect="ok")
+    c.req({"operation": "incidents", "after": a["result"]["next"]}, expect="ok")
+    cases.append(c)
+
+    for c in cases:
+        for s in c.steps:
+            if "answer" in s:
+                size = len(json.dumps(s["answer"], separators=(",", ":"), ensure_ascii=True).encode())
+                assert size <= BOUND, (c.cid, size)
+    ids = [c.cid for c in cases]
+    assert len(ids) == len(set(ids))
+    return [c.out() for c in cases]
+
+
+def corpus() -> bytes:
+    doc = {
+        "contract": "gateway-operator-socket/v1",
+        "description": "Requests to the gateway operator socket and the answers the gateway writes. Each case runs its steps in order against its incidents: an archive step archives a member as the courier does; a request step sends request_b64, the bytes of one connection, from a peer whose effective user ID is caller_uid (null: unreadable), with the gateway's stop decided or not, its outbound store readable, unreadable, failing an acknowledgement's recording before the record lands (write_fails_unrecorded), or after it lands (write_fails_recorded), and its clock at at_ms. A refusal's detail is omitted. final_incidents is the store after the last step.",
+        "bound": BOUND,
+        "page_sizes": {"incidents": PAGE_INCIDENTS, "incident_members": PAGE_MEMBERS},
+        "codes": ["payload_too_large", "invalid_arguments", "unauthenticated", "stopping",
+                  "store_unavailable", "unknown_incident", "internal_error"],
+        "cases": build(),
+    }
+    return (json.dumps(doc, indent=2, ensure_ascii=False) + "\n").encode()
+
+
+def main(argv):
+    data = corpus()
+    if "--check" in argv:
+        if OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces")
+        return 0
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
