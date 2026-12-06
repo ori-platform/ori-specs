@@ -68,8 +68,11 @@ HELD = [
     "An acknowledgement covers the members the incident held when it was recorded, and promises nothing about the members a client read before it sent the request.",
     "A digest archived again that is already a member changes nothing, and reopens nothing.",
     "In this version `uid` is always `0`.",
-    "A refusal records nothing.",
-    "An `acknowledge` whose recording fails is refused `store_unavailable` and records nothing.",
+    "A refusal decided before an acknowledgement begins to be recorded records nothing.",
+    "An `acknowledge` whose recording fails is refused `store_unavailable`, and an unexpected fault in the gateway is `internal_error`.",
+    "Once recording has begun, either refusal leaves it unknown whether the acknowledgement was recorded: an acknowledgement found recorded afterwards is whole, as *Durability* states, and the client follows [Retrying](#retrying).",
+    "Only a success says it is recorded.",
+    "Neither does a client whose `acknowledge` was refused `store_unavailable` or `internal_error`.",
     "`incidents` never answers `unknown_incident`.",
 ]
 
@@ -92,26 +95,26 @@ def read_text(text: str, transport: str) -> tuple[TextModel, list[str]]:
         if h not in flat:
             errs.append(f"held sentence missing: {h[:70]}")
     m = TextModel()
-    b = re.search(r"A request is at most ([\d,]+) bytes", flat)
+    b = re.search(r"A request is at most ([0-9,]+) bytes", flat)
     m.bound = int(b.group(1).replace(",", "")) if b else -1
     p = re.search(r"in that order; `after` need not", flat)
-    pi = re.search(r"at most (\d+) of them, in that order;", flat)
-    pm = re.search(r"member digests from index `start`, at most (\d+) of them", flat)
+    pi = re.search(r"at most ([0-9]+) of them, in that order;", flat)
+    pm = re.search(r"member digests from index `start`, at most ([0-9]+) of them", flat)
     m.page_incidents = int(pi.group(1)) if pi and p else -1
     m.page_members = int(pm.group(1)) if pm else -1
     c = re.search(r"The operations answer only these `error.code` values, and the list is closed: (.*?)\.", flat)
     m.codes = re.findall(r"`([a-z_]+)`", c.group(1)) if c else []
     sec = text.split("### Order of refusal", 1)[-1].split("###", 1)[0]
-    m.order = re.findall(r"^\d+\. .*?: `([a-z_]+)`;?\.?$", sec, re.MULTILINE)
+    m.order = re.findall(r"^[0-9]+\. .*?: `([a-z_]+)`;?\.?$", sec, re.MULTILINE)
     pairs_m = re.search(r"refusal policy: (`400` `malformed`; .*?)\. A key", flat)
     m.pairs = set()
     if pairs_m:
         for grp in pairs_m.group(1).split(";"):
-            st = re.search(r"`(\d{3})`", grp)
+            st = re.search(r"`([0-9]{3})`", grp)
             for r in re.findall(r"`([a-z_]+)`", grp):
                 m.pairs.add((int(st.group(1)), r))
     arch = set()
-    for row in re.findall(r"^\| (\d{3}) \| (.*?) \| Archive once retained", transport, re.MULTILINE):
+    for row in re.findall(r"^\| ([0-9]{3}) \| (.*?) \| Archive once retained", transport, re.MULTILINE):
         for r in re.findall(r"`([a-z_]+)`", row[1]):
             arch.add((int(row[0]), r))
     if not arch or m.pairs != arch:
@@ -149,8 +152,13 @@ class Num:
 class Reader:
     WS = " \t\n\r"
 
-    def __init__(self, s: str):
-        self.s, self.i = s, 0
+    # Every accepted request is at most two levels deep, so any deeper request
+    # is refused invalid_arguments by the member rules; the reader stops at
+    # this depth rather than recursing on hostile nesting.
+    MAX_LEVEL = 64
+
+    def __init__(self, s: str, defects=frozenset()):
+        self.s, self.i, self.defects = s, 0, defects
 
     def ws(self):
         while self.i < len(self.s) and self.s[self.i] in self.WS:
@@ -178,13 +186,16 @@ class Reader:
             if self.s.startswith(lit, self.i):
                 self.i += len(lit)
                 return v
-        mt = re.compile(r"-?(0|[1-9]\d*)(\.\d+)?([eE][+-]?\d+)?").match(self.s, self.i)
+        digits = r"\d" if "unicode-digits" in self.defects else "[0-9]"
+        mt = re.compile(rf"-?(0|[1-9]{digits}*)(\.{digits}+)?([eE][+-]?{digits}+)?").match(self.s, self.i)
         if not mt or mt.end() == self.i:
             raise Bad("not a value")
         self.i = mt.end()
         return Num(mt.group(0), mt.group(2) is None and mt.group(3) is None)
 
     def obj(self, level):
+        if level > self.MAX_LEVEL:
+            raise Bad("nesting")
         self.i += 1
         out, names = {}, []
         self.ws()
@@ -214,6 +225,8 @@ class Reader:
                 raise Bad("comma")
 
     def arr(self, level):
+        if level > self.MAX_LEVEL:
+            raise Bad("nesting")
         self.i += 1
         out = []
         self.ws()
@@ -293,7 +306,16 @@ class Gateway:
     def integer(self, v):
         if not isinstance(v, Num) or (not v.integral and "float-int" not in self.x):
             return None
-        n = int(float(v.text)) if not v.integral else int(v.text)
+        digits = v.text.lstrip("-")
+        if v.integral and len(digits) > 16:
+            return None
+        if not v.integral:
+            try:
+                n = int(float(v.text))
+            except (OverflowError, ValueError):
+                return None
+        else:
+            n = int(v.text)
         return n if abs(n) <= LIMIT or "no-int-limit" in self.x else None
 
     def device_ok(self, s):
@@ -313,7 +335,8 @@ class Gateway:
         e = v["anchor_epoch_id"]
         ok_epoch = isinstance(e, str) and (e == "" or re.fullmatch(r"sha256:[0-9a-f]{64}", e) is not None)
         st = self.integer(v["refusal_status"])
-        if not (self.device_ok(v["device_id"]) and ok_epoch and v["artifact_type"] in self.t.types
+        if not (self.device_ok(v["device_id"]) and ok_epoch
+                and isinstance(v["artifact_type"], str) and v["artifact_type"] in self.t.types
                 and st is not None and isinstance(v["reason"], str)):
             raise Refusal("invalid_arguments")
         if (st, v["reason"]) not in self.t.pairs and "any-pair" not in self.x:
@@ -330,10 +353,11 @@ class Gateway:
             raise Refusal("payload_too_large")
         try:
             s = raw.decode("utf-8")
-            req = Reader(s).doc()
+            req = Reader(s, self.x).doc()
         except (UnicodeDecodeError, Bad, IndexError):
             raise Refusal("invalid_arguments")
-        if not isinstance(req, dict) or req.get("operation") not in self.t.ops:
+        if not isinstance(req, dict) or not isinstance(req.get("operation"), str) \
+                or req["operation"] not in self.t.ops:
             raise Refusal("invalid_arguments")
         op = req["operation"]
         if set(req) != self.t.ops[op] | {"operation"} and "open-members" not in self.x:
@@ -425,9 +449,12 @@ class Gateway:
             return ok({"incident": self.entry(req["key"], inc), "members": got, "next": nxt})
         if self.shown(inc) is not None and "reack" not in self.x:
             return ok({"incident": self.entry(req["key"], inc)})
-        if condition == "write_fails":
+        if condition == "write_fails_unrecorded" or (
+                condition == "write_fails_recorded" and "recorded-as-unrecorded" in self.x):
             raise Refusal("store_unavailable")
         inc["acknowledgement"] = {"at_ms": at_ms, "uid": uid, "count": len(inc["members"])}
+        if condition == "write_fails_recorded":
+            raise Refusal("store_unavailable")
         return ok({"incident": self.entry(req["key"], inc)})
 
     def archive(self, store, k, member, at_ms):
@@ -466,6 +493,9 @@ def dump_store(store):
     )
 
 
+# readable; unreadable; an acknowledgement's recording failing before its
+# record lands; and failing after it lands, which Order of refusal leaves unknown.
+STORE_CONDITIONS = {"readable", "unreadable", "write_fails_unrecorded", "write_fails_recorded"}
 CASE_KEYS = {"id", "description", "incidents", "steps", "final_incidents"}
 REQ_KEYS = {"request_b64", "caller_uid", "stopping", "store", "at_ms", "answer"}
 ROW_KEYS = set(FIELDS) | {"members", "first_refused_at_ms", "last_refused_at_ms", "acknowledgement"}
@@ -480,7 +510,7 @@ def check(doc, t: TextModel, defects=frozenset()) -> list[str]:
             or doc.get("page_sizes") != {"incidents": t.page_incidents, "incident_members": t.page_members} \
             or doc.get("codes") != t.codes:
         errs.append("header differs from the text")
-    seen, answered, accepted, full_pages = set(), set(), set(), set()
+    seen, answered, accepted, full_pages, conditions = set(), set(), set(), set(), set()
     for case in doc.get("cases", []):
         cid = case.get("id")
         if set(case) != CASE_KEYS or cid in seen:
@@ -503,6 +533,10 @@ def check(doc, t: TextModel, defects=frozenset()) -> list[str]:
             if set(step) != REQ_KEYS:
                 errs.append(f"{cid} step {n}: keys")
                 continue
+            if step["store"] not in STORE_CONDITIONS:
+                errs.append(f"{cid} step {n}: store {step['store']!r}")
+                continue
+            conditions.add(step["store"])
             conn = base64.b64decode(step["request_b64"], validate=True)
             want = gw.answer(store, conn, step["caller_uid"], step["stopping"], step["store"], step["at_ms"])
             got = step["answer"]
@@ -528,6 +562,8 @@ def check(doc, t: TextModel, defects=frozenset()) -> list[str]:
             errs.append(f"{cid}: final incidents differ")
     if answered != set(t.codes) - {"internal_error"}:
         errs.append(f"codes answered: {sorted(answered)}")
+    if conditions != STORE_CONDITIONS:
+        errs.append(f"store conditions exercised: {sorted(conditions)}")
     if accepted != set(t.ops):
         errs.append(f"operations accepted: {sorted(accepted)}")
     if full_pages != {"incidents", "incident_members"}:
@@ -559,7 +595,8 @@ def worst_case(t: TextModel) -> list[str]:
 
 DEFECTS = ["float-int", "no-int-limit", "len-129", "allow-space", "any-pair", "bound+1",
            "open-members", "utf16-order", "ack-ignores-count", "swap-stop-store", "store-before-caller",
-           "next-when-full", "members-off-by-one", "reack", "dup-appends"]
+           "next-when-full", "members-off-by-one", "reack", "dup-appends",
+           "unicode-digits", "recorded-as-unrecorded"]
 
 
 def mutate_corpus(doc):
