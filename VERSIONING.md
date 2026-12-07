@@ -543,6 +543,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | cli-commands | v2 | `draft` | `amendable` | — |
 | commissioned-safety-binding | v1 | `draft` | `frozen` | shipment, runtime `5d14895`, 2026-09-07; audit complete |
 | commissioned-safety-binding | v2 | `draft` | `frozen` | shipment, runtime `332754b`, 2026-09-23; audit complete |
+| commissioned-safety-binding | v3 | `draft` | `amendable` | — |
 | data-at-rest | v1 | `draft` | `amendable` | — |
 | device-configuration | v1 | `draft` | `amendable` | — |
 | device-policy | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
