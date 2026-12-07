@@ -1,0 +1,421 @@
+#!/usr/bin/env python3
+"""Generate firmware-commands/signature-set-vectors-v3.json.
+
+The corpus for firmware-commands/v3: commands, liveness messages and
+provisioning approvals signed as signature sets under signature-suite/v1, at
+each migration step S1 to S3, and the refusals the device reaches at the size,
+form and signature steps.
+
+Ed25519 is signed here by this script's own RFC 8032 code; ML-DSA-65 by
+dilithium-py. The independent checker verifies with pyca/cryptography, so two
+implementations stand on either side of every vector.
+
+    python3 scripts/generate-firmware-commands-vectors-v3          # write
+    python3 scripts/generate-firmware-commands-vectors-v3 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "firmware-commands" / "signature-set-vectors-v3.json"
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+REGISTRY = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SIG_LEN = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+SIZE_LIMIT = 12288
+DOMAINS = {
+    "firmware_command": b"ori.firmware_command.v3",
+    "firmware_liveness": b"ori.firmware_liveness.v3",
+    "firmware_provisioning_approval": b"ori.firmware_provisioning_approval.v3",
+}
+ROOT_KEY = {"firmware_command": "command", "firmware_liveness": "liveness",
+            "firmware_provisioning_approval": "approval"}
+DEVICE_ID = "ori-fw-7c9f2b3a"
+CAPABILITY_HASH = "sha256:" + hashlib.sha256(b"ori.firmware_commands.v3.vectors manifest").hexdigest()
+DEVICE_KEY_B64 = base64.b64encode(hashlib.sha256(b"device key placeholder").digest()).decode()
+
+# Policies at each step, the same for all three purposes.
+STEPS = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S2": {"generation": 2, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S3": {"generation": 3, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519", "ml-dsa-65"]},
+}
+
+# --- Ed25519, RFC 8032 section 5.1, signing only ------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_GY = 4 * pow(5, _P - 2, _P) % _P
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _recover_x(y: int, sign: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_G = (_recover_x(_GY, 0), _GY, 1, _recover_x(_GY, 0) * _GY % _P)
+
+
+def _add(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s: int, point: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _encode(point: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = point
+    zi = pow(z, _P - 2, _P)
+    x, y = x * zi % _P, y * zi % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(seed: bytes) -> tuple[int, bytes]:
+    h = _sha512(seed)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    return _encode(_mul(_expand(seed)[0], _G))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(seed)
+    public = _encode(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _encode(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    return big_r + int.to_bytes((r + k * a) % _L, 32, "little")
+
+
+# --- Keys and signing ---------------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.firmware_commands.v3.vectors\x00" + label.encode()).digest()
+
+
+class KeySet:
+    def __init__(self, label: str, algorithms: tuple[str, ...]):
+        self.keys: dict[str, tuple[bytes, object]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            if alg == "ed25519":
+                self.keys[alg] = (ed25519_public(s), s)
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+                self.keys[alg] = (public, private)
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.keys[alg][0])
+
+    def sign(self, alg: str, data: bytes) -> bytes:
+        private = self.keys[alg][1]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)  # type: ignore[arg-type]
+        return MLDSA[alg].sign(private, data, deterministic=True)  # type: ignore[arg-type]
+
+    def entry(self) -> dict[str, str]:
+        return {alg: self.public_b64(alg) for alg in self.keys}
+
+
+RUNTIME = KeySet("runtime", ("ed25519", "ml-dsa-65", "ml-dsa-87"))
+AUTHORITY = KeySet("authority", ("ed25519", "ml-dsa-65"))
+ROGUE = KeySet("rogue", ("ed25519", "ml-dsa-65"))
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def suite_of(algorithms: list[str]) -> str:
+    return ",".join(a for a in REGISTRY if a in algorithms)
+
+
+def sign_set(keys: KeySet, purpose: str, obj: dict, algorithms: list[str]) -> list[str]:
+    message = DOMAINS[purpose] + b"\x00" + canonical(obj)
+    ordered = [a for a in REGISTRY if a in algorithms]
+    data = SUITE_DOMAIN + b"\x00" + suite_of(ordered).encode() + b"\x00" + message
+    return [f"{alg}:{b64(keys.sign(alg, data))}" for alg in ordered]
+
+
+def wire(purpose: str, obj: dict, signatures: object) -> str:
+    # The object is sent in canonical form, the bytes its signatures cover.
+    return json.dumps({ROOT_KEY[purpose]: json.loads(canonical(obj)), "signatures": signatures},
+                      separators=(",", ":"), ensure_ascii=False)
+
+
+def flip(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 1
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+# --- Objects -------------------------------------------------------------------
+
+
+def command(cmd_seq: int, action: str = "relay_open") -> dict:
+    return {"action": action, "capability_hash": CAPABILITY_HASH, "channel": "relay0",
+            "cmd_seq": cmd_seq, "device_id": DEVICE_ID, "v": 1}
+
+
+def liveness(runtime_seq: int) -> dict:
+    nonce = hashlib.sha256(f"nonce {runtime_seq}".encode()).hexdigest()[:32]
+    return {"boot_id": 41, "capability_hash": CAPABILITY_HASH, "device_id": DEVICE_ID,
+            "nonce": nonce, "runtime_seq": runtime_seq, "v": 2}
+
+
+def approval(runtime_algs: list[str], v: int = 2) -> dict:
+    body: dict = {"capability_hash": CAPABILITY_HASH, "device_id": DEVICE_ID,
+                  "posture": "development", "public_key_b64": DEVICE_KEY_B64, "v": v}
+    if v == 1:
+        body["runtime_public_key_b64"] = RUNTIME.public_b64("ed25519")
+    else:
+        body["runtime_public_keys"] = {a: RUNTIME.public_b64(a) for a in runtime_algs}
+    return body
+
+
+def anchor(algs: list[str] | None) -> dict | None:
+    return None if algs is None else {a: RUNTIME.public_b64(a) for a in algs}
+
+
+# --- Cases ---------------------------------------------------------------------
+
+CASES: list[dict] = []
+REJECTS: list[dict] = []
+
+
+def context(step: str, anchor_algs: list[str] | None) -> dict:
+    return {"step": step, "policy": STEPS[step], "device_id": DEVICE_ID,
+            "capability_hash": CAPABILITY_HASH, "runtime_anchor": anchor(anchor_algs),
+            "command_high_water": 100, "last_accepted_runtime_seq": 100}
+
+
+def accept(name: str, step: str, purpose: str, obj: dict, algs: list[str],
+           anchor_algs: list[str] | None, note: str, keys: KeySet | None = None) -> None:
+    keys = keys or (AUTHORITY if purpose == "firmware_provisioning_approval" else RUNTIME)
+    message = wire(purpose, obj, sign_set(keys, purpose, obj, algs))
+    CASES.append({"name": name, "purpose": purpose, "note": note,
+                  "context": context(step, anchor_algs), "message": message,
+                  "size": len(message.encode())})
+
+
+def reject(name: str, step: str, purpose: str, message: str, verdict: str,
+           anchor_algs: list[str] | None, note: str) -> None:
+    REJECTS.append({"name": name, "purpose": purpose, "note": note,
+                    "context": context(step, anchor_algs), "message": message,
+                    "verdict": verdict})
+
+
+BOTH = ["ed25519", "ml-dsa-65"]
+ED = ["ed25519"]
+
+
+def build() -> dict:
+    CASES.clear()
+    REJECTS.clear()
+    # Accepted: each purpose at each step, as a signer at that step signs.
+    signer = {"S1": ED, "S2": BOTH, "S3": BOTH}
+    anchors = {"S1": ED, "S2": BOTH, "S3": BOTH}
+    for step in ("S1", "S2", "S3"):
+        accept(f"{step.lower()}_command", step, "firmware_command", command(101), signer[step],
+               anchors[step], f"a command signed as the {step} signer signs")
+        accept(f"{step.lower()}_liveness", step, "firmware_liveness", liveness(101), signer[step],
+               anchors[step], f"a liveness message at v 2 signed as the {step} signer signs")
+        accept(f"{step.lower()}_approval", step, "firmware_provisioning_approval",
+               approval(anchors[step]), signer[step], None,
+               f"an approval at v 2 naming the runtime keys of {step}, signed by the authority")
+    accept("s1_command_dual_signed", "S1", "firmware_command", command(102), BOTH, BOTH,
+           "at S1 a dual-signed set is accepted when the anchor holds both keys")
+
+    # Refusals of the suite's verification, in its order, on a command at S3.
+    good = sign_set(RUNTIME, "firmware_command", command(103), BOTH)
+    cmd = command(103)
+    reject("set_not_a_list", "S3", "firmware_command", wire("firmware_command", cmd, good[0]),
+           "malformed_signature_set", BOTH, "signatures is a string, not a list")
+    reject("set_empty", "S3", "firmware_command", wire("firmware_command", cmd, []),
+           "malformed_signature_set", BOTH, "an empty set")
+    reject("set_unknown_algorithm", "S3", "firmware_command",
+           wire("firmware_command", cmd, [good[0], "ml-dsa-44:" + good[1].split(":", 1)[1]]),
+           "unknown_algorithm", BOTH, "an identifier the suite does not define")
+    short = good[1].split(":", 1)[1]
+    reject("set_wrong_length", "S3", "firmware_command",
+           wire("firmware_command", cmd, [good[0], "ml-dsa-65:" + b64(base64.b64decode(short)[:-1])]),
+           "malformed_signature_set", BOTH, "an ML-DSA-65 component one byte short")
+    reject("set_out_of_order", "S3", "firmware_command",
+           wire("firmware_command", cmd, [good[1], good[0]]),
+           "malformed_signature_set", BOTH, "components out of registry order")
+    reject("set_duplicate", "S3", "firmware_command",
+           wire("firmware_command", cmd, [good[0], good[0]]),
+           "malformed_signature_set", BOTH, "an identifier twice")
+    with87 = sign_set(RUNTIME, "firmware_command", cmd, ["ed25519", "ml-dsa-87"])
+    reject("set_not_accepted", "S3", "firmware_command", wire("firmware_command", cmd, with87),
+           "algorithm_not_accepted", BOTH, "ml-dsa-87 is outside the accepted set")
+    ed_only = sign_set(RUNTIME, "firmware_command", cmd, ED)
+    reject("set_missing_required", "S3", "firmware_command", wire("firmware_command", cmd, ed_only),
+           "missing_required_component", BOTH, "at S3 an Ed25519-only set lacks ml-dsa-65")
+    reject("signer_no_anchor", "S1", "firmware_command",
+           wire("firmware_command", cmd, sign_set(RUNTIME, "firmware_command", cmd, ED)),
+           "unknown_signer", None, "a device with no runtime anchor")
+    reject("signer_no_mldsa_key", "S1", "firmware_command", wire("firmware_command", cmd, good),
+           "unknown_signer", ED, "the anchor holds no ml-dsa-65 key, and the set carries one")
+    reject("bad_mldsa_component", "S2", "firmware_command",
+           wire("firmware_command", cmd, [good[0], flip(good[1])]),
+           "bad_signature", BOTH, "a valid Ed25519 component does not compensate for an invalid ML-DSA one")
+    reject("bad_ed25519_component", "S2", "firmware_command",
+           wire("firmware_command", cmd, [flip(good[0]), good[1]]),
+           "bad_signature", BOTH, "an invalid Ed25519 component")
+    reject("rogue_signer", "S2", "firmware_command",
+           wire("firmware_command", cmd, sign_set(ROGUE, "firmware_command", cmd, BOTH)),
+           "bad_signature", BOTH, "signed by a key set the device does not hold")
+    other_domain = sign_set(RUNTIME, "firmware_liveness", cmd, BOTH)
+    reject("other_purpose_domain", "S2", "firmware_command", wire("firmware_command", cmd, other_domain),
+           "bad_signature", BOTH, "a command signed in the liveness domain")
+    # Precedence: a set breaking two steps is refused for the earlier.
+    reject("precedence_malformed_over_missing", "S3", "firmware_command",
+           wire("firmware_command", cmd, [ed_only[0], ed_only[0]]),
+           "malformed_signature_set", BOTH, "duplicate and missing required: the earlier step wins")
+    reject("precedence_not_accepted_over_missing", "S3", "firmware_command",
+           wire("firmware_command", cmd, [with87[1]]),
+           "algorithm_not_accepted", BOTH, "ml-dsa-87 alone: not accepted before missing required")
+    # Form and size.
+    v2_form = json.dumps({"command": cmd, "signature": good[0]}, separators=(",", ":"))
+    reject("v2_form", "S2", "firmware_command", v2_form, "malformed", BOTH,
+           "v2's single signature member is not this version's grammar")
+    # Well-formed but for a padded duplicate component, so a device that skips
+    # the size check refuses it as malformed_signature_set instead.
+    base = wire("firmware_command", cmd, [good[0], good[1], good[1] + "A"])
+    pad = SIZE_LIMIT + 1 - len(base.encode())
+    assert pad > 0
+    over = wire("firmware_command", cmd, [good[0], good[1], good[1] + "A" * (1 + pad)])
+    assert len(over.encode()) == SIZE_LIMIT + 1
+    reject("over_size_limit", "S2", "firmware_command", over, "malformed", BOTH,
+           "one byte over the limit, refused before parsing; its set is malformed too")
+    reject("over_size_limit_unparsed", "S2", "firmware_command", "x" * (SIZE_LIMIT + 1), "malformed",
+           BOTH, "one byte over the limit and not JSON, refused by the size check before parsing")
+    # Suite rule 3: base64 whose final character carries nonzero padding bits.
+    ed_text = good[0].split(":", 1)[1]
+    assert ed_text.endswith("==")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    last = ed_text[-3]
+    noncanon = ed_text[:-3] + alphabet[alphabet.index(last) ^ 1] + "=="
+    reject("set_noncanonical_base64", "S3", "firmware_command",
+           wire("firmware_command", cmd, ["ed25519:" + noncanon, good[1]]),
+           "malformed_signature_set", BOTH, "an Ed25519 component whose base64 has nonzero padding bits")
+    # Device binding, before the suite.
+    other = dict(cmd, device_id="ori-fw-0d1e2f3a")
+    reject("wrong_device", "S3", "firmware_command",
+           wire("firmware_command", other, sign_set(RUNTIME, "firmware_command", other, BOTH)),
+           "wrong_device", BOTH, "a command validly signed for another device")
+    # Liveness and approval refusals: silent, or registering nothing.
+    live = liveness(103)
+    lgood = sign_set(RUNTIME, "firmware_liveness", live, BOTH)
+    reject("liveness_missing_required", "S3", "firmware_liveness",
+           wire("firmware_liveness", live, sign_set(RUNTIME, "firmware_liveness", live, ED)),
+           "missing_required_component", BOTH,
+           "refused silently; the reason is the step it stops at")
+    reject("liveness_bad_mldsa", "S2", "firmware_liveness",
+           wire("firmware_liveness", live, [lgood[0], flip(lgood[1])]), "bad_signature", BOTH,
+           "refused silently")
+    appr = approval(BOTH)
+    reject("approval_v1", "S2", "firmware_provisioning_approval",
+           wire("firmware_provisioning_approval", approval(ED, v=1),
+                sign_set(AUTHORITY, "firmware_provisioning_approval", approval(ED, v=1), BOTH)),
+           "malformed", None, "an approval at v 1 registers nothing under this version")
+    reject("approval_rogue_authority", "S2", "firmware_provisioning_approval",
+           wire("firmware_provisioning_approval", appr,
+                sign_set(ROGUE, "firmware_provisioning_approval", appr, BOTH)),
+           "bad_signature", None, "signed by a key set the device was not built with")
+    reject("approval_signed_by_runtime", "S2", "firmware_provisioning_approval",
+           wire("firmware_provisioning_approval", appr,
+                sign_set(RUNTIME, "firmware_provisioning_approval", appr, BOTH)),
+           "bad_signature", None, "the runtime key set cannot sign an approval")
+
+    largest = {}
+    for c in CASES:
+        largest[c["purpose"]] = max(largest.get(c["purpose"], 0), c["size"])
+    return {
+        "contract": "firmware-commands",
+        "version": "v3",
+        "comment": "Signature sets under signature-suite/v1 for the three purposes of "
+                   "firmware-commands/v3. Every key is derived from a disclosed seed label and "
+                   "is a test key only. Each refusal names the verdict the device reports for a "
+                   "command; a liveness refusal is silent and an approval refusal registers "
+                   "nothing, and their verdict names the step that stops them.",
+        "seed_derivation": "sha256(\"ori.firmware_commands.v3.vectors\\0\" + label), label "
+                           "<set>/<identifier>; ML-DSA keys by ML-DSA.KeyGen_internal from the seed",
+        "size_limit": SIZE_LIMIT,
+        "domains": {k: v.decode() for k, v in DOMAINS.items()},
+        "steps": STEPS,
+        "key_sets": {"runtime": RUNTIME.entry(), "authority": AUTHORITY.entry(),
+                     "rogue": ROGUE.entry()},
+        "largest_accepted_size": largest,
+        "cases": CASES,
+        "reject_cases": REJECTS,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
