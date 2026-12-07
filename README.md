@@ -30,6 +30,7 @@ whole contract.
 | Operator Socket (signature suite) | [operator-socket/v4.md](operator-socket/v4.md) | `draft` | none recorded | `amendable` |
 | Commissioned safety binding | [commissioned-safety-binding/v1.md](commissioned-safety-binding/v1.md) | `draft` | producer (cli) `implemented-unreleased`, `unassessed`, verifier (cli) `implemented-unreleased`, `unassessed`, consumer (runtime) `shipped` in v2.5.0-rc.8, `unassessed` | `frozen` (2026-09-07), audit `complete` |
 | Commissioned safety binding | [commissioned-safety-binding/v2.md](commissioned-safety-binding/v2.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.11, `unassessed`, producer (cli) `implemented-unreleased`, `unassessed`, verifier (cli) `implemented-unreleased`, `unassessed` | `frozen` (2026-09-23), audit `complete` |
+| Commissioned safety binding (signature suite) | [commissioned-safety-binding/v3.md](commissioned-safety-binding/v3.md) | `draft` | none recorded | `amendable` |
 | Data at rest | [data-at-rest/v1.md](data-at-rest/v1.md) | `draft` | none recorded | `amendable` |
 | Device configuration | [device-configuration/v1.md](device-configuration/v1.md) | `draft` | none recorded | `amendable` |
 | Device policy | [device-policy/v1.md](device-policy/v1.md) | `draft` | consumer (runtime) `shipped` in v0.9.0-beta.2, `unassessed` | `frozen` (2026-05-11), audit `complete` |
