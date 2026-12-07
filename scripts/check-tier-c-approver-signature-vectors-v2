@@ -1,0 +1,1751 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the tier-c-approvers/v2 signature-set corpus against the contracts.
+
+Shares no code with scripts/generate-tier-c-approver-signature-vectors-v2 and
+imports no other script. Every answer is recomputed here, by this script's own
+model of the runtime's approver registry operations, from the text of
+tier-c-approvers/v2.md and v1.md, operator-socket/v4.md and v3.md,
+signature-suite/v1.md and ed25519-key-admission/v1.md. A case's `expected` is
+only compared with the recomputation.
+
+Ed25519 keys are admitted under this script's own implementation of
+ed25519-key-admission/v1 and signatures verified with OpenSSL through
+pyca/cryptography. ML-DSA-65 and ML-DSA-87 (pure, empty context) are verified
+with OpenSSL through pyca/cryptography. Every component signs
+`ori.signature_suite.v1` NUL suite NUL domain NUL canonical(object without
+`signatures`), with Profile 2 canonical JSON implemented here.
+
+Read from the text: the three purposes and their domains, the S1 to S3 and
+revocation policies, the algorithm table, the request bound, the closed code
+list, the small-order table, the measured worst-case sizes, and the sentences
+whose rules this script evaluates with its own predicates, verbatim.
+
+Each case is decided on its named registry, the configured anchors, its step's
+policy (the revocation policy for a revocation) and, for a presented challenge,
+the challenge given, which is taken as pending and unexpired. The runtime's
+device identity and verified site are taken to be the registry's bindings, the
+caller admitted, no other registry operation in flight, no phone ingress
+authenticated, and no `ORI-ENROL-V1` text received.
+
+Held to:
+
+- each case: the recomputed answer equals `expected`, code or result;
+- each refusal: refused at the row its declared reason names (the intent table);
+- the corpus's domains, bound, step policies and revocation policy equal the
+  text's; every key re-derives from its stated seed; every fixture Ed25519 key
+  is admitted except the one small-order key a case uses on purpose;
+- every `size` is its request's UTF-8 length; `largest_accepted_size` is the
+  largest accepted request of each operation, within the bound; the text's
+  measured worst cases equal the corpus's largest requests with every
+  identifier at its longest;
+- coverage: an accepted local seed and enrolment at each of S1, S2 and S3,
+  each suite refusal reached through each purpose where the text makes it
+  reachable, `superseded_signer` and `wrong_authority` for revocation, a
+  possession omitting a candidate member, an ML-DSA `duplicate_value`, and a
+  v1-form object of each kind;
+- the corpus digest this script records.
+
+Not modelled, because a case's context does not carry them: recovery, the
+binding readback, phone ingress and pending phone operations,
+`authorizer_not_preexisting` (no challenge creation time), and a recorded
+revocation document (`revision_conflict` and `replayed`).
+
+    python3 scripts/check-tier-c-approver-signature-vectors-v2
+    python3 scripts/check-tier-c-approver-signature-vectors-v2 --mutations
+
+`--mutations` corrupts the corpus, the text and the model in turn; every mutant
+must be refused by a finding the unmutated corpus does not already produce.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import functools
+import hashlib
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Callable
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.asymmetric.mldsa import (
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
+    MLDSA87PrivateKey,
+    MLDSA87PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "tier-c-approvers" / "signature-set-vectors-v2.json"
+PATHS = {
+    "v2": ROOT / "tier-c-approvers" / "v2.md",
+    "v1": ROOT / "tier-c-approvers" / "v1.md",
+    "os4": ROOT / "operator-socket" / "v4.md",
+    "os3": ROOT / "operator-socket" / "v3.md",
+    "suite": ROOT / "signature-suite" / "v1.md",
+    "admission": ROOT / "ed25519-key-admission" / "v1.md",
+}
+
+CORPUS_SHA256 = "10912215acbd91accd04e0a0e07b12b4fedc946ecf97e45d99224214af715f83"
+NAME = "check-tier-c-approver-signature-vectors-v2"
+MAX_SAFE = 2**53 - 1
+ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+DEVICE_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+E164_RE = re.compile(r"\+[1-9][0-9]{1,14}\Z")
+DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
+B64_RE = re.compile(r"[A-Za-z0-9+/]*={0,2}\Z")
+TARGET_RE = re.compile(r"(credential|approver):([A-Za-z0-9._-]{1,64})\Z")
+OPERATIONS = {
+    "reconcile_tier_c", "evidence_commission", "approver_registry_challenge",
+    "approver_registry_recover", "approver_registry_local_seed", "approver_registry_enrol",
+    "approver_registry_revoke", "approver_registry_binding", "runtime_device_key",
+    "report_key_enrolment_proof",
+}
+SUITE_CODES = ("malformed_signature_set", "unknown_algorithm", "algorithm_not_accepted",
+               "missing_required_component", "unknown_signer", "signature_invalid")
+
+
+class Failure(Exception):
+    pass
+
+
+class Refuse(Exception):
+    def __init__(self, code: str, where: str, detail: object = None) -> None:
+        super().__init__(code)
+        self.code, self.where, self.detail = code, where, detail
+
+
+# --- pinned sentences ------------------------------------------------------------
+
+V2_PINS = (
+    ("| `tier_c_approver_enrol` | The authorizing LAN credential's `signing_keys`, as the registry "
+    "holds them | `ori.tier_c_approver.enrol.v2`, one NUL byte, then the Profile 2 canonical JSON "
+    "of the authorization without `signatures` |"),
+    ("| `tier_c_approver_possession` | The candidate's `signing_keys`, as the challenge holds them | "
+    "`ori.tier_c_approver.possession.v2`, one NUL byte, then the Profile 2 canonical JSON of the "
+    "possession object without `signatures` |"),
+    ("| `tier_c_approver_revoke` | A configured config trust anchor, selected under "
+    "[Revocation](#revocation) | `ori.tier_c_approver.revoke.v2`, one NUL byte, then the Profile 2 "
+    "canonical JSON of the revocation without `signatures` |"),
+    ("**Every member of the candidate signs its possession.** The runtime registers no candidate "
+    "unless its possession set carries a valid component for every key in the candidate's "
+    "`signing_keys`, so no key is registered that its holder has not used."),
+    ("For the possession purpose, the suite's `missing_required_component` step requires the kept "
+    "policy's `required` identifiers together with every identifier of the candidate's "
+    "`signing_keys`."),
+    ("The candidate only adds to what the kept policy requires: it never removes a required "
+    "identifier, and never widens `accepted`."),
+    ("An authorization component is verified against the authorizing credential's key for its "
+    "identifier, and a possession component against the candidate's. A component whose identifier "
+    "has no key in that set is `unknown_signer`, the suite's signer-selection step."),
+    "The revocation purpose's `accepted` and `required` are both `ed25519` alone in this version.",
+    ("A revocation whose set carries an `ml-dsa-65` component is refused `algorithm_not_accepted`, "
+    "at the suite's step 2, so no signer is led to believe that a member counted."),
+    ("The runtime selects the anchor by the `ed25519` member, across the configured anchors, as v1 "
+    "selects by `signing_key`."),
+    ("`signing_keys` must name the selected anchor's whole key set and nothing else, its `ed25519` "
+    "member recognised as the anchor's key by identity, as selection recognises it: a "
+    "`signing_keys` with an `ml-dsa-65` member names a key no anchor holds, and is `unknown_signer`."),
+    ("The authority verdicts, `superseded_signer` and `wrong_authority`, are v1's and are decided "
+    "after the signature, as in v1."),
+    ("A candidate whose ML-DSA member is the ML-DSA member of an active credential is refused as a "
+    "duplicate value. The comparison is of the decoded 1,952 bytes, so two spellings of one key "
+    "are one key."),
+    ("A candidate whose Ed25519 member is active or tombstoned is refused as v1 refuses a duplicate "
+    "or tombstoned value, whatever its ML-DSA member."),
+    ("The Ed25519 member is the 32-byte raw key v1 holds. The ML-DSA-65 member is the 1,952-byte "
+    "encoded ML-DSA-65 public key."),
+    "`tier_c_approver_enrol` and `tier_c_approver_possession` use `ml-dsa-65`.",
+    ("The challenge object of v1's *First setup and recovery* has `v` `2`. A LAN candidate in it "
+    "has exactly `approver_id`, `credential_id`, `channel` (`lan_ed25519`) and `signing_keys`;"),
+    ("The authorization has exactly `v` (`2`), `challenge_id`, `challenge_sha256`, "
+    "`authorizer_credential_id` and `signatures`. The possession object has exactly `v` (`2`), "
+    "`challenge_id`, `challenge_sha256`, `candidate_credential_id` and `signatures`."),
+    ("The revocation of v1's *External revocation only* has exactly `v` (`2`), `device_id`, "
+    "`site_id`, `identity_epoch`, `revision`, `targets`, `signing_keys` and `signatures`."),
+    ("A v1-form authorization, possession object or revocation is refused on its form, as "
+    "[operator-socket/v4](../operator-socket/v4.md#value-forms) states: `invalid_arguments` for an "
+    "authorization or a possession object, and `malformed` for a revocation."),
+    ("its producer measures that a request of 16,384 bytes, not counting its terminating LF, as "
+    "operator-socket/v3 counts the bound, reaches the registry's verifier intact"),
+)
+OS4_PINS = (
+    ("The closed list of v3's [Codes](v3.md#codes) gains `malformed_signature_set`, "
+    "`unknown_algorithm`, `algorithm_not_accepted` and `missing_required_component`. No code is "
+    "removed."),
+    ("A `v` of `1` is the form of v3, and is `invalid_arguments` in an authorization or possession "
+    "and `malformed` in a revocation."),
+    ("so a `signatures` that is not a well-formed set is `malformed_signature_set`, not "
+    "`invalid_arguments` or `malformed`."),
+    ("Any other member, a missing `ed25519` member, a wrong length or a noncanonical spelling is "
+    "`invalid_arguments` in a candidate and `malformed` in a revocation."),
+    ("`duplicate_value` also refuses a candidate whose `ml-dsa-65` member is the `ml-dsa-65` member "
+    "of an active credential, at each place v3 decides `duplicate_value`."),
+    ("| `signature_invalid` | The candidate's `ed25519` member fails "
+    "[ed25519-key-admission/v1.md](../ed25519-key-admission/v1.md). | | the signature checks | Of "
+    "the possession, against the candidate's `signing_keys`, under the purpose "
+    "`tier_c_approver_possession`. |"),
+    ("| `signature_invalid` | The authorization's `challenge_id` or `challenge_sha256` differs from "
+    "the challenge's. | | the signature checks | Of the authorization, against the authorizing "
+    "credential's `signing_keys`, under the purpose `tier_c_approver_enrol`. |"),
+    ("| the signature checks, before `unknown_signer` | `malformed_signature_set`, "
+    "`unknown_algorithm`, `algorithm_not_accepted` and `missing_required_component`, under the "
+    "purpose `tier_c_approver_revoke`. |"),
+    ("| `unknown_signer` | `signing_keys`' `ed25519` member is recognised as no configured anchor, "
+    "or `signing_keys` is not that anchor's whole key set, its `ed25519` member compared by "
+    "identity."),
+    ("| `unknown_algorithm` | A component breaks the suite's rule 2: it has no colon, or names an "
+    "identifier the suite does not define. |"),
+    ("In the challenge request, the candidate has the members v3's [Challenge](v3.md#challenge) "
+    "gives it, with `signing_keys` in place of `value` for `lan_ed25519`."),
+    ("| `signature_invalid` | The `ed25519` member fails "
+    "[ed25519-key-admission/v1.md](../ed25519-key-admission/v1.md), or a component fails to verify "
+    "under the `signing_keys` member of its identifier, as v3 verifies under `signing_key`. |"),
+    ("`superseded_signer`, `wrong_authority` and every later row are v3's, decided on the anchor "
+    "`signing_keys` selects."),
+    ("`malformed` refuses a `v` other than `2`, a `signing_key` member, and a `signing_keys` "
+    "breaking [Value forms](#value-forms), in place of v3's rules for `signing_key` and `signature`."),
+    ("A `lan_ed25519` candidate's `ed25519` member is the value v3's `duplicate_value` and "
+    "`value_tombstoned` rows compare."),
+)
+OS3_PINS = (
+    "A request is at most 16,384 bytes, not counting its LF.",
+    "1. the bound: `payload_too_large`; 2. the request's form and members: `invalid_arguments`;",
+    ("| `possession_invalid` | The possession's `challenge_id`, `challenge_sha256` or "
+    "`candidate_credential_id` differs from the challenge's. |"),
+    ("| `superseded_signer` | `signing_key` is recognised as the previous provisioning anchor. | | "
+    "`wrong_authority` | `signing_key` is recognised as an anchor of another class. |"),
+    ("| `value_tombstoned` | The candidate's value is tombstoned in this epoch. | | "
+    "`duplicate_value` | The candidate's value is active under a credential. |"),
+    ("A signer's `challenge_sha256` is the lowercase hexadecimal SHA-256 of that object's Profile 2 "
+    "canonical JSON."),
+)
+SUITE_PINS = (
+    "ori.signature_suite.v1 0x00 <suite> 0x00 <message>",
+    ("Rule 2 is reported as `unknown_algorithm` instead: an identifier this version does not define "
+    "is refused before its length is examined."),
+    ("Each rule is checked against every string before the next rule is checked, so a set that "
+    "breaks two rules is always refused for the lower-numbered one, wherever its strings sit."),
+    "Every component present is verified, not only the required ones.",
+    "run with the parameter set its identifier names and the **empty context string**",
+    ("Exactly one key is tried per component, and a verifier never tries another key after a "
+    "failure;"),
+)
+ADMISSION_PINS = (
+    "MUST compare the key's identity: its 32 bytes with bit 255 cleared.",
+    "No key derived from a private seed under RFC 8032, section 5.1.5, is refused by any clause:",
+)
+
+
+# --- contract model ----------------------------------------------------------------
+
+def contract_texts() -> dict[str, str]:
+    return {key: path.read_text() for key, path in PATHS.items()}
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _pins(name: str, text: str, pins: tuple[str, ...]) -> None:
+    flat = _flat(text)
+    for pin in pins:
+        if pin not in flat:
+            raise Failure(f"{name} no longer says, verbatim: {pin!r}")
+
+
+def _ticks(cell: str) -> list[str]:
+    return re.findall(r"`([a-z0-9-]+)`", cell)
+
+
+def _num(text: str) -> int:
+    return int(text.replace(",", ""))
+
+
+def contract_model(texts: dict[str, str] | None = None) -> dict:
+    texts = contract_texts() if texts is None else texts
+    _pins("tier-c-approvers/v2.md", texts["v2"], V2_PINS)
+    _pins("operator-socket/v4.md", texts["os4"], OS4_PINS)
+    _pins("operator-socket/v3.md", texts["os3"], OS3_PINS)
+    _pins("signature-suite/v1.md", texts["suite"], SUITE_PINS)
+    _pins("ed25519-key-admission/v1.md", texts["admission"], ADMISSION_PINS)
+    v2, os3, os4, suite = texts["v2"], texts["os3"], texts["os4"], texts["suite"]
+
+    domains = dict(re.findall(
+        r"^\| `(tier_c_approver_[a-z]+)` \| [^|\n]+ \| `(ori\.[a-z_]+\.[a-z]+\.v\d+)`, one NUL byte",
+        v2, re.MULTILINE))
+    if set(domains) != {"tier_c_approver_enrol", "tier_c_approver_possession",
+                        "tier_c_approver_revoke"}:
+        raise Failure("tier-c-approvers/v2.md: the Purposes table does not name the three purposes")
+
+    algorithms = {}
+    for ident, key_len, sig_len, text_len in re.findall(
+            r"^\| `([a-z0-9-]+)` \| [^|\n]+ \| ([\d,]+) bytes \| ([\d,]+) bytes \| ([\d,]+) characters \|",
+            suite, re.MULTILINE):
+        algorithms[ident] = {"key": _num(key_len), "sig": _num(sig_len), "text": _num(text_len)}
+    if not algorithms:
+        raise Failure("signature-suite/v1.md: no algorithm table")
+
+    steps = {}
+    for step, accepted, required in re.findall(
+            r"^\| (S\d) \| [^|\n]+ \| ([^|\n]+) \| ([^|\n]+) \|$", v2, re.MULTILINE):
+        steps[step] = {"accepted": _ticks(accepted), "required": _ticks(required)}
+    if sorted(steps) != ["S1", "S2", "S3"]:
+        raise Failure("tier-c-approvers/v2.md: the Migration table does not give S1, S2 and S3")
+
+    m = re.search(r"The revocation purpose's `accepted` and `required` are both `([a-z0-9-]+)` "
+                  r"alone in this version\.", _flat(v2))
+    revoke_policy = {"accepted": [m.group(1)], "required": [m.group(1)]}
+
+    m = re.search(r"`tier_c_approver_enrol` and `tier_c_approver_possession` use `([a-z0-9-]+)`",
+                  _flat(v2))
+    lan_mldsa = m.group(1)
+
+    m = re.search(r"A request is at most ([\d,]+) bytes, not counting its LF\.", _flat(os3))
+    bound = _num(m.group(1))
+    m = re.search(r"which \[operator-socket/v4\]\(\.\./operator-socket/v4\.md\) bounds at ([\d,]+) "
+                  r"bytes, as v3 does", _flat(v2))
+    if m is None or _num(m.group(1)) != bound:
+        raise Failure("tier-c-approvers/v2.md and operator-socket/v3.md state different bounds")
+
+    flat3 = _flat(os3)
+    start = flat3.index("The registry operations answer only these `error.code` values; the list is closed:")
+    end = flat3.index("An unexpected runtime fault", start)
+    codes = set(re.findall(r"`([a-z_]+)`", flat3[start:end])) - {"error.code"}
+    m = re.search(r"The closed list of v3's \[Codes\]\(v3\.md#codes\) gains (.+?)\. No code is removed\.",
+                  _flat(os4))
+    codes |= set(re.findall(r"`([a-z_]+)`", m.group(1)))
+
+    small = set(re.findall(r"^\| `([0-9a-f]{64})` \| ", texts["admission"], re.MULTILINE))
+    if len(small) != 5:
+        raise Failure("ed25519-key-admission/v1.md: the small-order table does not hold five rows")
+
+    flat2 = _flat(v2)
+    m_enrol = re.search(r"each signed with both components: ([\d,]+) bytes;", flat2)
+    m_revoke = re.search(r"a revocation request with 32 targets, each at its longest: ([\d,]+) bytes\.",
+                         flat2)
+    measured = {"approver_registry_enrol": _num(m_enrol.group(1)),
+                "approver_registry_revoke": _num(m_revoke.group(1))}
+
+    return {
+        "domains": domains,
+        "algorithms": algorithms,
+        "registry_order": list(algorithms),
+        "steps": steps,
+        "revoke_policy": revoke_policy,
+        "lan_mldsa": lan_mldsa,
+        "bound": bound,
+        "codes": codes,
+        "small_order": small,
+        "measured": measured,
+        "suite_prefix": b"ori.signature_suite.v1",
+        "mldsa_context": b"",
+        "identity_mask": 0x7F,
+        "candidate_members_required": True,
+        "mldsa_duplicate": True,
+        "admission": True,
+        "revoke_uses_step_policy": False,
+        "pin": CORPUS_SHA256,
+        # The order of refusal. operator-socket/v3 *Order of refusal*, *Challenges presented*,
+        # *Local seed*, *Enrol* and *Revoke*, with v4's replacements; signature-suite/v1
+        # *Verification* for the suite's own order.
+        "suite_order": ["well_formed", "not_accepted", "missing", "signer", "verify"],
+        "presented_order": ["binding", "challenge_unavailable", "candidate_changed"],
+        "seed_order": ["registry_unavailable", "challenge_stale", "active_authorizer_exists",
+                       "possession_invalid", "candidate_admission", "possession_set",
+                       "approver_revoked", "credential_reused", "value_tombstoned"],
+        "enrol_order": ["registry_unavailable", "challenge_stale", "authorizer_unavailable",
+                        "authorization_binding", "authorization_set", "authorizer_not_approver",
+                        "possession_invalid", "candidate_admission", "possession_set",
+                        "approver_revoked", "credential_reused", "value_tombstoned",
+                        "duplicate_value", "phone_pending_for_value"],
+        "revoke_order": ["anchor_unavailable", "malformed", "revoke_set_early", "unknown_signer",
+                         "revoke_signature", "superseded_signer", "wrong_authority",
+                         "registry_unavailable", "binding", "binding_mismatch",
+                         "revision_regressed", "revision_conflict", "unknown_target"],
+        "challenge_order": ["lan_key_required", "binding", "recovery_not_available",
+                            "registry_unavailable", "channel_unauthenticated",
+                            "active_authorizer_exists", "approver_revoked", "approver_unknown",
+                            "value_tombstoned", "duplicate_value", "phone_pending_for_value"],
+    }
+
+
+# --- primitives ----------------------------------------------------------------------
+
+def canonical(value: object) -> bytes:
+    """Profile 2 canonical JSON: sorted keys, compact separators, UTF-8, unescaped."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def b64(text: object, length: int | None = None) -> bytes | None:
+    """Canonical padded RFC 4648 Base64 of exactly `length` bytes, or None."""
+    if not isinstance(text, str) or len(text) % 4 or not B64_RE.match(text):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if base64.b64encode(raw).decode() != text:
+        return None
+    if length is not None and len(raw) != length:
+        return None
+    return raw
+
+
+def is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# Edwards25519, from RFC 8032 section 5.1, written for ed25519-key-admission/v1.
+P = 2**255 - 19
+D = (-121665 * pow(121666, P - 2, P)) % P
+L = 2**252 + 27742317777372353535851937790883648493
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+
+def _add(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
+    (x1, y1), (x2, y2) = a, b
+    t = D * x1 * x2 * y1 * y2 % P
+    x3 = (x1 * y2 + y1 * x2) * pow(1 + t, P - 2, P) % P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, P - 2, P) % P
+    return x3, y3
+
+
+def _mul(k: int, a: tuple[int, int]) -> tuple[int, int]:
+    result = (0, 1)
+    while k:
+        if k & 1:
+            result = _add(result, a)
+        a = _add(a, a)
+        k >>= 1
+    return result
+
+
+@functools.cache
+def admission(key: bytes) -> str | None:
+    """The first ed25519-key-admission/v1 clause that refuses `key`, or None."""
+    n = int.from_bytes(key, "little")
+    sign, y = n >> 255, n & ((1 << 255) - 1)
+    if y >= P:
+        return "non_canonical"
+    u, v = (y * y - 1) % P, (D * y * y + 1) % P
+    x2 = u * pow(v, P - 2, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if x * x % P != x2:
+        x = x * SQRT_M1 % P
+    if x * x % P != x2:
+        return "off_curve"
+    if x == 0 and sign:
+        return "invalid_sign"
+    if x % 2 != sign:
+        x = P - x
+    if y.to_bytes(32, "little").hex() in SMALL_ORDER_CACHE:
+        return "small_order"
+    if _mul(L, (x, y)) != (0, 1):
+        return "mixed_order"
+    return None
+
+
+SMALL_ORDER_CACHE: set[str] = set()
+
+
+def identity(key: bytes, mask: int = 0x7F) -> bytes:
+    """ed25519-key-admission/v1 *Recognising a key*: the 32 bytes with bit 255 cleared."""
+    return key[:31] + bytes([key[31] & mask])
+
+
+@functools.cache
+def verify(alg: str, public: bytes, signature: bytes, data: bytes, context: bytes) -> bool:
+    try:
+        if alg == "ed25519":
+            if admission(public) is not None:
+                return False
+            Ed25519PublicKey.from_public_bytes(public).verify(signature, data)
+        elif alg == "ml-dsa-65":
+            MLDSA65PublicKey.from_public_bytes(public).verify(signature, data, context)
+        elif alg == "ml-dsa-87":
+            MLDSA87PublicKey.from_public_bytes(public).verify(signature, data, context)
+        else:
+            return False
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+@functools.cache
+def derive(label: str) -> bytes:
+    seed = hashlib.sha256(b"ori.tier_c_approvers.v2.vectors\x00" + label.encode()).digest()
+    ident = label.split("/", 1)[1]
+    if ident == "ed25519":
+        return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw)
+    if ident == "ml-dsa-65":
+        return MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    if ident == "ml-dsa-87":
+        return MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    raise Failure(f"no derivation for {label}")
+
+
+# --- request parsing -------------------------------------------------------------------
+
+class _Obj(dict):
+    dup = False
+
+
+def _hook(pairs: list) -> _Obj:
+    obj = _Obj()
+    for key, value in pairs:
+        if key in obj:
+            obj.dup = True
+        obj[key] = value
+    return obj
+
+
+def _depth(value: object) -> int:
+    if isinstance(value, dict):
+        return 1 + max((_depth(v) for v in value.values()), default=0)
+    if isinstance(value, list):
+        return 1 + max((_depth(v) for v in value), default=0)
+    return 0
+
+
+def _utf8(value: object) -> bool:
+    try:
+        if isinstance(value, str):
+            value.encode("utf-8")
+        elif isinstance(value, dict):
+            return all(_utf8(k) and _utf8(v) for k, v in value.items())
+        elif isinstance(value, list):
+            return all(_utf8(v) for v in value)
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
+def _dups_outside_document(value: object, in_document: bool = False) -> bool:
+    if isinstance(value, dict):
+        if getattr(value, "dup", False) and not in_document:
+            return True
+        return any(_dups_outside_document(v, in_document) for v in value.values())
+    if isinstance(value, list):
+        return any(_dups_outside_document(v, in_document) for v in value)
+    return False
+
+
+def _dups_inside(value: object) -> bool:
+    if isinstance(value, dict):
+        return getattr(value, "dup", False) or any(_dups_inside(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_dups_inside(v) for v in value)
+    return False
+
+
+def _bad_constant(name: str) -> None:
+    raise ValueError(name)
+
+
+def parse_request(raw: bytes) -> dict:
+    """operator-socket/v3 *Requests on the socket*, steps 1 and 2 up to the operation."""
+    if len(raw) > MODEL_BOUND[0]:
+        raise Refuse("payload_too_large", "bound")
+    text = raw.split(b"\n", 1)[0]
+    try:
+        request = json.loads(text.decode("utf-8"), object_pairs_hook=_hook,
+                             parse_constant=_bad_constant)
+    except (ValueError, UnicodeDecodeError):
+        raise Refuse("invalid_arguments", "parse")
+    if not _utf8(request) or _depth(request) > 32 or not isinstance(request, dict):
+        raise Refuse("invalid_arguments", "parse")
+    if getattr(request, "dup", False):
+        raise Refuse("invalid_arguments", "duplicate member")
+    for key, value in request.items():
+        if key == "document":
+            continue
+        if _dups_outside_document(value):
+            raise Refuse("invalid_arguments", "duplicate member")
+    if not isinstance(request.get("operation"), str) or request["operation"] not in OPERATIONS:
+        raise Refuse("invalid_arguments", "operation")
+    return request
+
+
+MODEL_BOUND = [16384]
+
+
+# --- value forms (operator-socket/v3 *Value forms*, v4 *Value forms*) --------------------
+
+def signing_keys_ok(value: object, model: dict) -> bool:
+    if not isinstance(value, dict) or "ed25519" not in value:
+        return False
+    if set(value) - {"ed25519", model["lan_mldsa"]}:
+        return False
+    return all(b64(v, model["algorithms"][k]["key"]) is not None for k, v in value.items())
+
+
+def candidate_ok(value: object, model: dict, members: tuple[str, ...]) -> bool:
+    """A candidate: `members` (its ID members) plus `channel` and the channel's value member."""
+    if not isinstance(value, dict) or value.get("channel") not in ("sms", "whatsapp", "lan_ed25519"):
+        return False
+    lan = value["channel"] == "lan_ed25519"
+    if set(value) != set(members) | {"channel", "signing_keys" if lan else "value"}:
+        return False
+    for member in members:
+        if member == "approver_id" and value[member] is None and "credential_id" not in members:
+            continue
+        if not isinstance(value[member], str) or not ID_RE.match(value[member]):
+            return False
+    if lan:
+        return signing_keys_ok(value["signing_keys"], model)
+    return isinstance(value["value"], str) and bool(E164_RE.match(value["value"]))
+
+
+def signed_object_ok(value: object, id_member: str) -> bool:
+    """An authorization or possession of v4 *Value forms*; `signatures` judged later."""
+    if not isinstance(value, dict):
+        return False
+    if set(value) != {"v", "challenge_id", "challenge_sha256", id_member, "signatures"}:
+        return False
+    if not is_int(value["v"]) or value["v"] != 2:
+        return False
+    if b64(value["challenge_id"], 16) is None:
+        return False
+    if not isinstance(value["challenge_sha256"], str) or not DIGEST_RE.match(value["challenge_sha256"]):
+        return False
+    return isinstance(value[id_member], str) and bool(ID_RE.match(value[id_member]))
+
+
+def request_form(request: dict, model: dict) -> None:
+    op = request["operation"]
+    full = ("approver_id", "credential_id")
+    if op == "approver_registry_challenge":
+        if set(request) != {"operation", "challenge_operation", "candidate"}:
+            raise Refuse("invalid_arguments", "members")
+        kind, cand = request["challenge_operation"], request["candidate"]
+        if kind == "recover":
+            ok = cand is None
+        elif kind == "local_seed":
+            ok = candidate_ok(cand, model, ())
+        elif kind == "enrol":
+            ok = candidate_ok(cand, model, ("approver_id",))
+        else:
+            ok = False
+        if not ok:
+            raise Refuse("invalid_arguments", "candidate")
+    elif op == "approver_registry_local_seed":
+        if set(request) != {"operation", "challenge_id", "candidate", "possession"}:
+            raise Refuse("invalid_arguments", "members")
+        if b64(request["challenge_id"], 16) is None:
+            raise Refuse("invalid_arguments", "challenge_id")
+        if not candidate_ok(request["candidate"], model, full):
+            raise Refuse("invalid_arguments", "candidate")
+        if not signed_object_ok(request["possession"], "candidate_credential_id"):
+            raise Refuse("invalid_arguments", "possession")
+    elif op == "approver_registry_enrol":
+        if set(request) != {"operation", "challenge_id", "candidate", "authorization", "possession"}:
+            raise Refuse("invalid_arguments", "members")
+        if b64(request["challenge_id"], 16) is None:
+            raise Refuse("invalid_arguments", "challenge_id")
+        if not candidate_ok(request["candidate"], model, full):
+            raise Refuse("invalid_arguments", "candidate")
+        auth = request["authorization"]
+        if auth is not None and not signed_object_ok(auth, "authorizer_credential_id"):
+            raise Refuse("invalid_arguments", "authorization")
+        lan = request["candidate"]["channel"] == "lan_ed25519"
+        poss = request["possession"]
+        if lan and not signed_object_ok(poss, "candidate_credential_id"):
+            raise Refuse("invalid_arguments", "possession")
+        if not lan and poss is not None:
+            raise Refuse("invalid_arguments", "possession")
+    elif op == "approver_registry_revoke":
+        if set(request) != {"operation", "document"}:
+            raise Refuse("invalid_arguments", "members")
+    else:
+        raise Failure(f"operation {op} is not modelled")
+
+
+def revocation_form(document: object, model: dict) -> bool:
+    """tier-c-approvers/v2 *Revocation* and operator-socket/v3 and v4 *Revoke* `malformed`."""
+    if not isinstance(document, dict) or _dups_inside(document):
+        return False
+    if set(document) != {"v", "device_id", "site_id", "identity_epoch", "revision", "targets",
+                         "signing_keys", "signatures"}:
+        return False
+    if not is_int(document["v"]) or document["v"] != 2:
+        return False
+    if not isinstance(document["device_id"], str) or not DEVICE_RE.match(document["device_id"]):
+        return False
+    if not isinstance(document["site_id"], str) or not ID_RE.match(document["site_id"]):
+        return False
+    if b64(document["identity_epoch"], 16) is None:
+        return False
+    rev = document["revision"]
+    if not is_int(rev) or not 1 <= rev <= MAX_SAFE:
+        return False
+    targets = document["targets"]
+    if (not isinstance(targets, list) or not 1 <= len(targets) <= 32
+            or not all(isinstance(t, str) and TARGET_RE.match(t) for t in targets)
+            or targets != sorted(targets) or len(set(targets)) != len(targets)):
+        return False
+    return signing_keys_ok(document["signing_keys"], model)
+
+
+# --- signature-suite/v1 *Verification* -------------------------------------------------
+
+def suite_check(sigs: object, policy: dict, extra: list[str], keys: dict, domain: str,
+                obj: dict, purpose: str, model: dict) -> None:
+    algs, order = model["algorithms"], model["registry_order"]
+    where = f"suite:{purpose}"
+
+    def well_formed() -> None:
+        if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+            raise Refuse("malformed_signature_set", where, "rule 1")
+        for s in sigs:
+            if ":" not in s or s.split(":", 1)[0] not in algs:
+                raise Refuse("unknown_algorithm", where, "rule 2")
+        for s in sigs:
+            if b64(s.split(":", 1)[1]) is None:
+                raise Refuse("malformed_signature_set", where, "rule 3")
+        for s in sigs:
+            ident, text = s.split(":", 1)
+            if len(b64(text)) != algs[ident]["sig"]:
+                raise Refuse("malformed_signature_set", where, "rule 4")
+        idents = [s.split(":", 1)[0] for s in sigs]
+        if len(set(idents)) != len(idents):
+            raise Refuse("malformed_signature_set", where, "rule 5")
+        if idents != sorted(idents, key=order.index):
+            raise Refuse("malformed_signature_set", where, "rule 6")
+
+    def idents() -> list[str]:
+        return [s.split(":", 1)[0] for s in sigs]
+
+    def not_accepted() -> None:
+        if any(i not in policy["accepted"] for i in idents()):
+            raise Refuse("algorithm_not_accepted", where)
+
+    def missing() -> None:
+        present = set(idents())
+        if any(r not in present for r in policy["required"]):
+            raise Refuse("missing_required_component", where, "policy")
+        if any(r not in present for r in extra):
+            raise Refuse("missing_required_component", where, "candidate_member")
+
+    def signer() -> None:
+        for i in idents():
+            if i not in keys:
+                raise Refuse("unknown_signer", where)
+
+    def verify_all() -> None:
+        suite = ",".join(idents()).encode()
+        message = domain.encode() + b"\x00" + canonical({k: v for k, v in obj.items()
+                                                         if k != "signatures"})
+        data = model["suite_prefix"] + b"\x00" + suite + b"\x00" + message
+        failed = []
+        for s in sigs:
+            ident, text = s.split(":", 1)
+            public = base64.b64decode(keys[ident])
+            if not verify(ident, public, base64.b64decode(text), data, model["mldsa_context"]):
+                failed.append(ident)
+        if failed:
+            raise Refuse("signature_invalid", where, failed)
+
+    steps = {"well_formed": well_formed, "not_accepted": not_accepted, "missing": missing,
+             "signer": signer, "verify": verify_all}
+    for name in model["suite_order"]:
+        steps[name]()
+
+
+# --- the decision ----------------------------------------------------------------------
+
+def _ident(key_b64: str, model: dict) -> bytes:
+    return identity(base64.b64decode(key_b64), model["identity_mask"])
+
+
+def _active(registry: dict) -> list[dict]:
+    return registry["credentials"]
+
+
+def _value_tombstoned(cand: dict, registry: dict, model: dict) -> bool:
+    if cand["channel"] != "lan_ed25519":
+        return cand["value"] in registry["tombstones"].get("phone", [])
+    mine = _ident(cand["signing_keys"]["ed25519"], model)
+    return any(_ident(k, model) == mine for k in registry["tombstones"]["ed25519"])
+
+
+def _duplicate(cand: dict, registry: dict, model: dict) -> str | None:
+    if cand["channel"] != "lan_ed25519":
+        return "phone" if any(c.get("value") == cand["value"] for c in _active(registry)) else None
+    mine = _ident(cand["signing_keys"]["ed25519"], model)
+    for cred in _active(registry):
+        if cred["channel"] == "lan_ed25519" and _ident(cred["signing_keys"]["ed25519"], model) == mine:
+            return "ed25519"
+    if model["mldsa_duplicate"] and model["lan_mldsa"] in cand["signing_keys"]:
+        raw = base64.b64decode(cand["signing_keys"][model["lan_mldsa"]])
+        for cred in _active(registry):
+            other = cred.get("signing_keys", {}).get(model["lan_mldsa"])
+            if other is not None and base64.b64decode(other) == raw:
+                return "ml-dsa"
+    return None
+
+
+def challenge_ok(challenge: object, registry: dict, op: str, model: dict) -> bool:
+    """A challenge the runtime holds: v1 *First setup and recovery* at `v` 2 (v2 *The challenge*)."""
+    if not isinstance(challenge, dict) or set(challenge) != {
+            "v", "challenge_id", "device_id", "site_id", "identity_epoch", "operation",
+            "registry_revision", "candidates"}:
+        return False
+    if challenge["v"] != 2 or not is_int(challenge["v"]) or b64(challenge["challenge_id"], 16) is None:
+        return False
+    if challenge["operation"] != op.removeprefix("approver_registry_"):
+        return True  # candidate_changed decides it
+    cands = challenge["candidates"]
+    if not isinstance(cands, list) or len(cands) != 1:
+        return False
+    return candidate_ok(cands[0], model, ("approver_id", "credential_id"))
+
+
+def decide(case: dict, corpus: dict, model: dict) -> tuple[dict, dict]:
+    trace: dict = {"where": None, "detail": None}
+    try:
+        result = _decide(case, corpus, model, trace)
+    except Refuse as refusal:
+        trace["where"], trace["detail"] = refusal.where, refusal.detail
+        return {"ok": False, "code": refusal.code}, trace
+    trace["where"] = "accepted"
+    return {"ok": True, "result": result}, trace
+
+
+def _decide(case: dict, corpus: dict, model: dict, trace: dict) -> dict:
+    MODEL_BOUND[0] = model["bound"]
+    SMALL_ORDER_CACHE.clear()
+    SMALL_ORDER_CACHE.update(model["small_order"])
+    request = parse_request(case["request"].encode("utf-8"))
+    request_form(request, model)
+    trace["request"] = request
+    op = request["operation"]
+    registry = corpus["registries"][case["registry"]]
+    if op == "approver_registry_revoke":
+        policy = model["revoke_policy"]
+        if model["revoke_uses_step_policy"]:
+            policy = model["steps"][case["step"]]
+        return _revoke(request["document"], registry, corpus["anchors"], policy, model, trace)
+    policy = model["steps"][case["step"]]
+    if op == "approver_registry_challenge":
+        return _challenge(request, registry, model)
+    return _presented(request, case.get("challenge"), registry, policy, model, trace)
+
+
+def _challenge(request: dict, registry: dict, model: dict) -> dict:
+    kind, cand = request["challenge_operation"], request["candidate"]
+    initialized = True  # every corpus registry is initialized and unlocked
+
+    def row(name: str) -> None:
+        if name == "lan_key_required" and kind == "local_seed" and cand["channel"] != "lan_ed25519":
+            raise Refuse("lan_key_required", name)
+        if name == "recovery_not_available" and kind == "recover" and initialized:
+            raise Refuse("recovery_not_available", name)
+        if name == "channel_unauthenticated" and kind == "enrol" and cand["channel"] != "lan_ed25519":
+            raise Refuse("channel_unauthenticated", name)
+        if name == "active_authorizer_exists" and kind == "local_seed" and _active(registry):
+            raise Refuse("active_authorizer_exists", name)
+        if kind != "enrol" and name in ("approver_revoked", "approver_unknown"):
+            return
+        approver = cand.get("approver_id") if cand else None
+        if name == "approver_revoked" and isinstance(approver, str) \
+                and approver in registry["tombstones"]["approver_ids"]:
+            raise Refuse("approver_revoked", name)
+        if name == "approver_unknown" and isinstance(approver, str) \
+                and not any(c["approver_id"] == approver for c in _active(registry)):
+            raise Refuse("approver_unknown", name)
+        if cand is None:
+            return
+        if name == "value_tombstoned" and _value_tombstoned(cand, registry, model):
+            raise Refuse("value_tombstoned", name)
+        if name == "duplicate_value":
+            dup = _duplicate(cand, registry, model)
+            if dup:
+                raise Refuse("duplicate_value", name, dup)
+
+    for name in model["challenge_order"]:
+        row(name)
+    return {"challenge": "minted by the runtime"}
+
+
+def _presented(request: dict, challenge: object, registry: dict, policy: dict, model: dict,
+               trace: dict) -> dict:
+    op = request["operation"]
+    for name in model["presented_order"]:
+        if name == "challenge_unavailable" and (
+                not isinstance(challenge, dict) or challenge.get("challenge_id") != request["challenge_id"]):
+            raise Refuse("challenge_unavailable", name)
+        if name == "candidate_changed":
+            if not challenge_ok(challenge, registry, op, model):
+                raise Failure("the case's challenge is not one the runtime could hold")
+            if challenge["operation"] != op.removeprefix("approver_registry_") \
+                    or challenge["candidates"] != [request["candidate"]]:
+                raise Refuse("candidate_changed", name)
+    digest = hashlib.sha256(canonical(challenge)).hexdigest()
+    trace["challenge_sha256"] = digest
+    cand = challenge["candidates"][0]
+    lan = cand["channel"] == "lan_ed25519"
+    auth, poss = request.get("authorization"), request["possession"]
+    domains = model["domains"]
+    authorizer: dict = {}
+
+    def binding_differs(obj: dict, id_member: str | None) -> bool:
+        return obj["challenge_id"] != challenge["challenge_id"] or obj["challenge_sha256"] != digest \
+            or (id_member is not None and obj[id_member] != cand["credential_id"])
+
+    def row(name: str) -> None:
+        if name == "challenge_stale" and (
+                registry["registry_revision"] != challenge["registry_revision"]
+                or registry["identity_epoch"] != challenge["identity_epoch"]):
+            raise Refuse("challenge_stale", name)
+        if name == "active_authorizer_exists" and _active(registry):
+            raise Refuse("active_authorizer_exists", name)
+        if name == "authorizer_unavailable":
+            if auth is None:
+                raise Refuse("authorizer_unavailable", name, "no ORI-ENROL-V1 text received")
+            found = [c for c in _active(registry) if c["credential_id"] == auth["authorizer_credential_id"]
+                     and c["channel"] == "lan_ed25519"]
+            if not found:
+                raise Refuse("authorizer_unavailable", name)
+            authorizer.update(found[0])
+        if name == "authorization_binding" and binding_differs(auth, None):
+            raise Refuse("signature_invalid", name)
+        if name == "authorization_set":
+            suite_check(auth["signatures"], policy, [], authorizer["signing_keys"],
+                        domains["tier_c_approver_enrol"], auth, "tier_c_approver_enrol", model)
+        if name == "authorizer_not_approver" and any(
+                c["approver_id"] == cand["approver_id"] for c in _active(registry)) \
+                and authorizer["approver_id"] != cand["approver_id"]:
+            raise Refuse("authorizer_not_approver", name)
+        if not lan and name in ("possession_invalid", "candidate_admission", "possession_set"):
+            return
+        if name == "possession_invalid" and binding_differs(poss, "candidate_credential_id"):
+            raise Refuse("possession_invalid", name)
+        if name == "candidate_admission" and model["admission"]:
+            clause = admission(base64.b64decode(cand["signing_keys"]["ed25519"]))
+            if clause is not None:
+                raise Refuse("signature_invalid", name, clause)
+        if name == "possession_set":
+            extra = sorted(cand["signing_keys"]) if model["candidate_members_required"] else []
+            suite_check(poss["signatures"], policy, extra, cand["signing_keys"],
+                        domains["tier_c_approver_possession"], poss, "tier_c_approver_possession",
+                        model)
+        if name == "approver_revoked" and cand["approver_id"] in registry["tombstones"]["approver_ids"]:
+            raise Refuse("approver_revoked", name)
+        if name == "credential_reused" and (
+                cand["credential_id"] in registry["tombstones"]["credential_ids"]
+                or any(c["credential_id"] == cand["credential_id"] for c in _active(registry))):
+            raise Refuse("credential_reused", name)
+        if name == "value_tombstoned" and _value_tombstoned(cand, registry, model):
+            raise Refuse("value_tombstoned", name)
+        if name == "duplicate_value":
+            dup = _duplicate(cand, registry, model)
+            if dup:
+                raise Refuse("duplicate_value", name, dup)
+
+    if op == "approver_registry_local_seed":
+        for name in model["seed_order"]:
+            row(name)
+        return {"status": "seeded", "registry_revision": registry["registry_revision"] + 1}
+    for name in model["enrol_order"]:
+        row(name)
+    if not lan:
+        return {"status": "phone_pending", "registry_revision": registry["registry_revision"]}
+    return {"status": "enrolled", "registry_revision": registry["registry_revision"] + 1}
+
+
+def _revoke(document: object, registry: dict, anchors: dict, policy: dict, model: dict,
+            trace: dict) -> dict:
+    selected: dict = {}
+
+    def anchor_key(name: str) -> bytes:
+        return base64.b64decode(anchors[name]["ed25519"])
+
+    def row(name: str) -> None:
+        if name == "anchor_unavailable":
+            if "current" not in anchors or admission(anchor_key("current")) is not None:
+                raise Refuse("anchor_unavailable", name)
+            ids = [identity(anchor_key(a), model["identity_mask"]) for a in anchors]
+            if len(set(ids)) != len(ids):
+                raise Refuse("anchor_unavailable", name)
+        if name == "malformed" and not revocation_form(document, model):
+            raise Refuse("malformed", name)
+        if name == "revoke_set_early":
+            early = dict(model, suite_order=[s for s in model["suite_order"]
+                                             if s in ("well_formed", "not_accepted", "missing")])
+            suite_check(document["signatures"], policy, [], document["signing_keys"],
+                        model["domains"]["tier_c_approver_revoke"], document,
+                        "tier_c_approver_revoke", early)
+        if name == "unknown_signer":
+            keys = document["signing_keys"]
+            mine = _ident(keys["ed25519"], model)
+            for anchor, held in anchors.items():
+                if identity(anchor_key(anchor), model["identity_mask"]) == mine:
+                    selected["name"], selected["keys"] = anchor, held
+                    break
+            else:
+                raise Refuse("unknown_signer", name, "no anchor")
+            if set(keys) != set(selected["keys"]) or any(
+                    _ident(keys[i], model) != _ident(selected["keys"][i], model) if i == "ed25519"
+                    else keys[i] != selected["keys"][i] for i in keys):
+                raise Refuse("unknown_signer", name, "not the anchor's whole key set")
+            for s in document["signatures"]:
+                if s.split(":", 1)[0] not in keys:
+                    raise Refuse("unknown_signer", name, "component without key")
+        if name == "revoke_signature":
+            if model["admission"] and admission(base64.b64decode(document["signing_keys"]["ed25519"])):
+                raise Refuse("signature_invalid", name, "admission")
+            late = dict(model, suite_order=["verify"])
+            suite_check(document["signatures"], policy, [], document["signing_keys"],
+                        model["domains"]["tier_c_approver_revoke"], document,
+                        "tier_c_approver_revoke", late)
+        if name == "superseded_signer" and selected["name"] == "previous":
+            raise Refuse("superseded_signer", name)
+        if name == "wrong_authority" and selected["name"] not in ("current", "previous"):
+            raise Refuse("wrong_authority", name)
+        if name == "binding_mismatch" and (
+                document["device_id"] != registry["device_id"] or document["site_id"] != registry["site_id"]
+                or document["identity_epoch"] != registry["identity_epoch"]):
+            raise Refuse("binding_mismatch", name)
+        if name == "revision_regressed" and document["revision"] < registry["last_external_revision"]:
+            raise Refuse("revision_regressed", name)
+        if name == "revision_conflict" and document["revision"] == registry["last_external_revision"]:
+            raise Failure("a revision equal to last_external_revision needs the recorded document, "
+                          "which the corpus does not state")
+        if name == "unknown_target":
+            known_cred = {c["credential_id"] for c in _active(registry)} | set(
+                registry["tombstones"]["credential_ids"])
+            known_appr = {c["approver_id"] for c in _active(registry)} | set(
+                registry["tombstones"]["approver_ids"])
+            for target in document["targets"]:
+                kind, ident = target.split(":", 1)
+                if ident not in (known_cred if kind == "credential" else known_appr):
+                    raise Refuse("unknown_target", name)
+
+    for name in model["revoke_order"]:
+        row(name)
+    return {"status": "revoked", "registry_revision": registry["registry_revision"] + 1,
+            "last_external_revision": document["revision"]}
+
+
+# --- intent: each refusal at the row its declared reason names -----------------------
+
+def _component_ok(sig: str, key_b64: str, domain: str, obj: dict, suite: str, model: dict) -> bool:
+    ident, text = sig.split(":", 1)
+    message = domain.encode() + b"\x00" + canonical({k: v for k, v in obj.items() if k != "signatures"})
+    data = model["suite_prefix"] + b"\x00" + suite.encode() + b"\x00" + message
+    return verify(ident, base64.b64decode(key_b64), base64.b64decode(text), data, model["mldsa_context"])
+
+
+def _all_ok(obj: dict, keys: dict, domain: str, model: dict) -> bool:
+    suite = ",".join(s.split(":", 1)[0] for s in obj["signatures"])
+    return all(_component_ok(s, keys[s.split(":", 1)[0]], domain, obj, suite, model)
+               for s in obj["signatures"])
+
+
+def intent(name: str, trace: dict, corpus: dict, model: dict) -> str | None:
+    """None when the case is refused for the reason its name and note declare."""
+    req = trace.get("request") or {}
+    where, detail = trace["where"], trace["detail"]
+    ks, dom = corpus["key_sets"], model["domains"]
+    poss_dom, enrol_dom, rev_dom = (dom["tier_c_approver_possession"], dom["tier_c_approver_enrol"],
+                                    dom["tier_c_approver_revoke"])
+    checks: dict[str, Callable[[], bool]] = {
+        "seed_possession_omits_candidate_member": lambda: detail == "candidate_member",
+        "enrol_possession_omits_candidate_member": lambda: detail == "candidate_member",
+        "seed_s3_ed25519_only_candidate": lambda: detail == "policy",
+        "enrol_s3_carried_over_authorizer": lambda: where == "suite:tier_c_approver_enrol"
+        and detail == "policy",
+        "seed_component_without_candidate_key": lambda: where == "suite:tier_c_approver_possession",
+        "enrol_authorizer_component_without_key": lambda: where == "suite:tier_c_approver_enrol",
+        "seed_set_empty": lambda: detail == "rule 1",
+        "seed_set_not_a_list": lambda: detail == "rule 1",
+        "seed_set_out_of_order": lambda: detail == "rule 6",
+        "seed_set_noncanonical_base64": lambda: detail == "rule 3",
+        "revoke_set_empty": lambda: detail == "rule 1",
+        "seed_not_accepted_before_missing": lambda: where == "suite:tier_c_approver_possession"
+        and not set(req["candidate"]["signing_keys"]) <= {
+            s.split(":", 1)[0] for s in req["possession"]["signatures"]},
+        "seed_bad_mldsa_component": lambda: detail == ["ml-dsa-65"],
+        "seed_bad_ed25519_component": lambda: detail == ["ed25519"],
+        "seed_rogue_signer": lambda: detail == ["ed25519", "ml-dsa-65"]
+        and _all_ok(req["possession"], ks["rogue"], poss_dom, model),
+        "seed_signed_in_enrol_domain": lambda: detail == ["ed25519", "ml-dsa-65"]
+        and _all_ok(req["possession"], req["candidate"]["signing_keys"], enrol_dom, model),
+        "seed_candidate_key_inadmissible": lambda: where == "candidate_admission"
+        and detail == "small_order",
+        "seed_possession_id_mismatch": lambda: where == "possession_invalid"
+        and _all_ok(req["possession"], req["candidate"]["signing_keys"], poss_dom, model),
+        "enrol_authorization_challenge_mismatch": lambda: where == "authorization_binding",
+        "enrol_authorization_bad_mldsa": lambda: where == "suite:tier_c_approver_enrol"
+        and detail == ["ml-dsa-65"],
+        "enrol_authorization_in_possession_domain": lambda: where == "suite:tier_c_approver_enrol"
+        and detail == ["ed25519", "ml-dsa-65"] and _all_ok(req["authorization"], ks["alice"], poss_dom, model),
+        "enrol_possession_bad_ed25519": lambda: where == "suite:tier_c_approver_possession"
+        and detail == ["ed25519"],
+        "enrol_authorization_decided_first": lambda: where == "suite:tier_c_approver_enrol"
+        and _possession_refused(req, trace, model),
+        "challenge_mldsa_key_of_active_credential": lambda: detail == "ml-dsa",
+        "challenge_active_ed25519_with_new_mldsa": lambda: detail == "ed25519",
+        "challenge_negated_active_ed25519": lambda: detail == "ed25519"
+        and req["candidate"]["signing_keys"]["ed25519"] != ks["bob"]["ed25519"],
+        "revoke_names_mldsa_key": lambda: detail == "not the anchor's whole key set",
+        "revoke_unknown_anchor": lambda: detail == "no anchor",
+        "revoke_not_accepted_before_signer": lambda: where == "suite:tier_c_approver_revoke" and not any(
+            _ident(a["ed25519"], model) == _ident(req["document"]["signing_keys"]["ed25519"], model)
+            for a in corpus["anchors"].values()),
+        "revoke_bad_signature": lambda: detail == ["ed25519"],
+        "revoke_negated_anchor_key": lambda: detail == ["ed25519"]
+        and req["document"]["signing_keys"]["ed25519"] != corpus["anchors"]["current"]["ed25519"]
+        and _all_ok(req["document"], corpus["anchors"]["current"], rev_dom, model),
+        "revoke_mldsa_component": lambda: where == "suite:tier_c_approver_revoke",
+        "enrol_authorization_set_empty": lambda: where == "suite:tier_c_approver_enrol"
+        and detail == "rule 1",
+        "enrol_authorization_unknown_algorithm": lambda: where == "suite:tier_c_approver_enrol"
+        and detail == "rule 2",
+        "revoke_unknown_algorithm": lambda: where == "suite:tier_c_approver_revoke" and detail == "rule 2",
+        "revoke_previous_anchor_bad_signature": lambda: detail == ["ed25519"] and _ident(
+            req["document"]["signing_keys"]["ed25519"], model) == _ident(
+            corpus["anchors"]["previous"]["ed25519"], model),
+        "enrol_missing_before_signer": lambda: where == "suite:tier_c_approver_enrol"
+        and detail == "policy" and any(s.split(":", 1)[0] not in _authorizer_keys(req, corpus)
+                                       for s in req["authorization"]["signatures"]),
+        "seed_possession_invalid_before_admission": lambda: where == "possession_invalid"
+        and admission(base64.b64decode(req["candidate"]["signing_keys"]["ed25519"])) is not None,
+        "challenge_tombstoned_before_duplicate": lambda: where == "value_tombstoned"
+        and _duplicate(req["candidate"], corpus["registries"]["populated"], model) is not None,
+    }
+    if name not in checks:
+        return None
+    try:
+        return None if checks[name]() else f"refused at {where} ({detail}), not for its declared reason"
+    except (KeyError, TypeError, IndexError, ValueError) as error:
+        return f"intent check failed: {error!r}"
+
+
+def _authorizer_keys(req: dict, corpus: dict) -> dict:
+    for reg in corpus["registries"].values():
+        for cred in reg["credentials"]:
+            if cred["credential_id"] == req["authorization"]["authorizer_credential_id"]:
+                return cred["signing_keys"]
+    return {}
+
+
+def _possession_refused(req: dict, trace: dict, model: dict) -> bool:
+    cand = req["candidate"]
+    try:
+        suite_check(req["possession"]["signatures"], {"accepted": ["ed25519", model["lan_mldsa"]],
+                                                       "required": []},
+                    sorted(cand["signing_keys"]), cand["signing_keys"],
+                    model["domains"]["tier_c_approver_possession"], req["possession"],
+                    "tier_c_approver_possession", model)
+    except Refuse:
+        return True
+    return False
+
+
+# --- the corpus against the text ------------------------------------------------------
+
+def _ed_keys(corpus: dict) -> list[tuple[str, str]]:
+    """Every Ed25519 key the corpus holds, with where it sits."""
+    found = []
+    for name, ks in corpus["key_sets"].items():
+        found.append((f"key_sets.{name}", ks["ed25519"]))
+    for name, reg in corpus["registries"].items():
+        for cred in reg["credentials"]:
+            if "signing_keys" in cred:
+                found.append((f"registries.{name}.{cred['credential_id']}", cred["signing_keys"]["ed25519"]))
+        for key in reg["tombstones"]["ed25519"]:
+            found.append((f"registries.{name}.tombstones", key))
+    for name, anchor in corpus["anchors"].items():
+        found.append((f"anchors.{name}", anchor["ed25519"]))
+    for case in corpus["cases"]:
+        try:
+            req = json.loads(case["request"])
+        except ValueError:
+            continue
+        holders = [req.get("candidate"), (req.get("document") or {})]
+        for holder in holders:
+            if isinstance(holder, dict) and isinstance(holder.get("signing_keys"), dict) \
+                    and isinstance(holder["signing_keys"].get("ed25519"), str):
+                found.append((f"cases.{case['name']}", holder["signing_keys"]["ed25519"]))
+    return found
+
+
+def check(corpus: dict, model: dict) -> list[str]:
+    findings: list[str] = []
+
+    def fail(text: str) -> None:
+        findings.append(text)
+
+    # domains, policies, bound
+    if corpus.get("domains") != model["domains"]:
+        fail(f"domains {corpus.get('domains')} differ from tier-c-approvers/v2.md's {model['domains']}")
+    if corpus.get("bound") != model["bound"]:
+        fail(f"bound {corpus.get('bound')} differs from operator-socket/v3.md's {model['bound']}")
+    steps = corpus.get("steps", {})
+    if set(steps) != set(model["steps"]):
+        fail("steps are not exactly S1, S2 and S3")
+    previous_generation = -1
+    for step in sorted(model["steps"]):
+        got = steps.get(step, {})
+        want = model["steps"][step]
+        if got.get("accepted") != want["accepted"] or got.get("required") != want["required"]:
+            fail(f"step {step} policy {got} differs from the Migration table's {want}")
+        gen = got.get("generation")
+        if not is_int(gen) or gen <= previous_generation:
+            fail(f"step {step} generation {gen} does not move forward")
+        else:
+            previous_generation = gen
+    rp = corpus.get("revoke_policy", {})
+    if rp.get("accepted") != model["revoke_policy"]["accepted"] \
+            or rp.get("required") != model["revoke_policy"]["required"] or not is_int(rp.get("generation")):
+        fail(f"revoke_policy {rp} differs from the text's Ed25519 alone")
+
+    # keys re-derive from their seeds
+    for set_name, ks in corpus["key_sets"].items():
+        for ident, key in ks.items():
+            if ident not in model["algorithms"]:
+                fail(f"key_sets.{set_name} holds unknown identifier {ident}")
+                continue
+            if b64(key, model["algorithms"][ident]["key"]) is None:
+                fail(f"key_sets.{set_name}.{ident} is not canonical Base64 of its length")
+                continue
+            if base64.b64decode(key) != derive(f"{set_name}/{ident}"):
+                fail(f"key_sets.{set_name}.{ident} does not derive from its seed label")
+    held = {(i, k) for ks in corpus["key_sets"].values() for i, k in ks.items()}
+    for reg_name, reg in corpus["registries"].items():
+        for cred in reg["credentials"]:
+            for ident, key in cred.get("signing_keys", {}).items():
+                if (ident, key) not in held:
+                    fail(f"registries.{reg_name} {cred['credential_id']} {ident} key is no key set's")
+        for key in reg["tombstones"]["ed25519"]:
+            if ("ed25519", key) not in held:
+                fail(f"registries.{reg_name} tombstone {key} is no key set's")
+    for name, anchor in corpus["anchors"].items():
+        for ident, key in anchor.items():
+            if (ident, key) not in held:
+                fail(f"anchors.{name} {ident} key is no key set's")
+
+    # Ed25519 admission: every fixture key, except one small-order key used on purpose
+    SMALL_ORDER_CACHE.clear()
+    SMALL_ORDER_CACHE.update(model["small_order"])
+    refused = []
+    for where, key in _ed_keys(corpus):
+        raw = b64(key, 32)
+        if raw is None:
+            continue
+        clause = admission(raw)
+        if clause is not None:
+            refused.append((where, clause))
+    deliberate = [("cases.seed_candidate_key_inadmissible", "small_order"),
+                  ("cases.seed_possession_invalid_before_admission", "small_order")]
+    if refused != deliberate:
+        fail(f"Ed25519 keys refused by admission: {refused}; only the deliberate small-order key, "
+             f"in the two cases that use it, may be")
+
+    # cases
+    names = [c["name"] for c in corpus["cases"]]
+    if len(set(names)) != len(names):
+        fail("case names repeat")
+    largest: dict[str, int] = {}
+    reached: set[tuple[str, str]] = set()
+    accepted_steps: dict[str, set[str]] = {}
+    flags: set[str] = set()
+    for case in corpus["cases"]:
+        name = case["name"]
+        raw = case["request"].encode("utf-8")
+        if case.get("size") != len(raw):
+            fail(f"{name}: size {case.get('size')} is not its request's {len(raw)} bytes")
+        try:
+            answer, trace = decide(case, corpus, model)
+        except Failure as failure:
+            fail(f"{name}: {failure}")
+            continue
+        except (KeyError, TypeError, IndexError, ValueError, AttributeError) as error:
+            fail(f"{name}: undecidable: {error!r}")
+            continue
+        expected = case.get("expected")
+        if expected != answer:
+            fail(f"{name}: expected {expected}, the text decides {answer} "
+                 f"(at {trace['where']}, {trace['detail']})")
+        if not answer["ok"] and answer["code"] not in model["codes"]:
+            fail(f"{name}: {answer['code']} is not in the closed code list")
+        if isinstance(expected, dict) and not expected.get("ok", True) \
+                and expected.get("code") not in model["codes"]:
+            fail(f"{name}: expected code {expected.get('code')} is not in the closed code list")
+        problem = intent(name, trace, corpus, model)
+        if problem:
+            fail(f"{name}: {problem}")
+        op = (trace.get("request") or {}).get("operation")
+        if answer["ok"] and op in ("approver_registry_local_seed", "approver_registry_enrol",
+                                   "approver_registry_revoke"):
+            largest[op] = max(largest.get(op, 0), len(raw))
+            accepted_steps.setdefault(op, set()).add(case["step"])
+            req = trace["request"]
+            if op == "approver_registry_enrol":
+                keys = next(c for c in corpus["registries"][case["registry"]]["credentials"]
+                            if c["credential_id"] == req["authorization"]["authorizer_credential_id"])
+                if len(req["candidate"]["signing_keys"]) == 2 and len(keys["signing_keys"]) == 1:
+                    flags.add("dual candidate by carried-over authorizer")
+        if not answer["ok"]:
+            where = trace["where"] or ""
+            if where.startswith("suite:"):
+                reached.add((where[6:], answer["code"]))
+            elif op == "approver_registry_revoke" and answer["code"] in (
+                    "unknown_signer", "signature_invalid", "superseded_signer", "wrong_authority"):
+                reached.add(("tier_c_approver_revoke", answer["code"]))
+            if trace["detail"] == "candidate_member":
+                flags.add("possession omits a candidate member")
+            if answer["code"] == "duplicate_value" and trace["detail"] == "ml-dsa":
+                flags.add("ML-DSA duplicate_value")
+            if answer["code"] == "algorithm_not_accepted" and where == "suite:tier_c_approver_revoke" \
+                    and any(s.startswith("ml-dsa-65:") for s in trace["request"]["document"]["signatures"]):
+                flags.add("revocation with an ml-dsa-65 component")
+            if answer["code"] == "unknown_signer" and trace["detail"] == "not the anchor's whole key set" \
+                    and "ml-dsa-65" in trace["request"]["document"]["signing_keys"]:
+                flags.add("revocation naming an ml-dsa-65 key")
+            req = trace.get("request") or json.loads(case["request"])
+            for kind, obj, code in (
+                    ("possession", req.get("possession"), "invalid_arguments"),
+                    ("authorization", req.get("authorization"), "invalid_arguments"),
+                    ("revocation", req.get("document"), "malformed")):
+                if isinstance(obj, dict) and obj.get("v") == 1 and "signature" in obj \
+                        and "signatures" not in obj and answer["code"] == code:
+                    flags.add(f"v1-form {kind}")
+
+    # sizes
+    want_ops = {"approver_registry_local_seed", "approver_registry_enrol", "approver_registry_revoke"}
+    las = corpus.get("largest_accepted_size", {})
+    if set(las) != want_ops:
+        fail(f"largest_accepted_size names {sorted(las)}, not the three operations")
+    for op in sorted(want_ops):
+        if las.get(op) != largest.get(op):
+            fail(f"largest_accepted_size for {op} is {las.get(op)}, the corpus measures {largest.get(op)}")
+        if largest.get(op, 0) > model["bound"]:
+            fail(f"the largest accepted {op} exceeds the bound")
+    for problem in worst_cases(corpus, model):
+        fail(problem)
+
+    # coverage
+    for op in ("approver_registry_local_seed", "approver_registry_enrol"):
+        for step in sorted(model["steps"]):
+            if step not in accepted_steps.get(op, set()):
+                fail(f"coverage: no accepted {op} at {step}")
+    if "approver_registry_revoke" not in accepted_steps:
+        fail("coverage: no accepted revocation")
+    for purpose, codes in reachable(model).items():
+        for code in codes:
+            if (purpose, code) not in reached:
+                fail(f"coverage: {code} is reachable through {purpose} and no case reaches it")
+    for flag in ("possession omits a candidate member", "ML-DSA duplicate_value",
+                 "v1-form possession", "v1-form authorization", "v1-form revocation",
+                 "revocation with an ml-dsa-65 component", "revocation naming an ml-dsa-65 key",
+                 "dual candidate by carried-over authorizer"):
+        if flag not in flags:
+            fail(f"coverage: no case for {flag}")
+    return findings
+
+
+def reachable(model: dict) -> dict[str, list[str]]:
+    """The suite refusals each purpose's text makes reachable."""
+    defined = set(model["algorithms"])
+    out: dict[str, list[str]] = {}
+    policies = {"tier_c_approver_enrol": list(model["steps"].values()),
+                "tier_c_approver_possession": list(model["steps"].values()),
+                "tier_c_approver_revoke": [model["revoke_policy"]]}
+    for purpose, pols in policies.items():
+        codes = ["malformed_signature_set", "unknown_algorithm"]
+        if any(defined - set(p["accepted"]) for p in pols):
+            codes.append("algorithm_not_accepted")
+        if any(len(p["accepted"]) >= 2 for p in pols):
+            codes.append("missing_required_component")
+        # A key set holds `ed25519` and optionally the LAN ML-DSA key, so an accepted
+        # identifier can lack a key; a revocation's unknown_signer is its anchor row.
+        codes += ["unknown_signer", "signature_invalid"]
+        if purpose == "tier_c_approver_revoke":
+            codes += ["superseded_signer", "wrong_authority"]
+        out[purpose] = codes
+    return out
+
+
+def worst_cases(corpus: dict, model: dict) -> list[str]:
+    """tier-c-approvers/v2 *Size*: the measured worst cases, from the corpus's largest requests."""
+    problems = []
+    accepted = [c for c in corpus["cases"] if isinstance(c.get("expected"), dict) and c["expected"].get("ok")]
+    enrol = [c for c in accepted if '"approver_registry_enrol"' in c["request"]]
+    revoke = [c for c in accepted if '"approver_registry_revoke"' in c["request"]]
+    if enrol:
+        req = json.loads(max(enrol, key=lambda c: len(c["request"].encode()))["request"])
+        if len(req["candidate"]["signing_keys"]) == 2 and all(
+                len(o["signatures"]) == 2 for o in (req["authorization"], req["possession"])):
+            req["candidate"]["approver_id"] = "a" * 64
+            req["candidate"]["credential_id"] = "c" * 64
+            req["possession"]["candidate_credential_id"] = "c" * 64
+            req["authorization"]["authorizer_credential_id"] = "z" * 64
+            size = len(canonical_request(req))
+            if size != model["measured"]["approver_registry_enrol"]:
+                problems.append(
+                    f"size: tier-c-approvers/v2.md states a worst-case enrolment of "
+                    f"{model['measured']['approver_registry_enrol']} bytes; the largest accepted "
+                    f"enrolment with every identifier at 64 characters measures {size}")
+            if size > model["bound"]:
+                problems.append("size: the worst-case enrolment exceeds the bound")
+    if revoke:
+        req = json.loads(revoke[0]["request"])
+        doc = req["document"]
+        doc["device_id"], doc["site_id"], doc["revision"] = "d" * 128, "s" * 64, MAX_SAFE
+        doc["targets"] = sorted(f"credential:{i:064d}" for i in range(32))
+        doc["signing_keys"][model["lan_mldsa"]] = "A" * len(
+            base64.b64encode(bytes(model["algorithms"][model["lan_mldsa"]]["key"])))
+        doc["signatures"] = sorted(set(doc["signatures"]) | {
+            model["lan_mldsa"] + ":" + "A" * (model["algorithms"][model["lan_mldsa"]]["text"]
+                                              - len(model["lan_mldsa"]) - 1)})
+        size = len(canonical_request(req))
+        if size != model["measured"]["approver_registry_revoke"]:
+            problems.append(
+                f"size: tier-c-approvers/v2.md states a worst-case revocation of "
+                f"{model['measured']['approver_registry_revoke']} bytes; this checker measures {size}")
+        if size > model["bound"]:
+            problems.append("size: the worst-case revocation exceeds the bound")
+    return problems
+
+
+def canonical_request(request: dict) -> bytes:
+    """The corpus's requests are compact JSON in their own member order."""
+    return json.dumps(request, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def run(corpus_bytes: bytes, model: dict) -> list[str]:
+    findings = []
+    if hashlib.sha256(corpus_bytes).hexdigest() != model["pin"]:
+        findings.append("corpus digest differs from the one this checker records")
+    return findings + check(json.loads(corpus_bytes), model)
+
+
+# --- mutations -------------------------------------------------------------------------
+
+def mutations(corpus_bytes: bytes, model: dict, baseline: list[str]) -> int:
+    base = json.loads(corpus_bytes)
+    known = set(baseline)
+
+    def corpus_mutant(edit: Callable[[dict], None]) -> Callable[[], list[str]]:
+        def go() -> list[str]:
+            mutated = copy.deepcopy(base)
+            edit(mutated)
+            return check(mutated, model)
+        return go
+
+    def case(c: dict, name: str) -> dict:
+        return next(x for x in c["cases"] if x["name"] == name)
+
+    def drop(*names: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            c["cases"] = [x for x in c["cases"] if x["name"] not in names]
+        return go
+
+    def expect(name: str, value: dict) -> Callable[[dict], None]:
+        return lambda c: case(c, name).update(expected=value)
+
+    def code(name: str, new: str) -> Callable[[dict], None]:
+        return expect(name, {"ok": False, "code": new})
+
+    def edit_request(name: str, edit: Callable[[dict], None]) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            x = case(c, name)
+            req = json.loads(x["request"])
+            edit(req)
+            x["request"] = json.dumps(req, separators=(",", ":"), ensure_ascii=False)
+            x["size"] = len(x["request"].encode())
+        return go
+
+    def flip_sig(name: str, obj: str, index: int) -> Callable[[dict], None]:
+        def edit(req: dict) -> None:
+            target = req[obj]
+            ident, text = target["signatures"][index].split(":", 1)
+            raw = bytearray(base64.b64decode(text))
+            raw[7] ^= 0x01
+            target["signatures"][index] = ident + ":" + base64.b64encode(bytes(raw)).decode()
+        return edit_request(name, edit)
+
+    def text_mutant(key: str, old: str, new: str) -> Callable[[], list[str]]:
+        def go() -> list[str]:
+            texts = contract_texts()
+            if old not in texts[key]:
+                raise AssertionError(f"mutant target missing from {key}: {old!r}")
+            texts[key] = texts[key].replace(old, new, 1)
+            try:
+                return check(base, contract_model(texts))
+            except Failure as failure:
+                return [str(failure)]
+        return go
+
+    def model_mutant(edit: Callable[[dict], None]) -> Callable[[], list[str]]:
+        def go() -> list[str]:
+            mutated = copy.deepcopy(model)
+            edit(mutated)
+            return run(corpus_bytes, mutated)
+        return go
+
+    def swap(order: str, a: str, b: str) -> Callable[[dict], None]:
+        def go(m: dict) -> None:
+            seq = m[order]
+            i, j = seq.index(a), seq.index(b)
+            seq[i], seq[j] = seq[j], seq[i]
+        return go
+
+    def setitem(path: tuple, value: object) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            target = c
+            for p in path[:-1]:
+                target = target[p]
+            target[path[-1]] = value
+        return go
+
+    ks = base["key_sets"]
+    ok_seed = {"ok": True, "result": {"status": "seeded", "registry_revision": 4}}
+    cases: list[tuple[str, Callable[[], list[str]]]] = [
+        # flipped expected codes
+        ("expected: empty set as unknown_algorithm", corpus_mutant(code("seed_set_empty", "unknown_algorithm"))),
+        ("expected: not-a-list as invalid_arguments",
+         corpus_mutant(code("seed_set_not_a_list", "invalid_arguments"))),
+        ("expected: out-of-order as signature_invalid",
+         corpus_mutant(code("seed_set_out_of_order", "signature_invalid"))),
+        ("expected: unknown identifier as malformed_signature_set",
+         corpus_mutant(code("seed_set_unknown_algorithm", "malformed_signature_set"))),
+        ("expected: inadmissible key at the suite",
+         corpus_mutant(code("seed_candidate_key_inadmissible", "malformed_signature_set"))),
+        ("expected: possession v1 form as malformed", corpus_mutant(code("seed_possession_v1_form", "malformed"))),
+        ("expected: revocation v1 form as invalid_arguments",
+         corpus_mutant(code("revoke_v1_form", "invalid_arguments"))),
+        ("expected: previous anchor as signature_invalid",
+         corpus_mutant(code("revoke_previous_anchor", "signature_invalid"))),
+        ("expected: other class as superseded_signer", corpus_mutant(code("revoke_other_class", "superseded_signer"))),
+        ("expected: tombstoned key as duplicate_value",
+         corpus_mutant(code("challenge_tombstoned_ed25519_with_mldsa", "duplicate_value"))),
+        ("expected: possession id mismatch as signature_invalid",
+         corpus_mutant(code("seed_possession_id_mismatch", "signature_invalid"))),
+        ("expected: challenge mismatch as possession_invalid",
+         corpus_mutant(code("enrol_authorization_challenge_mismatch", "possession_invalid"))),
+        ("expected: a code outside the closed list", corpus_mutant(code("seed_bad_mldsa_component", "bad_signature"))),
+        ("expected: a bad signature accepted", corpus_mutant(expect("seed_bad_ed25519_component", ok_seed))),
+        ("expected: an accepted seed refused", corpus_mutant(code("s1_local_seed_both_keys", "signature_invalid"))),
+        ("expected: wrong result revision", corpus_mutant(
+            expect("s2_enrol_by_alice", {"ok": True, "result": {"status": "enrolled", "registry_revision": 9}}))),
+        ("expected: revoke result keeps the old external revision", corpus_mutant(
+            expect("revoke_accepted", {"ok": True, "result": {
+                "status": "revoked", "registry_revision": 8, "last_external_revision": 4}}))),
+        # swapped precedence in expectations
+        ("precedence: missing before not-accepted (seed)",
+         corpus_mutant(code("seed_not_accepted_before_missing", "missing_required_component"))),
+        ("precedence: signer before not-accepted (revoke)",
+         corpus_mutant(code("revoke_not_accepted_before_signer", "unknown_signer"))),
+        ("precedence: possession before authorization",
+         corpus_mutant(code("enrol_authorization_decided_first", "malformed_signature_set"))),
+        ("precedence: names-ml-dsa as signature_invalid", corpus_mutant(code("revoke_names_mldsa_key", "signature_invalid"))),
+        ("precedence: negated anchor as unknown_signer",
+         corpus_mutant(code("revoke_negated_anchor_key", "unknown_signer"))),
+        ("precedence: ml-dsa component without key as missing",
+         corpus_mutant(code("seed_component_without_candidate_key", "missing_required_component"))),
+        # domains and policies
+        ("corpus: enrol domain v1", corpus_mutant(setitem(("domains", "tier_c_approver_enrol"),
+                                                          "ori.tier_c_approver.enrol.v1"))),
+        ("corpus: possession domain swapped for enrol", corpus_mutant(setitem(
+            ("domains", "tier_c_approver_possession"), "ori.tier_c_approver.enrol.v2"))),
+        ("corpus: S1 requires ml-dsa-65", corpus_mutant(setitem(("steps", "S1", "required"),
+                                                                ["ed25519", "ml-dsa-65"]))),
+        ("corpus: S3 requires ed25519 alone", corpus_mutant(setitem(("steps", "S3", "required"), ["ed25519"]))),
+        ("corpus: S2 accepts ml-dsa-87", corpus_mutant(setitem(("steps", "S2", "accepted"),
+                                                               ["ed25519", "ml-dsa-65", "ml-dsa-87"]))),
+        ("corpus: S3 generation goes back", corpus_mutant(setitem(("steps", "S3", "generation"), 1))),
+        ("corpus: revoke accepts ml-dsa-65", corpus_mutant(setitem(("revoke_policy", "accepted"),
+                                                                   ["ed25519", "ml-dsa-65"]))),
+        ("corpus: bound doubled", corpus_mutant(setitem(("bound",), 32768))),
+        # signatures and keys
+        ("signature: S2 authorization ed25519 flipped", corpus_mutant(flip_sig("s2_enrol_by_alice", "authorization", 0))),
+        ("signature: S2 authorization ml-dsa flipped", corpus_mutant(flip_sig("s2_enrol_by_alice", "authorization", 1))),
+        ("signature: S3 possession ml-dsa flipped", corpus_mutant(flip_sig("s3_enrol_by_alice", "possession", 1))),
+        ("signature: optional ml-dsa at S1 flipped",
+         corpus_mutant(flip_sig("s1_local_seed_both_keys", "possession", 1))),
+        ("signature: Ed25519-only seed flipped", corpus_mutant(flip_sig("s1_local_seed_ed25519_only", "possession", 0))),
+        ("signature: revocation flipped", corpus_mutant(flip_sig("revoke_accepted", "document", 0))),
+        ("signature: previous anchor's revocation flipped",
+         corpus_mutant(flip_sig("revoke_previous_anchor", "document", 0))),
+        ("key: alice's ml-dsa-65 replaced by carol's", corpus_mutant(
+            setitem(("key_sets", "alice", "ml-dsa-65"), ks["carol"]["ml-dsa-65"]))),
+        ("key: bob's Ed25519 replaced by dave's", corpus_mutant(
+            setitem(("key_sets", "bob", "ed25519"), ks["dave"]["ed25519"]))),
+        ("key: alice's credential holds erin's Ed25519", corpus_mutant(
+            setitem(("registries", "populated", "credentials", 0, "signing_keys", "ed25519"), ks["erin"]["ed25519"]))),
+        ("key: current anchor is the previous key", corpus_mutant(
+            setitem(("anchors", "current", "ed25519"), ks["anchor-previous"]["ed25519"]))),
+        ("key: previous and other-class anchors swapped", corpus_mutant(lambda c: c["anchors"].update(
+            previous=c["anchors"]["other_class"], other_class=c["anchors"]["previous"]))),
+        ("key: tombstone cleared", corpus_mutant(setitem(("registries", "populated", "tombstones", "ed25519"), []))),
+        ("key: a candidate's ml-dsa key swapped in the request", corpus_mutant(edit_request(
+            "s1_enrol_by_carried_over_credential",
+            lambda r: r["candidate"]["signing_keys"].update({"ml-dsa-65": ks["erin"]["ml-dsa-65"]})))),
+        ("key: a second inadmissible key", corpus_mutant(edit_request(
+            "challenge_negated_active_ed25519",
+            lambda r: r["candidate"]["signing_keys"].update(ed25519="7P///////////////////////////////////////38=")))),
+        ("challenge: registry revision moved", corpus_mutant(
+            lambda c: case(c, "s2_local_seed_both_keys")["challenge"].update(registry_revision=2))),
+        ("challenge: candidate changed", corpus_mutant(
+            lambda c: case(c, "s3_enrol_by_alice")["challenge"]["candidates"][0].update(approver_id="ap-other"))),
+        ("request: possession names another credential", corpus_mutant(edit_request(
+            "s2_local_seed_both_keys", lambda r: r["possession"].update(candidate_credential_id="cr-x")))),
+        # sizes
+        ("size: one byte more", corpus_mutant(lambda c: case(c, "s1_local_seed_ed25519_only").update(size=548))),
+        ("size: largest enrol one short", corpus_mutant(setitem(("largest_accepted_size", "approver_registry_enrol"),
+                                                                12317))),
+        ("size: largest revoke from a refused case", corpus_mutant(setitem(
+            ("largest_accepted_size", "approver_registry_revoke"), 4821))),
+        ("size: largest seed dropped", corpus_mutant(lambda c: c["largest_accepted_size"].pop(
+            "approver_registry_local_seed"))),
+        # dropped coverage
+        ("coverage: S1 accepted cases dropped", corpus_mutant(drop(
+            "s1_local_seed_both_keys", "s1_local_seed_ed25519_only"))),
+        ("coverage: S3 accepted enrolment dropped", corpus_mutant(drop("s3_enrol_by_alice"))),
+        ("coverage: possession unknown_algorithm dropped", corpus_mutant(drop("seed_set_unknown_algorithm"))),
+        ("coverage: possession unknown_signer dropped", corpus_mutant(drop("seed_component_without_candidate_key"))),
+        ("coverage: enrol unknown_signer dropped", corpus_mutant(drop("enrol_authorizer_component_without_key"))),
+        ("coverage: enrol algorithm_not_accepted dropped", corpus_mutant(drop("enrol_authorization_not_accepted"))),
+        ("coverage: revoke malformed set dropped", corpus_mutant(drop("revoke_set_empty"))),
+        ("coverage: superseded_signer dropped", corpus_mutant(drop("revoke_previous_anchor"))),
+        ("coverage: wrong_authority dropped", corpus_mutant(drop("revoke_other_class"))),
+        ("coverage: candidate-member omissions dropped", corpus_mutant(drop(
+            "seed_possession_omits_candidate_member", "enrol_possession_omits_candidate_member"))),
+        ("coverage: ML-DSA duplicate dropped", corpus_mutant(drop("challenge_mldsa_key_of_active_credential"))),
+        ("coverage: v1 possession dropped", corpus_mutant(drop("seed_possession_v1_form"))),
+        ("coverage: v1 authorization dropped", corpus_mutant(drop("enrol_authorization_v1_form"))),
+        ("coverage: v1 revocation dropped", corpus_mutant(drop("revoke_v1_form"))),
+        ("coverage: revocation naming ml-dsa dropped", corpus_mutant(drop("revoke_names_mldsa_key"))),
+        ("coverage: enrol malformed set dropped", corpus_mutant(drop("enrol_authorization_set_empty"))),
+        ("coverage: enrol unknown_algorithm dropped", corpus_mutant(drop("enrol_authorization_unknown_algorithm"))),
+        ("coverage: revoke unknown_algorithm dropped", corpus_mutant(drop("revoke_unknown_algorithm"))),
+        ("precedence: previous anchor's bad signature as superseded", corpus_mutant(
+            code("revoke_previous_anchor_bad_signature", "superseded_signer"))),
+        ("precedence: signer before missing", corpus_mutant(code("enrol_missing_before_signer", "unknown_signer"))),
+        ("precedence: admission before possession binding", corpus_mutant(
+            code("seed_possession_invalid_before_admission", "signature_invalid"))),
+        ("precedence: duplicate before tombstone", corpus_mutant(
+            code("challenge_tombstoned_before_duplicate", "duplicate_value"))),
+        ("text: measured enrolment size", text_mutant("v2", "12,542 bytes", "12,451 bytes")),
+        ("coverage: carried-over authorizer dropped", corpus_mutant(drop("s1_enrol_by_carried_over_credential"))),
+        # pinned sentences and text
+        ("text: possession domain renamed", text_mutant("v2", "`ori.tier_c_approver.possession.v2`, one NUL",
+                                                        "`ori.tier_c_approver.possession.v3`, one NUL")),
+        ("text: possession rule weakened", text_mutant(
+            "v2", "requires the kept policy's `required`\nidentifiers together with every identifier of the "
+                  "candidate's\n`signing_keys`.", "requires the kept policy's `required`\nidentifiers.")),
+        ("text: revocation policy widened", text_mutant(
+            "v2", "are both\n`ed25519` alone in this version.", "are both\n`ml-dsa-65` alone in this version.")),
+        ("text: codes sentence", text_mutant("os4", "`algorithm_not_accepted` and\n`missing_required_component`. "
+                                                    "No code is removed.", "`algorithm_not_accepted`. No code is "
+                                                                          "removed.")),
+        ("text: S3 row requires ed25519 alone", text_mutant(
+            "v2", "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` |",
+            "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519` |")),
+        ("text: suite rule 2", text_mutant("suite", "Rule 2 is reported as\n   `unknown_algorithm` instead",
+                                           "Rule 2 is reported as\n   `malformed_signature_set` instead")),
+        ("text: identity without bit 255", text_mutant("admission", "its 32 bytes with\nbit 255 cleared.",
+                                                       "its 32 bytes.")),
+        ("text: authority after the signature", text_mutant("v2", "are decided after the signature, as in v1.",
+                                                             "are decided before the signature.")),
+        ("text: bound changed", text_mutant("os3", "A request is at most 16,384 bytes",
+                                            "A request is at most 32,768 bytes")),
+        ("text: measured revocation size", text_mutant("v2", "10,091 bytes", "10,092 bytes")),
+        # the decision function's inputs
+        ("model: suite steps 2 and 3 swapped", model_mutant(swap("suite_order", "not_accepted", "missing"))),
+        ("model: revocation signer before the set", model_mutant(swap("revoke_order", "revoke_set_early",
+                                                                       "unknown_signer"))),
+        ("model: signer selection before step 3", model_mutant(swap("suite_order", "missing", "signer"))),
+        ("model: authority before the signature", model_mutant(swap("revoke_order", "revoke_signature",
+                                                                     "superseded_signer"))),
+        ("model: possession binding after admission", model_mutant(swap("seed_order", "possession_invalid",
+                                                                         "candidate_admission"))),
+        ("model: value_tombstoned after duplicate_value", model_mutant(swap(
+            "challenge_order", "value_tombstoned", "duplicate_value"))),
+        ("model: possession before authorization", model_mutant(lambda m: m.update(enrol_order=[
+            "registry_unavailable", "challenge_stale", "authorizer_unavailable", "possession_invalid",
+            "candidate_admission", "possession_set", "authorization_binding", "authorization_set",
+            "authorizer_not_approver", "approver_revoked", "credential_reused", "value_tombstoned",
+            "duplicate_value", "phone_pending_for_value"]))),
+        ("model: admission after the possession set", model_mutant(swap("seed_order", "candidate_admission",
+                                                                         "possession_set"))),
+        ("model: candidate members not required", model_mutant(lambda m: m.update(candidate_members_required=False))),
+        ("model: no ML-DSA duplicate rule", model_mutant(lambda m: m.update(mldsa_duplicate=False))),
+        ("model: keys recognised by encoding", model_mutant(lambda m: m.update(identity_mask=0xFF))),
+        ("model: admission switched off", model_mutant(lambda m: m.update(admission=False))),
+        ("model: revocation under the step policy", model_mutant(lambda m: m.update(revoke_uses_step_policy=True))),
+        ("model: wrong suite prefix", model_mutant(lambda m: m.update(suite_prefix=b"ori.signature_suite.v2"))),
+        ("model: ML-DSA with a context string", model_mutant(lambda m: m.update(mldsa_context=b"ori"))),
+        ("model: possession domain v1", model_mutant(lambda m: m["domains"].update(
+            tier_c_approver_possession="ori.tier_c_approver.possession.v1"))),
+        ("model: S2 policy is S3's", model_mutant(lambda m: m["steps"].update(S2=m["steps"]["S3"]))),
+        ("model: digest pin changed", model_mutant(lambda m: m.update(pin="f" * 64))),
+    ]
+    survived = 0
+    for label, mutant in cases:
+        try:
+            found = mutant()
+        except (Failure, KeyError, StopIteration, ValueError, IndexError) as error:
+            print(f"refused  {label}: raised {error!r}")
+            continue
+        new = [f for f in found if f not in known]
+        if new:
+            print(f"refused  {label}: {new[0]}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    if survived:
+        print(f"{NAME} --mutations: {survived} of {len(cases)} mutants survived")
+    else:
+        print(f"{NAME} --mutations: all {len(cases)} mutants refused")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    try:
+        model = contract_model()
+    except (Failure, ValueError, AttributeError) as failure:
+        print(f"{NAME}: contracts: {failure}")
+        return 1
+    corpus_bytes = CORPUS.read_bytes()
+    findings = run(corpus_bytes, model)
+    corpus = json.loads(corpus_bytes)
+    for finding in findings:
+        print(f"{NAME}: {finding}")
+    if findings:
+        print(f"{NAME}: {len(findings)} finding(s) in {len(corpus['cases'])} cases")
+    else:
+        refused = sum(1 for c in corpus["cases"] if not c["expected"]["ok"])
+        print(f"{NAME}: {len(corpus['cases'])} cases decided as the text decides them, "
+              f"{len(corpus['cases']) - refused} accepted and {refused} refused, each at its declared row")
+    status = 1 if findings else 0
+    if argv == ["--mutations"]:
+        if findings:
+            print(f"{NAME} --mutations: the unmutated corpus has findings; a mutant counts as "
+                  f"refused only by a finding outside them")
+        if mutations(corpus_bytes, model, findings):
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
