@@ -1,0 +1,915 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the firmware-commands/v3 signature-set corpus against the contracts.
+
+Shares no code with scripts/generate-firmware-commands-vectors-v3 and imports
+no other script. Every verdict is recomputed here, by this script's own model of
+the device, from the text of firmware-commands/v3.md, signature-suite/v1.md and
+the grammars v1 and v2 give the command, liveness and approval objects. A case's
+`verdict` is only compared with the recomputation. Ed25519 and ML-DSA-65 (pure,
+empty context) are verified with OpenSSL through pyca/cryptography over
+`ori.signature_suite.v1` NUL suite NUL domain NUL canonical(object).
+
+Read from the text: the three purposes and their domains, the size limit, the
+ML-DSA parameter set, the S1 to S3 policies, the verdict table, v3's order of
+checks and the suite's order of refusals, and the corpus digest.
+
+Held to:
+
+- each case: accepted by the model, under the policy its step names;
+- each refusal: refused for exactly its declared verdict, and, with the rule
+  that refused it switched off, accepted or refused only by a later step;
+- the corpus's domains, limit and step policies equal the text's;
+- coverage: every purpose accepted at every step, every suite verdict reached
+  for a command, a message one byte over the limit refused at the size step, a
+  v2-form command, an approval at `v` 1, and `largest_accepted_size` equal to
+  the largest accepted message of each purpose, within the limit, as the text
+  states it;
+- the sentences whose rules this script evaluates with its own predicates,
+  verbatim.
+
+Not modelled, because a case's context does not carry them: the device's
+current boot (liveness `boot_mismatch`), the manifest's runtime_commanded pairs
+(`unknown_action`), orphan and rate state, an approval's `public_key_b64` and
+`posture` binding, retained delivery, and ed25519-key-admission/v1's key rules.
+Ed25519 is verified by OpenSSL, not under every clause of
+ed25519-verification/v1.
+
+    python3 scripts/check-firmware-commands-vectors-v3
+    python3 scripts/check-firmware-commands-vectors-v3 --mutations
+
+`--mutations` corrupts the corpus, the text and the model in turn, and switches
+off each rule; every mutant must be refused.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+from typing import Callable
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey, MLDSA87PublicKey
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "firmware-commands" / "signature-set-vectors-v3.json"
+V3 = ROOT / "firmware-commands" / "v3.md"
+V1 = ROOT / "firmware-commands" / "v1.md"
+V2 = ROOT / "firmware-commands" / "v2.md"
+SUITE = ROOT / "signature-suite" / "v1.md"
+
+SUITE_PREFIX = b"ori.signature_suite.v1"
+FLEET = re.compile(r"[A-Za-z0-9._-]+\Z")
+CAP = re.compile(r"sha256:[0-9a-f]{64}\Z")
+NONCE = re.compile(r"[0-9a-f]{32}\Z")
+B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}\Z")
+MAX_SAFE = 2**53 - 1
+OBJECT_OF = {
+    "firmware_command": "command",
+    "firmware_liveness": "liveness",
+    "firmware_provisioning_approval": "approval",
+}
+# Field sets of the fixed grammars: v1's command (Wire Format), v2's liveness at
+# `v` 2, and v3's approval at `v` 2 (v1's fields with runtime_public_keys in
+# place of runtime_public_key_b64), each in lexicographic order.
+FIELDS = {
+    "command": ["action", "capability_hash", "channel", "cmd_seq", "device_id", "v"],
+    "liveness": ["boot_id", "capability_hash", "device_id", "nonce", "runtime_seq", "v"],
+    "approval": ["capability_hash", "device_id", "posture", "public_key_b64",
+                 "runtime_public_keys", "v"],
+}
+
+# Sentences whose rules this script evaluates with its own predicates. Each is
+# matched verbatim, whitespace folded.
+V3_PINS = (
+    "Every message a device receives on its command, liveness or provisioning "
+    "topic is at most **12,288 bytes** as received. A device refuses a larger one "
+    "before parsing it, as it refuses a malformed one.",
+    "1. **Size**, under [Size](#size). A larger message is `malformed`.",
+    "Each of its refusals is a verdict of its own, under the suite's name (see "
+    "[Error Semantics](#error-semantics)), because the suite forbids merging two "
+    "of them into one reason.",
+    "The key set for a command or a liveness message is the runtime anchor the "
+    "device stores, and for an approval the provisioning- authority set built "
+    "into the device. Each component is verified against that set's key for its "
+    "identifier, and no other key is tried.",
+    "A device with no runtime anchor, or whose anchor holds no key for a "
+    "component's identifier, refuses the command as `unknown_signer`, the suite's "
+    "signer-selection step.",
+    "The top level has exactly two members, the object and `signatures`, in that "
+    "order, which is lexicographic.",
+    "Its contents are judged by the suite's verification, not as part of the form.",
+    "An approval at `\"v\":1` is refused by a device of this version, and "
+    "registers nothing.",
+    "liveness messages at `v` `2`, which is the only `v` a device declaring this "
+    "version accepts",
+    "| S1 | `ed25519` | `ed25519`, `ml-dsa-65` | `ed25519` |",
+    "| S2 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519` |",
+    "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` |",
+    "**ML-DSA parameter set.** Every purpose uses `ml-dsa-65`.",
+)
+SUITE_PINS = (
+    "Every component present is verified, not only the required ones.",
+    "A citing contract may report these refusals under its own reason names, but "
+    "it MUST keep the order and MUST NOT merge two of them into one reason.",
+    "Rule 2 is reported as `unknown_algorithm` instead: an identifier this version "
+    "does not define is refused before its length is examined.",
+    "The rules are checked in that order. Each rule is checked against every "
+    "string before the next rule is checked, so a set that breaks two rules is "
+    "always refused for the lower-numbered one, wherever its strings sit.",
+    "The **suite** of a well-formed set is its identifiers, in registry order, "
+    "joined by a single comma",
+)
+V1_PINS = (
+    "The grammar discipline of commands applies: fixed field order (the "
+    "lexicographic canonical order shown), canonical JSON, any deviation "
+    "rejected before signature verification.",
+)
+
+
+class Failure(Exception):
+    pass
+
+
+# --- contract model -----------------------------------------------------------
+
+def contract_texts() -> dict[str, str]:
+    return {"v3": V3.read_text(), "suite": SUITE.read_text(),
+            "v1": V1.read_text(), "v2": V2.read_text()}
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    rest = text[start + len(heading):]
+    end = re.search(r"\n#{2,3} ", rest)
+    return rest if end is None else rest[: end.start()]
+
+
+def _pins(name: str, text: str, pins: tuple[str, ...]) -> None:
+    flat = _flat(text)
+    for pin in pins:
+        if pin not in flat:
+            raise Failure(
+                f"{name} no longer says, verbatim: {pin!r}. This checker evaluates "
+                "that rule with its own predicate; the pin matches the sentence "
+                "verbatim and cannot detect a contradicting sentence elsewhere in "
+                "the document, so read any edit near it."
+            )
+
+
+def _ids(cell: str) -> list[str]:
+    return re.findall(r"`([a-z0-9-]+)`", cell)
+
+
+def contract_model(texts: dict[str, str] | None = None) -> dict:
+    texts = contract_texts() if texts is None else texts
+    v3, suite = texts["v3"], texts["suite"]
+    _pins("firmware-commands/v3.md", v3, V3_PINS)
+    _pins("signature-suite/v1.md", suite, SUITE_PINS)
+    _pins("firmware-commands/v1.md", texts["v1"], V1_PINS)
+
+    # Algorithms: identifier, public key and signature lengths, registry order.
+    algs: dict[str, tuple[int, int]] = {}
+    for m in re.finditer(r"^\| `([a-z0-9-]+)` \|[^|]*\| ([\d,]+) bytes \| ([\d,]+) bytes \|",
+                         _section(suite, "## Algorithms"), re.M):
+        algs[m.group(1)] = (int(m.group(2).replace(",", "")), int(m.group(3).replace(",", "")))
+    if not algs:
+        raise Failure("signature-suite/v1.md defines no algorithm")
+
+    # Purposes and their domains.
+    domains = {}
+    for m in re.finditer(r"^\| `([a-z_]+)` \|[^|]*\| `([a-z0-9_.]+)`, one NUL byte, then the "
+                         r"canonical bytes of the `([a-z]+)` object \|",
+                         _section(v3, "## Purposes"), re.M):
+        if OBJECT_OF.get(m.group(1)) != m.group(3):
+            raise Failure(f"purpose {m.group(1)} signs the {m.group(3)} object")
+        domains[m.group(1)] = m.group(2)
+    if sorted(domains) != sorted(OBJECT_OF):
+        raise Failure(f"firmware-commands/v3.md purposes are {sorted(domains)}")
+    if len(set(domains.values())) != 3:
+        raise Failure("two purposes share a domain")
+
+    size = re.search(r"is at most \*\*([\d,]+) bytes\*\* as received", v3)
+    if size is None:
+        raise Failure("firmware-commands/v3.md states no size limit")
+    limit = int(size.group(1).replace(",", ""))
+    measured = re.search(r"the largest dual-signed command is ([\d,]+) bytes, liveness "
+                         r"message ([\d,]+) bytes and approval ([\d,]+) bytes", _flat(v3))
+    if measured is None:
+        raise Failure("firmware-commands/v3.md states no measured sizes")
+    measured_sizes = dict(zip(("firmware_command", "firmware_liveness",
+                               "firmware_provisioning_approval"),
+                              (int(g.replace(",", "")) for g in measured.groups())))
+
+    mldsa = re.search(r"\*\*ML-DSA parameter set\.\*\* Every purpose uses `([a-z0-9-]+)`\.",
+                      _flat(v3))
+    if mldsa is None or mldsa.group(1) not in algs:
+        raise Failure("firmware-commands/v3.md names no ML-DSA parameter set the suite defines")
+
+    steps = {}
+    for m in re.finditer(r"^\| (S\d) \|([^|]*)\|([^|]*)\|([^|]*)\|\s*$",
+                         _section(v3, "## Migration"), re.M):
+        steps[m.group(1)] = {"sign": _ids(m.group(2)), "accepted": _ids(m.group(3)),
+                             "required": _ids(m.group(4))}
+    if sorted(steps) != ["S1", "S2", "S3"]:
+        raise Failure(f"firmware-commands/v3.md steps are {sorted(steps)}")
+    for name, step in steps.items():
+        for ids in step.values():
+            for i in ids:
+                if i not in algs:
+                    raise Failure(f"step {name} names {i}, which the suite does not define")
+        if not set(step["required"]) <= set(step["accepted"]) or not step["required"]:
+            raise Failure(f"step {name}: required is not a non-empty subset of accepted")
+        if [i for i in step["accepted"] if i.startswith("ml-dsa")] != [mldsa.group(1)]:
+            raise Failure(f"step {name} accepts an ML-DSA set other than the purpose's")
+
+    # v3's order of checks, item by item; the pipeline is built in this order.
+    labels = {"Size": "size", "Form": "form", "Device binding": "device",
+              "The suite's verification": "suite",
+              "Every check v2 makes after the signature": "post"}
+    order = []
+    for m in re.finditer(r"^\d\. \*\*([^*]+)\*\*", _section(v3, "## Verification"), re.M):
+        if m.group(1) not in labels:
+            raise Failure(f"unknown verification step {m.group(1)!r}")
+        order.append(labels[m.group(1)])
+    if sorted(order) != sorted(labels.values()):
+        raise Failure(f"firmware-commands/v3.md verification steps are {order}")
+
+    # The suite's order of refusals.
+    suite_order = []
+    for m in re.finditer(r"^\d\. \*\*([^*]+)\*\*", _section(suite, "## Verification"), re.M):
+        token = m.group(1).strip("`.")
+        suite_order.append({"Signer selection": "signer"}.get(token, token))
+    expected_suite = {"malformed_signature_set", "algorithm_not_accepted",
+                      "missing_required_component", "signer", "bad_signature"}
+    if set(suite_order) != expected_suite or len(suite_order) != 5:
+        raise Failure(f"signature-suite/v1.md verification steps are {suite_order}")
+
+    verdicts = re.findall(r"^\| `([a-z_]+)` \|", _section(v3, "## Error Semantics"), re.M)
+    suite_verdicts = ["malformed_signature_set", "unknown_algorithm", "algorithm_not_accepted",
+                      "missing_required_component", "unknown_signer", "bad_signature"]
+    for v in suite_verdicts + ["malformed", "wrong_device", "replayed", "capability_mismatch"]:
+        if v not in verdicts:
+            raise Failure(f"firmware-commands/v3.md Error Semantics has no `{v}` row")
+    if len(set(verdicts)) != len(verdicts):
+        raise Failure("firmware-commands/v3.md Error Semantics repeats a verdict")
+    ms = re.search(r"^\| `malformed_signature_set` \|([^|]*)\|", v3, re.M).group(1)
+    if "rules 1 and 3 to 6" not in ms:
+        raise Failure("malformed_signature_set no longer names the suite's rules 1 and 3 to 6")
+
+    pin = re.search(r"Its SHA-256 is\s+`([0-9a-f]{64})`", _section(v3, "## Golden Vectors"))
+    if pin is None:
+        raise Failure("firmware-commands/v3.md pins no corpus digest")
+    return {
+        "algs": algs, "registry": list(algs), "domains": domains, "limit": limit,
+        "measured": measured_sizes, "mldsa": mldsa.group(1), "steps": steps,
+        "order": order, "suite_order": suite_order, "verdicts": verdicts,
+        "suite_verdicts": suite_verdicts, "pin": pin.group(1),
+    }
+
+
+# --- device model -------------------------------------------------------------
+
+def canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _no_dupes(pairs: list) -> dict:
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _int(v: object, lo: int, hi: int) -> bool:
+    return type(v) is int and lo <= v <= hi
+
+
+def _b64(text: object, length: int) -> bool:
+    if not isinstance(text, str) or not B64.match(text):
+        return False
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except binascii.Error:
+        return False
+    return len(raw) == length and base64.b64encode(raw).decode() == text
+
+
+def _device_id(v: object) -> bool:
+    return isinstance(v, str) and bool(FLEET.match(v)) and v not in (".", "..")
+
+
+def object_form(kind: str, obj: object, model: dict) -> bool:
+    """The object's own fixed grammar (field order is held by the canonical check)."""
+    if not isinstance(obj, dict) or list(obj) != FIELDS[kind]:
+        return False
+    if not (isinstance(obj["capability_hash"], str) and CAP.match(obj["capability_hash"])
+            and _device_id(obj["device_id"])):
+        return False
+    if kind == "command":
+        return (obj["v"] == 1 and type(obj["v"]) is int
+                and all(isinstance(obj[k], str) and FLEET.match(obj[k]) for k in ("action", "channel"))
+                and _int(obj["cmd_seq"], 1, MAX_SAFE))
+    if kind == "liveness":
+        return (obj["v"] == 2 and type(obj["v"]) is int and _int(obj["boot_id"], 1, 2**32 - 1)
+                and isinstance(obj["nonce"], str) and bool(NONCE.match(obj["nonce"]))
+                and _int(obj["runtime_seq"], 1, MAX_SAFE))
+    keys = obj["runtime_public_keys"]
+    allowed = ["ed25519", model["mldsa"]]
+    return (obj["v"] == 2 and type(obj["v"]) is int
+            and isinstance(obj["posture"], str) and obj["posture"] != ""
+            and _b64(obj["public_key_b64"], model["algs"]["ed25519"][0])
+            and isinstance(keys, dict) and "ed25519" in keys
+            and list(keys) == [a for a in allowed if a in keys] and set(keys) <= set(allowed)
+            and all(_b64(keys[a], model["algs"][a][0]) for a in keys))
+
+
+def verify(alg: str, public: bytes, signature: bytes, data: bytes) -> bool:
+    try:
+        if alg == "ed25519":
+            Ed25519PublicKey.from_public_bytes(public).verify(signature, data)
+        elif alg == "ml-dsa-65":
+            MLDSA65PublicKey.from_public_bytes(public).verify(signature, data)
+        elif alg == "ml-dsa-87":
+            MLDSA87PublicKey.from_public_bytes(public).verify(signature, data)
+        else:
+            return False
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def suite_check(sigs: object, policy: dict, keys: dict | None, fallback: dict, message: bytes,
+                model: dict, off: frozenset[str]) -> tuple[str, str] | None:
+    """signature-suite/v1 Verification, in the order the suite's text gives.
+
+    Returns (rule, verdict) for the first refusal, or None. `keys` maps an
+    identifier to a public key, or is None when no key set is held."""
+    registry, algs = model["registry"], model["algs"]
+    parsed: list[tuple[str, bytes]] = []
+
+    def well_formed() -> tuple[str, str] | None:
+        nonlocal parsed
+        items = sigs
+        if not (isinstance(items, list) and len(items) >= 1
+                and all(isinstance(s, str) for s in items)):
+            if "rule1" not in off:
+                return ("rule1", "malformed_signature_set")
+            if isinstance(items, str):
+                items = [items]
+            elif isinstance(items, list):
+                items = [s for s in items if isinstance(s, str)]
+            else:
+                items = []
+        split = [(s.split(":", 1) + [""])[:2] for s in items]
+        if any(":" not in s or i not in registry for s, (i, _) in zip(items, split)):
+            if "rule2" not in off:
+                return ("rule2", "unknown_algorithm")
+        if any(not (B64.match(b) and _canonical_b64(b)) for _, b in split):
+            if "rule3" not in off:
+                return ("rule3", "malformed_signature_set")
+        decoded = [(i, _lenient(b)) for i, b in split]
+        if any(i in algs and len(raw) != algs[i][1] for i, raw in decoded):
+            if "rule4" not in off:
+                return ("rule4", "malformed_signature_set")
+        ids = [i for i, _ in decoded]
+        if len(set(ids)) != len(ids) and "rule5" not in off:
+            return ("rule5", "malformed_signature_set")
+        rank = {a: n for n, a in enumerate(registry)}
+        if ids != sorted(ids, key=lambda i: rank.get(i, len(rank))) and "rule6" not in off:
+            return ("rule6", "malformed_signature_set")
+        parsed = decoded
+        return None
+
+    def not_accepted() -> tuple[str, str] | None:
+        if any(i not in policy["accepted"] for i, _ in parsed):
+            return ("algorithm_not_accepted", "algorithm_not_accepted")
+        return None
+
+    def missing() -> tuple[str, str] | None:
+        present = {i for i, _ in parsed}
+        if any(r not in present for r in policy["required"]):
+            return ("missing_required_component", "missing_required_component")
+        return None
+
+    selected: dict[str, bytes] = {}
+
+    def signer() -> tuple[str, str] | None:
+        for i, _ in parsed:
+            if keys is None or i not in keys:
+                if "signer" not in off:
+                    return ("signer", "unknown_signer")
+                source = fallback
+            else:
+                source = keys
+            if i in source:
+                selected[i] = base64.b64decode(source[i])
+        return None
+
+    def bad() -> tuple[str, str] | None:
+        rank = {a: n for n, a in enumerate(registry)}
+        suite = ",".join(sorted((i for i, _ in parsed), key=lambda i: rank.get(i, len(rank))))
+        data = SUITE_PREFIX + b"\0" + suite.encode() + b"\0" + message
+        # Every component present, required or not; none compensates for another.
+        for i, raw in parsed:
+            if i not in selected or not verify(i, selected[i], raw, data):
+                return ("bad_signature", "bad_signature")
+        return None
+
+    steps = {"malformed_signature_set": well_formed, "algorithm_not_accepted": not_accepted,
+             "missing_required_component": missing, "signer": signer, "bad_signature": bad}
+    for name in model["suite_order"]:
+        # Signer selection always selects; switched off, it takes a key the
+        # held set lacks from the disclosed signer set instead of refusing.
+        if name in off and name not in ("malformed_signature_set", "signer"):
+            continue
+        refusal = steps[name]()
+        if refusal is not None:
+            return refusal
+    return None
+
+
+def _canonical_b64(text: str) -> bool:
+    try:
+        return base64.b64encode(base64.b64decode(text, validate=True)).decode() == text
+    except binascii.Error:
+        return False
+
+
+def _lenient(text: str) -> bytes:
+    try:
+        return base64.b64decode(text + "=" * (-len(text) % 4))
+    except (binascii.Error, ValueError):
+        return b""
+
+
+# Rule names, in pipeline order, for the "refused only later" comparison.
+def rule_rank(model: dict) -> list[str]:
+    rank = []
+    for step in model["order"]:
+        if step == "suite":
+            for s in model["suite_order"]:
+                rank += (["rule1", "rule2", "rule3", "rule4", "rule5", "rule6"]
+                         if s == "malformed_signature_set" else [s])
+        elif step == "post":
+            rank += ["replayed", "capability_mismatch"]
+        else:
+            rank.append(step)
+    return rank
+
+
+def decide(case: dict, corpus: dict, model: dict,
+           off: frozenset[str] = frozenset()) -> tuple[str, str] | None:
+    """The device's decision: None to accept, or (rule, verdict)."""
+    purpose, ctx, message = case["purpose"], case["context"], case["message"]
+    kind = OBJECT_OF[purpose]
+    raw = message.encode("utf-8")
+    top: object = None
+    obj: dict = {}
+    for step in model["order"]:
+        if step == "size":
+            if len(raw) > model["limit"] and "size" not in off:
+                return ("size", "malformed")
+        elif step == "form":
+            try:
+                top = json.loads(message, object_pairs_hook=_no_dupes)
+                good = (isinstance(top, dict) and list(top) == [kind, "signatures"]
+                        and canonical(top) == message and object_form(kind, top[kind], model))
+            except ValueError:
+                top, good = None, False
+            if not good and "form" not in off:
+                return ("form", "malformed")
+            if not isinstance(top, dict) or not isinstance(top.get(kind), dict):
+                return ("form", "malformed")
+            obj = top[kind]
+        elif step == "device":
+            if obj.get("device_id") != ctx["device_id"] and "device" not in off:
+                return ("device", "wrong_device")
+        elif step == "suite":
+            if purpose == "firmware_provisioning_approval":
+                keys, fallback = corpus["key_sets"]["authority"], corpus["key_sets"]["authority"]
+            else:
+                keys, fallback = ctx["runtime_anchor"], corpus["key_sets"]["runtime"]
+            body = model["domains"][purpose].encode() + b"\0" + canonical(obj).encode()
+            refusal = suite_check(top.get("signatures"), ctx["policy"], keys, fallback, body,
+                                  model, off)
+            if refusal is not None:
+                return refusal
+        elif step == "post":
+            if kind == "command":
+                if obj.get("cmd_seq", 0) <= ctx["command_high_water"] and "replayed" not in off:
+                    return ("replayed", "replayed")
+            if kind == "liveness":
+                if obj.get("runtime_seq", 0) <= ctx["last_accepted_runtime_seq"] \
+                        and "replayed" not in off:
+                    return ("replayed", "replayed")
+            if obj.get("capability_hash") != ctx["capability_hash"] \
+                    and "capability_mismatch" not in off:
+                return ("capability_mismatch", "capability_mismatch")
+    return None
+
+
+# --- corpus check -------------------------------------------------------------
+
+def check(corpus: dict, model: dict, off: frozenset[str] = frozenset()) -> None:
+    if corpus.get("contract") != "firmware-commands/v3" or corpus.get("version") != "v3":
+        raise Failure("corpus names another contract")
+    if corpus["size_limit"] != model["limit"]:
+        raise Failure(f"corpus size_limit {corpus['size_limit']} is not the text's {model['limit']}")
+    if corpus["domains"] != model["domains"]:
+        raise Failure("corpus domains differ from firmware-commands/v3.md's Purposes")
+    gens = []
+    for name, step in model["steps"].items():
+        got = corpus["steps"].get(name)
+        if got is None or got["accepted"] != step["accepted"] or got["required"] != step["required"]:
+            raise Failure(f"corpus policy for {name} differs from the Migration table")
+        gens.append(got["generation"])
+    if sorted(corpus["steps"]) != sorted(model["steps"]) or gens != sorted(set(gens)):
+        raise Failure("corpus steps differ from the Migration table, or generations do not rise")
+    runtime, authority = corpus["key_sets"]["runtime"], corpus["key_sets"]["authority"]
+    for ks in corpus["key_sets"].values():
+        for alg, pub in ks.items():
+            if not _b64(pub, model["algs"][alg][0]):
+                raise Failure(f"key set public key for {alg} has the wrong length or spelling")
+    if set(authority) != {"ed25519", model["mldsa"]}:
+        raise Failure("the provisioning-authority set is not one key per algorithm")
+    # Every Ed25519 fixture key is the public key of its disclosed seed, so each
+    # is an admissible key (prime order, canonical), never arbitrary bytes.
+    for set_name, ks in corpus["key_sets"].items():
+        if "ed25519" in ks:
+            seed = hashlib.sha256(b"ori.firmware_commands.v3.vectors\x00"
+                                  + f"{set_name}/ed25519".encode()).digest()
+            derived = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
+                Encoding.Raw, PublicFormat.Raw)
+            if base64.b64decode(ks["ed25519"]) != derived:
+                raise Failure(f"the {set_name} Ed25519 key is not its seed's public key")
+    device_key = corpus["key_sets"].get("device", {}).get("ed25519")
+    if device_key is None:
+        raise Failure("the corpus discloses no device key")
+    for case in corpus["cases"] + corpus["reject_cases"]:
+        try:
+            top = json.loads(case["message"])
+        except ValueError:
+            continue
+        appr = top.get("approval") if isinstance(top, dict) else None
+        if isinstance(appr, dict) and appr.get("public_key_b64") != device_key:
+            raise Failure(f"{case['name']}: the approval names a device key other than the disclosed one")
+
+    rank = rule_rank(model)
+    names = set()
+    accepted: dict[tuple[str, str], list[int]] = {}
+    for case in corpus["cases"]:
+        names.add(case["name"])
+        ctx = case["context"]
+        if ctx["policy"] != corpus["steps"][ctx["step"]]:
+            raise Failure(f"{case['name']}: policy is not its step's")
+        if case["purpose"] not in OBJECT_OF:
+            raise Failure(f"{case['name']}: unknown purpose")
+        result = decide(case, corpus, model, off)
+        if result is not None:
+            raise Failure(f"{case['name']}: refused as {result[1]} (rule {result[0]})")
+        size = len(case["message"].encode())
+        if case.get("size") != size:
+            raise Failure(f"{case['name']}: size field {case.get('size')} is not {size}")
+        if ctx["runtime_anchor"] is not None:
+            for alg, pub in ctx["runtime_anchor"].items():
+                if runtime.get(alg) != pub:
+                    raise Failure(f"{case['name']}: anchor key {alg} is not the runtime set's")
+        if case["purpose"] == "firmware_provisioning_approval":
+            named = json.loads(case["message"])["approval"]["runtime_public_keys"]
+            want = model["steps"][ctx["step"]]["sign"]
+            if list(named) != want or any(runtime[a] != named[a] for a in named):
+                raise Failure(f"{case['name']}: approval at {ctx['step']} names {list(named)}")
+        accepted.setdefault((case["purpose"], ctx["step"]), []).append(size)
+
+    reached: dict[str, set[str]] = {}
+    over_unparsed = over_parsed = v2_form = approval_v1 = False
+    for case in corpus["reject_cases"]:
+        if case["name"] in names:
+            raise Failure(f"{case['name']}: a refusal shares an accepted case's name")
+        names.add(case["name"])
+        ctx = case["context"]
+        if ctx["policy"] != corpus["steps"][ctx["step"]]:
+            raise Failure(f"{case['name']}: policy is not its step's")
+        if case["verdict"] not in model["verdicts"]:
+            raise Failure(f"{case['name']}: verdict {case['verdict']} is not in Error Semantics")
+        result = decide(case, corpus, model, off)
+        if result is None:
+            raise Failure(f"{case['name']}: accepted, declared {case['verdict']}")
+        rule, verdict = result
+        if verdict != case["verdict"]:
+            raise Failure(f"{case['name']}: refused as {verdict}, declared {case['verdict']}")
+        # Not also refused for an earlier reason: with this rule off, the case
+        # is accepted or refused only by a later rule.
+        later = decide(case, corpus, model, off | {rule})
+        if later is not None and rank.index(later[0]) <= rank.index(rule):
+            raise Failure(f"{case['name']}: with {rule} off it is refused by {later[0]}")
+        reached.setdefault(case["purpose"], set()).add(verdict)
+        size = len(case["message"].encode())
+        if rule == "size" and size == model["limit"] + 1:
+            # One not JSON pins the size check before parsing; one refused by a
+            # verdict other than malformed with size off shows a device that
+            # skips the size check is caught.
+            if later is not None and later[0] == "form":
+                over_unparsed = True
+            elif later is not None and later[1] != "malformed":
+                over_parsed = True
+        try:
+            top = json.loads(case["message"])
+        except ValueError:
+            top = None
+        if (rule == "form" and case["purpose"] == "firmware_command" and isinstance(top, dict)
+                and "signature" in top and "signatures" not in top):
+            v2_form = True
+        if (rule == "form" and case["purpose"] == "firmware_provisioning_approval"
+                and isinstance(top, dict) and isinstance(top.get("approval"), dict)
+                and top["approval"].get("v") == 1):
+            approval_v1 = True
+
+    for purpose in OBJECT_OF:
+        for step in model["steps"]:
+            if (purpose, step) not in accepted:
+                raise Failure(f"coverage: no {purpose} accepted at {step}")
+    missing = set(model["suite_verdicts"]) - reached.get("firmware_command", set())
+    if missing:
+        raise Failure(f"coverage: no command refused as {sorted(missing)}")
+    if not over_unparsed:
+        raise Failure("coverage: no unparseable message one byte over the limit refused at the size step")
+    if not over_parsed:
+        raise Failure("coverage: no message one byte over the limit that, without the size step, "
+                      "is refused for another verdict")
+    if not v2_form:
+        raise Failure("coverage: no v2-form command refused as malformed")
+    if not approval_v1:
+        raise Failure("coverage: no approval at v 1 refused")
+    for purpose in OBJECT_OF:
+        largest = max(s for (p, _), sizes in accepted.items() if p == purpose for s in sizes)
+        if corpus["largest_accepted_size"].get(purpose) != largest:
+            raise Failure(f"largest_accepted_size for {purpose} is not the measured {largest}")
+        if largest > model["limit"]:
+            raise Failure(f"the largest accepted {purpose} exceeds the limit")
+        if model["measured"][purpose] != largest:
+            raise Failure(f"firmware-commands/v3.md states {model['measured'][purpose]} bytes "
+                          f"for {purpose}; the corpus measures {largest}")
+
+
+def run(corpus_bytes: bytes, model: dict, off: frozenset[str] = frozenset()) -> None:
+    if hashlib.sha256(corpus_bytes).hexdigest() != model["pin"]:
+        raise Failure("corpus digest differs from the one firmware-commands/v3.md pins")
+    check(json.loads(corpus_bytes), model, off)
+
+
+# --- mutations ----------------------------------------------------------------
+
+def mutations(corpus_bytes: bytes, model: dict) -> int:
+    base = json.loads(corpus_bytes)
+
+    def corpus_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            mutated = copy.deepcopy(base)
+            edit(mutated)
+            check(mutated, model)
+        return go
+
+    def find(name: str) -> Callable[[dict], dict]:
+        return lambda c: next(x for x in c["cases"] + c["reject_cases"] if x["name"] == name)
+
+    def drop(name: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            for coll in ("cases", "reject_cases"):
+                c[coll] = [x for x in c[coll] if x["name"] != name]
+        return go
+
+    def flip(name: str, index: int) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            case = find(name)(c)
+            top = json.loads(case["message"])
+            ident, text = top["signatures"][index].split(":", 1)
+            raw = bytearray(base64.b64decode(text))
+            raw[10] ^= 1
+            top["signatures"][index] = ident + ":" + base64.b64encode(bytes(raw)).decode()
+            case["message"] = canonical(top)
+        return go
+
+    def move_to_cases(name: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            case = find(name)(c)
+            c["reject_cases"].remove(case)
+            c["cases"].append({k: v for k, v in case.items() if k != "verdict"})
+        return go
+
+    def text_mutant(key: str, old: str, new: str) -> Callable[[], None]:
+        def go() -> None:
+            texts = contract_texts()
+            if old not in texts[key]:
+                raise AssertionError(f"mutant target missing from {key}: {old!r}")
+            texts[key] = texts[key].replace(old, new, 1)
+            check(base, contract_model(texts))
+        return go
+
+    def model_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            mutated = copy.deepcopy(model)
+            edit(mutated)
+            run(corpus_bytes, mutated)
+        return go
+
+    def off(*rules: str) -> Callable[[], None]:
+        return lambda: run(corpus_bytes, model, frozenset(rules))
+
+    s1 = "| S1 | `ed25519` | `ed25519`, `ml-dsa-65` | `ed25519` |"
+    s3 = "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` |"
+    cases: list[tuple[str, Callable[[], None]]] = [
+        # corpus
+        ("accepted command dropped", corpus_mutant(drop("s3_command"))),
+        ("accepted S1 liveness dropped", corpus_mutant(drop("s1_liveness"))),
+        ("over-limit case dropped", corpus_mutant(drop("over_size_limit"))),
+        ("unparsed over-limit case dropped", corpus_mutant(drop("over_size_limit_unparsed"))),
+        ("v2-form case dropped", corpus_mutant(drop("v2_form"))),
+        ("approval v1 case dropped", corpus_mutant(drop("approval_v1"))),
+        ("both unknown_signer cases dropped", corpus_mutant(
+            lambda c: (drop("signer_no_anchor")(c), drop("signer_no_mldsa_key")(c)))),
+        ("unknown_algorithm case dropped", corpus_mutant(drop("set_unknown_algorithm"))),
+        ("ed25519 bit flipped, still accepted", corpus_mutant(flip("s2_command", 0))),
+        ("ml-dsa-65 bit flipped, still accepted", corpus_mutant(flip("s3_liveness", 1))),
+        ("optional ml-dsa-65 flipped at S1, still accepted",
+         corpus_mutant(flip("s1_command_dual_signed", 1))),
+        ("approval ml-dsa bit flipped", corpus_mutant(flip("s3_approval", 1))),
+        ("bad signature moved to accepted", corpus_mutant(move_to_cases("bad_mldsa_component"))),
+        ("rogue signer moved to accepted", corpus_mutant(move_to_cases("rogue_signer"))),
+        ("device key replaced with hash bytes", corpus_mutant(
+            lambda c: c["key_sets"]["device"].update(
+                ed25519=base64.b64encode(hashlib.sha256(b"device key placeholder").digest()).decode()))),
+        ("device key dropped", corpus_mutant(lambda c: c["key_sets"].pop("device"))),
+        ("an approval names another device key", corpus_mutant(
+            lambda c: find("s2_approval")(c).update(message=find("s2_approval")(c)["message"].replace(
+                c["key_sets"]["device"]["ed25519"], c["key_sets"]["rogue"]["ed25519"])))),
+        ("verdict swapped: missing for not-accepted", corpus_mutant(
+            lambda c: find("precedence_not_accepted_over_missing")(c).update(
+                verdict="missing_required_component"))),
+        ("verdict swapped: bad_signature for unknown_signer", corpus_mutant(
+            lambda c: find("signer_no_mldsa_key")(c).update(verdict="bad_signature"))),
+        ("verdict swapped: malformed_signature_set for unknown_algorithm", corpus_mutant(
+            lambda c: find("set_unknown_algorithm")(c).update(verdict="malformed_signature_set"))),
+        ("verdict swapped: malformed for malformed_signature_set", corpus_mutant(
+            lambda c: find("set_empty")(c).update(verdict="malformed"))),
+        ("verdict outside the table", corpus_mutant(
+            lambda c: find("bad_mldsa_component")(c).update(verdict="signature_invalid"))),
+        ("corpus S3 policy loosened", corpus_mutant(
+            lambda c: c["steps"]["S3"].update(required=["ed25519"]))),
+        ("case policy edited", corpus_mutant(
+            lambda c: find("s1_command")(c)["context"].update(
+                policy={"generation": 3, "accepted": ["ed25519", "ml-dsa-65"],
+                        "required": ["ed25519", "ml-dsa-65"]}))),
+        ("corpus domain changed", corpus_mutant(
+            lambda c: c["domains"].update(firmware_command="ori.firmware_command.v2"))),
+        ("corpus size limit changed", corpus_mutant(lambda c: c.update(size_limit=16384))),
+        ("largest size misstated", corpus_mutant(
+            lambda c: c["largest_accepted_size"].update(firmware_command=4734))),
+        ("anchor key replaced by rogue", corpus_mutant(
+            lambda c: find("s2_command")(c)["context"]["runtime_anchor"].update(
+                {"ed25519": c["key_sets"]["rogue"]["ed25519"]}))),
+        ("authority key replaced by runtime's", corpus_mutant(
+            lambda c: c["key_sets"]["authority"].update(
+                {"ed25519": c["key_sets"]["runtime"]["ed25519"]}))),
+        ("command high-water raised", corpus_mutant(
+            lambda c: find("s1_command")(c)["context"].update(command_high_water=101))),
+        ("device id changed", corpus_mutant(
+            lambda c: find("s2_liveness")(c)["context"].update(device_id="ori-fw-other"))),
+        ("message gains whitespace", corpus_mutant(
+            lambda c: find("s1_command")(c).update(
+                message=find("s1_command")(c)["message"].replace(",\"signatures\"", ", \"signatures\"")))),
+        ("size field misstated", corpus_mutant(lambda c: find("s1_command")(c).update(size=1))),
+        # rules switched off
+        ("rule off: size", off("size")),
+        ("rule off: form", off("form")),
+        ("rule off: set is a list", off("rule1")),
+        ("rule off: unknown identifier", off("rule2")),
+        ("rule off: signature length", off("rule4")),
+        ("rule off: duplicate", off("rule5")),
+        ("rule off: registry order", off("rule6")),
+        ("rule off: accepted set", off("algorithm_not_accepted")),
+        ("rule off: required set", off("missing_required_component")),
+        ("rule off: signer selection", off("signer")),
+        ("rule off: signature verification", off("bad_signature")),
+        # model
+        ("model: verification order size after form", model_mutant(
+            lambda m: m.update(order=["form", "size", "device", "suite", "post"]))),
+        ("model: suite order not-accepted after missing", model_mutant(
+            lambda m: m.update(suite_order=["malformed_signature_set", "missing_required_component",
+                                            "algorithm_not_accepted", "signer", "bad_signature"]))),
+        ("model: signer after signature", model_mutant(
+            lambda m: m.update(suite_order=["malformed_signature_set", "algorithm_not_accepted",
+                                            "missing_required_component", "bad_signature", "signer"]))),
+        ("model: S3 read as requiring ed25519 only", model_mutant(
+            lambda m: m["steps"]["S3"].update(required=["ed25519"]))),
+        ("model: limit raised", model_mutant(lambda m: m.update(limit=20000))),
+        ("model: domain swapped", model_mutant(lambda m: m["domains"].update(
+            firmware_command="ori.firmware_liveness.v3"))),
+        ("corpus digest pin wrong", model_mutant(lambda m: m.update(pin="0" * 64))),
+        # text: values read from the text
+        ("text: size limit changed", text_mutant("v3", "at most **12,288 bytes** as received",
+                                                 "at most **12,289 bytes** as received")),
+        ("text: command domain changed", text_mutant(
+            "v3", "| `ori.firmware_command.v3`, one", "| `ori.firmware_cmd.v3`, one")),
+        ("text: S1 row requires both", text_mutant(
+            "v3", s1, "| S1 | `ed25519` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` |")),
+        ("text: S3 row requires ed25519 only", text_mutant(
+            "v3", s3, "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519` |")),
+        ("text: ML-DSA set changed", text_mutant(
+            "v3", "Every purpose uses `ml-dsa-65`.", "Every purpose uses `ml-dsa-87`.")),
+        ("text: verdict row dropped", text_mutant(
+            "v3", "| `unknown_signer` | The device", "| `unknown_signerx` | The device")),
+        ("text: measured approval size changed", text_mutant(
+            "v3", "approval 7,469 bytes", "approval 7,470 bytes")),
+        ("text: digest pin changed", text_mutant(
+            "v3", "Its SHA-256 is\n`", "Its SHA-256 is\n`0")),
+        ("text: v3 order of checks swapped", text_mutant(
+            "v3", "1. **Size**, under [Size](#size). A larger message is `malformed`.\n"
+                  "2. **Form**",
+            "1. **Form**, x.\n2. **Size**")),
+        ("text: suite order swapped", text_mutant(
+            "suite", "2. **`algorithm_not_accepted`.**", "2. **`missing_required_component`.**")),
+        # text: pins
+        ("pin: size sentence weakened", text_mutant(
+            "v3", "A device refuses a larger one\nbefore parsing it", "A device may refuse a larger one\nbefore parsing it")),
+        ("pin: no-merge sentence removed", text_mutant(
+            "v3", "because the suite forbids merging two\n   of them into one reason", "")),
+        ("pin: unknown_signer rule changed", text_mutant(
+            "v3", "refuses the command as `unknown_signer`", "refuses the command as `bad_signature`")),
+        ("pin: no other key tried removed", text_mutant(
+            "v3", "and no other key is tried", "and another key may be tried")),
+        ("pin: wire grammar order", text_mutant(
+            "v3", "in\n  that order, which is lexicographic", "in\n  any order")),
+        ("pin: approval v1 refusal", text_mutant(
+            "v3", "is refused by a device of this version, and registers\n  nothing",
+            "is accepted by a device of this version")),
+        ("pin: liveness v 2 only", text_mutant(
+            "v3", "which is the only `v` a device declaring this version accepts",
+            "which a device declaring this version accepts")),
+        ("pin: every component verified", text_mutant(
+            "suite", "Every component present is verified, not only the required ones.",
+            "Only the required components are verified.")),
+        ("pin: suite no-merge", text_mutant(
+            "suite", "MUST NOT merge two of them into one reason", "MAY merge two of them")),
+        ("pin: approval canonical order", text_mutant(
+            "v1", "fixed field order (the\n  lexicographic canonical order shown)",
+            "any field order")),
+    ]
+    survived = 0
+    for label, mutant in cases:
+        try:
+            mutant()
+        except (Failure, KeyError, StopIteration, ValueError) as refused:
+            print(f"refused  {label}: {refused}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    print(f"{len(cases)} mutants")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    try:
+        model = contract_model()
+    except (Failure, ValueError, AttributeError) as failure:
+        print(f"firmware-commands/v3 contracts: {failure}")
+        return 1
+    corpus_bytes = CORPUS.read_bytes()
+    try:
+        run(corpus_bytes, model)
+    except Failure as failure:
+        print(f"firmware-commands/v3 signature-set corpus: {failure}")
+        return 1
+    corpus = json.loads(corpus_bytes)
+    print(
+        f"firmware-commands/v3 signature-set corpus: {len(corpus['cases'])} cases accepted, "
+        f"{len(corpus['reject_cases'])} refusals each for its declared verdict and no earlier rule"
+    )
+    if argv == ["--mutations"]:
+        survived = mutations(corpus_bytes, model)
+        if survived:
+            print(f"{survived} mutant(s) survived")
+            return 1
+        print("every mutant refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
