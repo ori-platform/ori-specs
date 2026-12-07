@@ -52,6 +52,7 @@ whole contract.
 | Evidence Transport | [evidence-transport/v2.md](evidence-transport/v2.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `partial` at assessed implementation snapshot `43f03e8` (4 missing requirements), gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-10-01), audit `complete` |
 | Firmware commands | [firmware-commands/v1.md](firmware-commands/v1.md) | `draft` | producer (runtime) `shipped` in v2.1.0, claimed, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-07-17), audit `complete` |
 | Firmware commands | [firmware-commands/v2.md](firmware-commands/v2.md) | `draft` | producer (runtime) `implemented-unreleased`, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, `unassessed` | `amendable` |
+| Firmware commands (signature suite) | [firmware-commands/v3.md](firmware-commands/v3.md) | `draft` | none recorded | `amendable` |
 | Firmware command results | [firmware-command-result/v1.md](firmware-command-result/v1.md) | `draft` | none recorded | `amendable` |
 | Firmware MQTT transport-identity provisioning | [firmware-mqtt-provisioning/v1.md](firmware-mqtt-provisioning/v1.md) | `draft` | issuer (runtime) `shipped` in v2.1.0, claimed, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-07-23), audit `complete` |
 | Firmware MQTT transport-identity provisioning (certificate lifecycle) | [firmware-mqtt-provisioning/v2.md](firmware-mqtt-provisioning/v2.md) | `draft` | none recorded | `amendable` |
@@ -62,7 +63,7 @@ whole contract.
 | Gateway config surface | [gateway-config/v1.md](gateway-config/v1.md) | `draft` | gateway `implemented-unreleased`, `non-conforming` at assessed current snapshot `4c28c93` (1 divergence) | `frozen` (2026-06-09), audit `complete` |
 | Gateway config surface | [gateway-config/v2.md](gateway-config/v2.md) | `draft` | gateway `implemented-unreleased`, `non-conforming` at assessed implementation snapshot `a0dd23c` (7 divergences); current `f9d4581` unassessed | `amendable` |
 | Gateway Evidence Carriage | [gateway-evidence-carriage/v1.md](gateway-evidence-carriage/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
-| Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | none recorded | `amendable` |
+| Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway MQTT canonical JSON | [gateway-mqtt-canonical-json/v1.md](gateway-mqtt-canonical-json/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.3, `unassessed`, gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | LAN application API | [lan-app-api/v1.md](lan-app-api/v1.md) | `draft` | none recorded | `amendable` |
 | Offline Tier C tokens | [offline-tokens/v1.md](offline-tokens/v1.md) | `draft` | verifier (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
