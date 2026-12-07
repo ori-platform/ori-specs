@@ -1,0 +1,667 @@
+#!/usr/bin/env python3
+"""Generate tier-c-approvers/signature-set-vectors-v2.json.
+
+The corpus for tier-c-approvers/v2 and operator-socket/v4: approver registry
+requests whose enrolment authorization, possession object and revocation are
+signature sets under signature-suite/v1, at each migration step S1 to S3, and
+the code the runtime answers each with.
+
+Ed25519 is signed here by this script's own RFC 8032 code; ML-DSA by
+dilithium-py. The independent checker verifies with pyca/cryptography, so two
+implementations stand on either side of every vector.
+
+    python3 scripts/generate-tier-c-approver-signature-vectors-v2          # write
+    python3 scripts/generate-tier-c-approver-signature-vectors-v2 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "tier-c-approvers" / "signature-set-vectors-v2.json"
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+REGISTRY = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+BOUND = 16384
+DOMAINS = {
+    "tier_c_approver_enrol": b"ori.tier_c_approver.enrol.v2",
+    "tier_c_approver_possession": b"ori.tier_c_approver.possession.v2",
+    "tier_c_approver_revoke": b"ori.tier_c_approver.revoke.v2",
+}
+STEPS = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S2": {"generation": 2, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S3": {"generation": 3, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519", "ml-dsa-65"]},
+}
+REVOKE_POLICY = {"generation": 1, "accepted": ["ed25519"], "required": ["ed25519"]}
+DEVICE_ID = "ori-runtime-site-01"
+SITE_ID = "site-lagos-07"
+
+# --- Ed25519, RFC 8032 section 5.1, signing only ------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_GY = 4 * pow(5, _P - 2, _P) % _P
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _recover_x(y: int, sign: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_G = (_recover_x(_GY, 0), _GY, 1, _recover_x(_GY, 0) * _GY % _P)
+
+
+def _add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s, point):
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _encode(point) -> bytes:
+    x, y, z, _ = point
+    zi = pow(z, _P - 2, _P)
+    x, y = x * zi % _P, y * zi % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(seed: bytes):
+    h = _sha512(seed)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    return _encode(_mul(_expand(seed)[0], _G))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(seed)
+    public = _encode(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _encode(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    return big_r + int.to_bytes((r + k * a) % _L, 32, "little")
+
+
+# --- Keys and signing ---------------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.tier_c_approvers.v2.vectors\x00" + label.encode()).digest()
+
+
+class KeySet:
+    def __init__(self, label: str, algorithms: tuple[str, ...]):
+        self.keys: dict[str, tuple[bytes, object]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            if alg == "ed25519":
+                self.keys[alg] = (ed25519_public(s), s)
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+                self.keys[alg] = (public, private)
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.keys[alg][0])
+
+    def sign(self, alg: str, data: bytes) -> bytes:
+        private = self.keys[alg][1]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)  # type: ignore[arg-type]
+        return MLDSA[alg].sign(private, data, deterministic=True)  # type: ignore[arg-type]
+
+    def signing_keys(self, algs: tuple[str, ...] = ("ed25519", "ml-dsa-65")) -> dict[str, str]:
+        return {a: self.public_b64(a) for a in algs if a in self.keys}
+
+    def entry(self) -> dict[str, str]:
+        return {alg: self.public_b64(alg) for alg in self.keys}
+
+
+ALICE = KeySet("alice", ("ed25519", "ml-dsa-65", "ml-dsa-87"))  # enrolled, both keys
+BOB = KeySet("bob", ("ed25519",))                                # carried over from v1
+CAROL = KeySet("carol", ("ed25519", "ml-dsa-65", "ml-dsa-87"))  # candidate, both keys
+DAVE = KeySet("dave", ("ed25519",))                              # candidate, Ed25519 alone
+ERIN = KeySet("erin", ("ed25519", "ml-dsa-65"))                  # candidate for challenge cases
+OLD = KeySet("old", ("ed25519",))                                # a removed credential
+ROGUE = KeySet("rogue", ("ed25519", "ml-dsa-65"))
+ANCHOR = KeySet("anchor-current", ("ed25519", "ml-dsa-65"))
+ANCHOR_PREVIOUS = KeySet("anchor-previous", ("ed25519",))
+ANCHOR_OTHER = KeySet("anchor-other-class", ("ed25519",))
+SETS = {"alice": ALICE, "bob": BOB, "carol": CAROL, "dave": DAVE, "erin": ERIN, "old": OLD,
+        "rogue": ROGUE, "anchor-current": ANCHOR, "anchor-previous": ANCHOR_PREVIOUS,
+        "anchor-other-class": ANCHOR_OTHER}
+
+# An Ed25519 public key that admission refuses: the identity point, small order.
+SMALL_ORDER_KEY = b64(bytes([1]) + bytes(31))
+
+
+def negated(key_b64: str) -> str:
+    raw = bytearray(base64.b64decode(key_b64))
+    raw[31] ^= 0x80
+    return b64(bytes(raw))
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def suite_of(algorithms: list[str]) -> str:
+    return ",".join(a for a in REGISTRY if a in algorithms)
+
+
+def sign_set(keys: KeySet, purpose: str, obj: dict, algorithms: list[str]) -> list[str]:
+    body = {k: v for k, v in obj.items() if k != "signatures"}
+    message = DOMAINS[purpose] + b"\x00" + canonical(body)
+    ordered = [a for a in REGISTRY if a in algorithms]
+    data = SUITE_DOMAIN + b"\x00" + suite_of(ordered).encode() + b"\x00" + message
+    return [f"{alg}:{b64(keys.sign(alg, data))}" for alg in ordered]
+
+
+def flip(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 1
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+def noncanonical(component: str) -> str:
+    alg, text = component.split(":", 1)
+    assert text.endswith("==")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    last = text[-3]
+    return f"{alg}:{text[:-3]}{alphabet[alphabet.index(last) ^ 1]}=="
+
+
+def request(obj: dict) -> str:
+    return json.dumps(obj, separators=(",", ":"), ensure_ascii=False)
+
+
+# --- Registries, anchors and challenges ----------------------------------------
+
+EPOCH = b64(hashlib.sha256(b"epoch 1").digest()[:16])
+
+
+def credential(approver: str, cred: str, keys: KeySet, seq: int,
+               algs: tuple[str, ...] = ("ed25519", "ml-dsa-65")) -> dict:
+    return {"approver_id": approver, "credential_id": cred, "channel": "lan_ed25519",
+            "signing_keys": keys.signing_keys(algs), "sequence": seq}
+
+
+REGISTRIES = {
+    "empty": {"device_id": DEVICE_ID, "site_id": SITE_ID, "identity_epoch": EPOCH,
+              "registry_revision": 3, "last_external_revision": 0, "credentials": [],
+              "tombstones": {"approver_ids": [], "credential_ids": [], "ed25519": []}},
+    "populated": {"device_id": DEVICE_ID, "site_id": SITE_ID, "identity_epoch": EPOCH,
+                  "registry_revision": 7, "last_external_revision": 4,
+                  "credentials": [credential("ap-alice", "cr-alice", ALICE, 1),
+                                  credential("ap-bob", "cr-bob", BOB, 2, ("ed25519",))],
+                  "tombstones": {"approver_ids": ["ap-old"], "credential_ids": ["cr-old"],
+                                 "ed25519": [OLD.public_b64("ed25519")]}},
+}
+# At S3 every active LAN credential holds an ML-DSA key, as Migration requires
+# before the runtime moves: bob's Ed25519-only credential has been revoked.
+REGISTRIES["s3"] = {"device_id": DEVICE_ID, "site_id": SITE_ID, "identity_epoch": EPOCH,
+                    "registry_revision": 8, "last_external_revision": 5,
+                    "credentials": [credential("ap-alice", "cr-alice", ALICE, 1)],
+                    "tombstones": {"approver_ids": ["ap-old"], "credential_ids": ["cr-bob", "cr-old"],
+                                   "ed25519": sorted([BOB.public_b64("ed25519"), OLD.public_b64("ed25519")])}}
+ANCHORS = {"current": ANCHOR.signing_keys(("ed25519",)),
+           "previous": ANCHOR_PREVIOUS.signing_keys(("ed25519",)),
+           "other_class": ANCHOR_OTHER.signing_keys(("ed25519",))}
+
+
+def challenge(name: str, registry: str, operation: str, candidate: dict) -> dict:
+    reg = REGISTRIES[registry]
+    return {"v": 2, "challenge_id": b64(hashlib.sha256(name.encode()).digest()[:16]),
+            "device_id": DEVICE_ID, "site_id": SITE_ID, "identity_epoch": reg["identity_epoch"],
+            "operation": operation, "registry_revision": reg["registry_revision"],
+            "candidates": [candidate]}
+
+
+def challenge_sha256(ch: dict) -> str:
+    return hashlib.sha256(canonical(ch)).hexdigest()
+
+
+def lan_candidate(approver: str, cred: str, keys: KeySet,
+                  algs: tuple[str, ...] = ("ed25519", "ml-dsa-65")) -> dict:
+    return {"approver_id": approver, "credential_id": cred, "channel": "lan_ed25519",
+            "signing_keys": keys.signing_keys(algs)}
+
+
+def possession(ch: dict, keys: KeySet, algs: list[str], purpose: str = "tier_c_approver_possession",
+               **override) -> dict:
+    obj = {"v": 2, "challenge_id": ch["challenge_id"], "challenge_sha256": challenge_sha256(ch),
+           "candidate_credential_id": ch["candidates"][0]["credential_id"]}
+    obj.update(override)
+    obj["signatures"] = sign_set(keys, purpose, obj, algs)
+    return obj
+
+
+def authorization(ch: dict, cred: str, keys: KeySet, algs: list[str],
+                  purpose: str = "tier_c_approver_enrol", **override) -> dict:
+    obj = {"v": 2, "challenge_id": ch["challenge_id"], "challenge_sha256": challenge_sha256(ch),
+           "authorizer_credential_id": cred}
+    obj.update(override)
+    obj["signatures"] = sign_set(keys, purpose, obj, algs)
+    return obj
+
+
+def revocation(revision: int, targets: list[str], signing_keys: dict, signer: KeySet,
+               algs: list[str], **override) -> dict:
+    obj = {"v": 2, "device_id": DEVICE_ID, "site_id": SITE_ID, "identity_epoch": EPOCH,
+           "revision": revision, "targets": targets, "signing_keys": signing_keys}
+    obj.update(override)
+    obj["signatures"] = sign_set(signer, "tier_c_approver_revoke", obj, algs)
+    return obj
+
+
+# --- Cases ---------------------------------------------------------------------
+
+CASES: list[dict] = []
+BOTH = ["ed25519", "ml-dsa-65"]
+ED = ["ed25519"]
+
+
+def case(name: str, step: str, registry: str, req: dict, expected: dict, note: str,
+         ch: dict | None = None) -> None:
+    text = request(req)
+    CASES.append({"name": name, "note": note, "step": step, "registry": registry,
+                  "challenge": ch, "request": text, "size": len(text.encode()),
+                  "expected": expected})
+
+
+def ok(registry: str, status: str, **extra) -> dict:
+    result = {"status": status, "registry_revision": REGISTRIES[registry]["registry_revision"] + 1}
+    result.update(extra)
+    return {"ok": True, "result": result}
+
+
+def code(c: str) -> dict:
+    return {"ok": False, "code": c}
+
+
+def local_seed(ch: dict, poss: dict) -> dict:
+    return {"operation": "approver_registry_local_seed", "challenge_id": ch["challenge_id"],
+            "candidate": ch["candidates"][0], "possession": poss}
+
+
+def enrol(ch: dict, authz: dict | None, poss: dict | None) -> dict:
+    return {"operation": "approver_registry_enrol", "challenge_id": ch["challenge_id"],
+            "candidate": ch["candidates"][0], "authorization": authz, "possession": poss}
+
+
+def revoke(doc: dict) -> dict:
+    return {"operation": "approver_registry_revoke", "document": doc}
+
+
+def build() -> dict:
+    CASES.clear()
+
+    # --- local_seed, on the empty registry ---------------------------------------
+    def seed_case(name, step, cand, poss_fn, expected, note):
+        ch = challenge(name, "empty", "local_seed", cand)
+        case(name, step, "empty", local_seed(ch, poss_fn(ch)), expected, note, ch)
+
+    carol = lan_candidate("ap-carol", "cr-carol", CAROL)
+    dave = lan_candidate("ap-dave", "cr-dave", DAVE, ("ed25519",))
+    for step in ("S1", "S2", "S3"):
+        seed_case(f"{step.lower()}_local_seed_both_keys", step, carol,
+                  lambda ch: possession(ch, CAROL, BOTH), ok("empty", "seeded"),
+                  "a candidate holding both keys signs its possession with both")
+    seed_case("s1_local_seed_ed25519_only", "S1", dave, lambda ch: possession(ch, DAVE, ED),
+              ok("empty", "seeded"), "a candidate holding Ed25519 alone, at S1")
+    seed_case("seed_possession_omits_candidate_member", "S1", carol,
+              lambda ch: possession(ch, CAROL, ED), code("missing_required_component"),
+              "at S1 the policy requires Ed25519 alone, but every candidate member must sign")
+    seed_case("seed_s3_ed25519_only_candidate", "S3", dave, lambda ch: possession(ch, DAVE, ED),
+              code("missing_required_component"), "at S3 the policy requires ml-dsa-65")
+    seed_case("seed_component_without_candidate_key", "S1", dave,
+              lambda ch: dict(possession(ch, DAVE, ED),
+                              signatures=sign_set(DAVE, "tier_c_approver_possession",
+                                                  possession(ch, DAVE, ED), ED)
+                              + [sign_set(ROGUE, "tier_c_approver_possession",
+                                          possession(ch, DAVE, ED), BOTH)[1]]),
+              code("unknown_signer"),
+              "an ml-dsa-65 component for a candidate whose signing_keys holds no ML-DSA key")
+    seed_case("seed_set_empty", "S1", carol, lambda ch: dict(possession(ch, CAROL, BOTH), signatures=[]),
+              code("malformed_signature_set"), "an empty set")
+    seed_case("seed_set_not_a_list", "S1", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=possession(ch, CAROL, BOTH)["signatures"][0]),
+              code("malformed_signature_set"), "signatures is a string, not a list")
+    seed_case("seed_set_unknown_algorithm", "S1", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=[possession(ch, CAROL, BOTH)["signatures"][0],
+                                          "ml-dsa-44:" + possession(ch, CAROL, BOTH)["signatures"][1].split(":", 1)[1]]),
+              code("unknown_algorithm"), "an identifier the suite does not define")
+    seed_case("seed_set_component_without_colon", "S1", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=[possession(ch, CAROL, BOTH)["signatures"][0].replace(":", "", 1),
+                                          possession(ch, CAROL, BOTH)["signatures"][1]]),
+              code("unknown_algorithm"), "a component with no colon breaks the suite's rule 2")
+    seed_case("seed_set_out_of_order", "S1", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=list(reversed(possession(ch, CAROL, BOTH)["signatures"]))),
+              code("malformed_signature_set"), "components out of registry order")
+    seed_case("seed_set_noncanonical_base64", "S1", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=[noncanonical(possession(ch, CAROL, BOTH)["signatures"][0]),
+                                          possession(ch, CAROL, BOTH)["signatures"][1]]),
+              code("malformed_signature_set"), "an Ed25519 component with nonzero padding bits")
+    seed_case("seed_not_accepted_before_missing", "S1", carol,
+              lambda ch: possession(ch, CAROL, ["ed25519", "ml-dsa-87"]),
+              code("algorithm_not_accepted"),
+              "ml-dsa-87 is not accepted, decided before the candidate's missing ml-dsa-65")
+    seed_case("seed_bad_mldsa_component", "S2", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=[possession(ch, CAROL, BOTH)["signatures"][0],
+                                          flip(possession(ch, CAROL, BOTH)["signatures"][1])]),
+              code("signature_invalid"), "a valid Ed25519 component does not compensate")
+    seed_case("seed_bad_ed25519_component", "S2", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=[flip(possession(ch, CAROL, BOTH)["signatures"][0]),
+                                          possession(ch, CAROL, BOTH)["signatures"][1]]),
+              code("signature_invalid"), "an invalid Ed25519 component")
+    seed_case("seed_rogue_signer", "S2", carol,
+              lambda ch: dict(possession(ch, CAROL, BOTH),
+                              signatures=sign_set(ROGUE, "tier_c_approver_possession",
+                                                  possession(ch, CAROL, BOTH), BOTH)),
+              code("signature_invalid"), "signed by a key set the candidate does not name")
+    seed_case("seed_signed_in_enrol_domain", "S2", carol,
+              lambda ch: possession(ch, CAROL, BOTH, purpose="tier_c_approver_enrol"),
+              code("signature_invalid"), "a possession signed in the enrolment domain")
+    seed_case("seed_candidate_key_inadmissible", "S1",
+              {"approver_id": "ap-zed", "credential_id": "cr-zed", "channel": "lan_ed25519",
+               "signing_keys": {"ed25519": SMALL_ORDER_KEY}},
+              lambda ch: possession(ch, DAVE, ED), code("signature_invalid"),
+              "the candidate's Ed25519 member is a small-order key, refused by admission")
+    seed_case("seed_possession_id_mismatch", "S1", carol,
+              lambda ch: possession(ch, CAROL, BOTH, candidate_credential_id="cr-other"),
+              code("possession_invalid"), "the possession names another credential ID")
+    seed_case("seed_possession_v1_form", "S1", carol,
+              lambda ch: {"v": 1, "challenge_id": ch["challenge_id"],
+                          "challenge_sha256": challenge_sha256(ch),
+                          "candidate_credential_id": "cr-carol",
+                          "signature": possession(ch, CAROL, ED)["signatures"][0].split(":", 1)[1]},
+              code("invalid_arguments"), "v3's possession form, with signature and v 1")
+    seed_case("seed_signing_keys_extra_member", "S1",
+              dict(carol, signing_keys=dict(carol["signing_keys"],
+                                            **{"ml-dsa-87": CAROL.public_b64("ml-dsa-87")})),
+              lambda ch: possession(ch, CAROL, BOTH), code("invalid_arguments"),
+              "signing_keys holds a member outside ed25519 and ml-dsa-65")
+    seed_case("seed_signing_keys_short_mldsa", "S1",
+              dict(carol, signing_keys={"ed25519": carol["signing_keys"]["ed25519"],
+                                        "ml-dsa-65": b64(base64.b64decode(carol["signing_keys"]["ml-dsa-65"])[:-1])}),
+              lambda ch: possession(ch, CAROL, BOTH), code("invalid_arguments"),
+              "an ML-DSA-65 key one byte short")
+    seed_case("seed_signing_keys_without_ed25519", "S1",
+              dict(carol, signing_keys={"ml-dsa-65": carol["signing_keys"]["ml-dsa-65"]}),
+              lambda ch: possession(ch, CAROL, ["ml-dsa-65"]), code("invalid_arguments"),
+              "signing_keys without its required ed25519 member")
+
+    # --- enrol, on the populated registry ----------------------------------------
+    def enrol_case(name, step, authz_fn, poss_fn, expected, note, cand=carol):
+        registry = "s3" if step == "S3" else "populated"
+        ch = challenge(name, registry, "enrol", cand)
+        expected = ok(registry, "enrolled") if expected.get("ok") else expected
+        case(name, step, registry, enrol(ch, authz_fn(ch), poss_fn(ch)), expected, note, ch)
+
+    good_poss = lambda ch: possession(ch, CAROL, BOTH)  # noqa: E731
+    for step in ("S2", "S3"):
+        enrol_case(f"{step.lower()}_enrol_by_alice", step,
+                   lambda ch: authorization(ch, "cr-alice", ALICE, BOTH), good_poss,
+                   ok("populated", "enrolled"), "an authorizer holding both keys signs with both")
+    enrol_case("s1_enrol_by_carried_over_credential", "S1",
+               lambda ch: authorization(ch, "cr-bob", BOB, ED), good_poss,
+               ok("populated", "enrolled"), "a v1 credential carried over, Ed25519 alone, at S1")
+    enrol_case("s1_enrol_alice_ed25519_only", "S1",
+               lambda ch: authorization(ch, "cr-alice", ALICE, ED), good_poss,
+               ok("populated", "enrolled"), "at S1 an authorizer may omit its accepted ml-dsa-65")
+    enrol_case("enrol_s3_ed25519_only_set", "S3",
+               lambda ch: authorization(ch, "cr-alice", ALICE, ED), good_poss,
+               code("missing_required_component"),
+               "at S3 an authorization signed with Ed25519 alone lacks ml-dsa-65")
+    enrol_case("enrol_authorizer_component_without_key", "S1",
+               lambda ch: dict(authorization(ch, "cr-bob", BOB, ED),
+                               signatures=authorization(ch, "cr-bob", BOB, ED)["signatures"]
+                               + [authorization(ch, "cr-bob", ROGUE, BOTH)["signatures"][1]]),
+               good_poss, code("unknown_signer"),
+               "an ml-dsa-65 component from an authorizer holding no ML-DSA key")
+    enrol_case("enrol_authorization_challenge_mismatch", "S2",
+               lambda ch: authorization(ch, "cr-alice", ALICE, BOTH, challenge_sha256="0" * 64),
+               good_poss, code("signature_invalid"),
+               "the authorization names another challenge digest, decided before its set")
+    enrol_case("enrol_authorization_not_accepted", "S2",
+               lambda ch: authorization(ch, "cr-alice", ALICE, ["ed25519", "ml-dsa-87"]), good_poss,
+               code("algorithm_not_accepted"), "ml-dsa-87 is outside the accepted set")
+    enrol_case("enrol_authorization_bad_mldsa", "S2",
+               lambda ch: dict(authorization(ch, "cr-alice", ALICE, BOTH),
+                               signatures=[authorization(ch, "cr-alice", ALICE, BOTH)["signatures"][0],
+                                           flip(authorization(ch, "cr-alice", ALICE, BOTH)["signatures"][1])]),
+               good_poss, code("signature_invalid"), "an invalid ML-DSA component")
+    enrol_case("enrol_authorization_in_possession_domain", "S2",
+               lambda ch: authorization(ch, "cr-alice", ALICE, BOTH,
+                                        purpose="tier_c_approver_possession"),
+               good_poss, code("signature_invalid"), "an authorization signed in the possession domain")
+    enrol_case("enrol_possession_omits_candidate_member", "S2",
+               lambda ch: authorization(ch, "cr-alice", ALICE, BOTH),
+               lambda ch: possession(ch, CAROL, ED), code("missing_required_component"),
+               "a valid authorization, and a possession without the candidate's ml-dsa-65")
+    enrol_case("enrol_possession_bad_ed25519", "S2",
+               lambda ch: authorization(ch, "cr-alice", ALICE, BOTH),
+               lambda ch: dict(possession(ch, CAROL, BOTH),
+                               signatures=[flip(possession(ch, CAROL, BOTH)["signatures"][0]),
+                                           possession(ch, CAROL, BOTH)["signatures"][1]]),
+               code("signature_invalid"), "a valid authorization, and an invalid possession")
+    enrol_case("enrol_authorization_decided_first", "S3",
+               lambda ch: authorization(ch, "cr-alice", ALICE, ED),
+               lambda ch: dict(possession(ch, CAROL, BOTH), signatures=[]),
+               code("missing_required_component"),
+               "both objects fail: the authorization's refusal is the answer")
+    enrol_case("enrol_authorization_v1_form", "S1",
+               lambda ch: {"v": 1, "challenge_id": ch["challenge_id"],
+                           "challenge_sha256": challenge_sha256(ch),
+                           "authorizer_credential_id": "cr-alice",
+                           "signature": authorization(ch, "cr-alice", ALICE, ED)["signatures"][0].split(":", 1)[1]},
+               good_poss, code("invalid_arguments"), "v3's authorization form")
+
+    enrol_case("enrol_authorization_set_empty", "S2",
+               lambda ch: dict(authorization(ch, "cr-alice", ALICE, BOTH), signatures=[]), good_poss,
+               code("malformed_signature_set"), "the authorization's set is empty")
+    enrol_case("enrol_authorization_unknown_algorithm", "S2",
+               lambda ch: dict(authorization(ch, "cr-alice", ALICE, BOTH),
+                               signatures=[authorization(ch, "cr-alice", ALICE, BOTH)["signatures"][0],
+                                           "ml-dsa-44:" + authorization(ch, "cr-alice", ALICE, BOTH)["signatures"][1].split(":", 1)[1]]),
+               good_poss, code("unknown_algorithm"), "the authorization names an identifier the suite does not define")
+    enrol_case("enrol_missing_before_signer", "S1",
+               lambda ch: dict(authorization(ch, "cr-bob", BOB, ED),
+                               signatures=[authorization(ch, "cr-bob", ROGUE, BOTH)["signatures"][1]]),
+               good_poss, code("missing_required_component"),
+               "an ml-dsa-65 component alone from bob, who holds no ML-DSA key: step 3 before signer selection")
+    seed_case("seed_possession_invalid_before_admission", "S1",
+              {"approver_id": "ap-zed", "credential_id": "cr-zed", "channel": "lan_ed25519",
+               "signing_keys": {"ed25519": SMALL_ORDER_KEY}},
+              lambda ch: possession(ch, DAVE, ED, candidate_credential_id="cr-other"),
+              code("possession_invalid"),
+              "an inadmissible candidate key and a possession naming another credential: possession_invalid first")
+
+    # --- challenge requests: identity and the ML-DSA member ------------------------
+    def challenge_case(name, cand, expected, note):
+        req = {"operation": "approver_registry_challenge", "challenge_operation": "enrol",
+               "candidate": cand}
+        case(name, "S1", "populated", req, expected, note)
+
+    challenge_case("challenge_mldsa_key_of_active_credential",
+                   {"approver_id": None, "channel": "lan_ed25519",
+                    "signing_keys": {"ed25519": ERIN.public_b64("ed25519"),
+                                     "ml-dsa-65": ALICE.public_b64("ml-dsa-65")}},
+                   code("duplicate_value"), "a fresh Ed25519 key beside alice's ML-DSA key")
+    challenge_case("challenge_active_ed25519_with_new_mldsa",
+                   {"approver_id": None, "channel": "lan_ed25519",
+                    "signing_keys": {"ed25519": BOB.public_b64("ed25519"),
+                                     "ml-dsa-65": ERIN.public_b64("ml-dsa-65")}},
+                   code("duplicate_value"), "bob's active Ed25519 key with an ML-DSA key: no member is added")
+    challenge_case("challenge_tombstoned_ed25519_with_mldsa",
+                   {"approver_id": None, "channel": "lan_ed25519",
+                    "signing_keys": {"ed25519": OLD.public_b64("ed25519"),
+                                     "ml-dsa-65": ERIN.public_b64("ml-dsa-65")}},
+                   code("value_tombstoned"), "a removed credential's Ed25519 key with a new ML-DSA key")
+    challenge_case("challenge_tombstoned_before_duplicate",
+                   {"approver_id": None, "channel": "lan_ed25519",
+                    "signing_keys": {"ed25519": OLD.public_b64("ed25519"),
+                                     "ml-dsa-65": ALICE.public_b64("ml-dsa-65")}},
+                   code("value_tombstoned"),
+                   "a tombstoned Ed25519 key beside alice's ML-DSA key: value_tombstoned first")
+    challenge_case("challenge_negated_active_ed25519",
+                   {"approver_id": None, "channel": "lan_ed25519",
+                    "signing_keys": {"ed25519": negated(BOB.public_b64("ed25519"))}},
+                   code("duplicate_value"), "bob's key negated is bob's key, by identity")
+
+    # --- revoke, on the populated registry ---------------------------------------
+    anchor_keys = ANCHOR.signing_keys(("ed25519",))
+    targets = ["credential:cr-bob"]
+
+    def revoke_case(name, doc, expected, note):
+        case(name, "S1", "populated", revoke(doc), expected, note)
+
+    revoke_case("revoke_accepted", revocation(5, targets, anchor_keys, ANCHOR, ED),
+                ok("populated", "revoked", last_external_revision=5),
+                "the current anchor, Ed25519 alone")
+    revoke_case("revoke_mldsa_component", revocation(5, targets, anchor_keys, ANCHOR, BOTH),
+                code("algorithm_not_accepted"), "an ml-dsa-65 component, while revocation accepts Ed25519 alone")
+    revoke_case("revoke_names_mldsa_key",
+                revocation(5, targets, ANCHOR.signing_keys(), ANCHOR, ED),
+                code("unknown_signer"), "signing_keys names an ML-DSA key no anchor holds")
+    revoke_case("revoke_unknown_anchor",
+                revocation(5, targets, ROGUE.signing_keys(("ed25519",)), ROGUE, ED),
+                code("unknown_signer"), "signed by a key no anchor is")
+    revoke_case("revoke_previous_anchor",
+                revocation(5, targets, ANCHOR_PREVIOUS.signing_keys(), ANCHOR_PREVIOUS, ED),
+                code("superseded_signer"), "the previous anchor verifies, then is superseded")
+    revoke_case("revoke_other_class",
+                revocation(5, targets, ANCHOR_OTHER.signing_keys(), ANCHOR_OTHER, ED),
+                code("wrong_authority"), "an anchor of another class")
+    revoke_case("revoke_bad_signature",
+                dict(revocation(5, targets, anchor_keys, ANCHOR, ED),
+                     signatures=[flip(revocation(5, targets, anchor_keys, ANCHOR, ED)["signatures"][0])]),
+                code("signature_invalid"), "an invalid Ed25519 component")
+    revoke_case("revoke_negated_anchor_key",
+                revocation(5, targets, {"ed25519": negated(anchor_keys["ed25519"])}, ANCHOR, ED),
+                code("signature_invalid"),
+                "the negated anchor key selects the anchor, and the signature fails under the key named")
+    revoke_case("revoke_unknown_algorithm",
+                dict(revocation(5, targets, anchor_keys, ANCHOR, ED),
+                     signatures=["ml-dsa-44:" + revocation(5, targets, anchor_keys, ANCHOR, ED)["signatures"][0].split(":", 1)[1]]),
+                code("unknown_algorithm"), "an identifier the suite does not define")
+    revoke_case("revoke_previous_anchor_bad_signature",
+                dict(revocation(5, targets, ANCHOR_PREVIOUS.signing_keys(), ANCHOR_PREVIOUS, ED),
+                     signatures=[flip(revocation(5, targets, ANCHOR_PREVIOUS.signing_keys(),
+                                                 ANCHOR_PREVIOUS, ED)["signatures"][0])]),
+                code("signature_invalid"),
+                "the previous anchor with an invalid signature: the signature before superseded_signer")
+    revoke_case("revoke_set_empty", dict(revocation(5, targets, anchor_keys, ANCHOR, ED), signatures=[]),
+                code("malformed_signature_set"), "an empty set")
+    revoke_case("revoke_not_accepted_before_signer",
+                revocation(5, targets, ROGUE.signing_keys(("ed25519",)), ROGUE, BOTH),
+                code("algorithm_not_accepted"), "an unknown anchor and an ml-dsa-65 component: step 2 first")
+    v1doc = {"v": 1, "device_id": DEVICE_ID, "site_id": SITE_ID, "identity_epoch": EPOCH,
+             "revision": 5, "targets": targets, "signing_key": "ed25519:" + anchor_keys["ed25519"]}
+    v1doc["signature"] = revocation(5, targets, anchor_keys, ANCHOR, ED)["signatures"][0].split(":", 1)[1]
+    revoke_case("revoke_v1_form", v1doc, code("malformed"), "v3's revocation form")
+    revoke_case("revoke_signing_key_member",
+                dict(revocation(5, targets, anchor_keys, ANCHOR, ED),
+                     signing_key="ed25519:" + anchor_keys["ed25519"]),
+                code("malformed"), "v3's signing_key member beside signing_keys")
+
+    largest: dict[str, int] = {}
+    for c in CASES:
+        if c["expected"]["ok"]:
+            op = json.loads(c["request"])["operation"]
+            largest[op] = max(largest.get(op, 0), c["size"])
+    return {
+        "contract": "tier-c-approvers/v2",
+        "version": "v2",
+        "comment": "Approver registry requests of operator-socket/v4 under tier-c-approvers/v2, "
+                   "whose signed objects are signature sets under signature-suite/v1. Every key is "
+                   "derived from a disclosed seed label and is a test key only. Each case is "
+                   "decided on its named registry, the configured anchors, its step's policy and, "
+                   "for a presented challenge, the challenge given, pending and unexpired.",
+        "seed_derivation": "sha256(\"ori.tier_c_approvers.v2.vectors\\0\" + label), label "
+                           "<set>/<identifier>; ML-DSA keys by ML-DSA.KeyGen_internal from the seed",
+        "bound": BOUND,
+        "domains": {k: v.decode() for k, v in DOMAINS.items()},
+        "steps": STEPS,
+        "revoke_policy": REVOKE_POLICY,
+        "key_sets": {label: ks.entry() for label, ks in SETS.items()},
+        "registries": REGISTRIES,
+        "anchors": ANCHORS,
+        "largest_accepted_size": largest,
+        "cases": CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

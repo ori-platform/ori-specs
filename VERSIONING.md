@@ -586,6 +586,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | operator-socket | v1 | `draft` | `frozen` | claiming-merge, runtime `4078762`, 2026-09-29; audit complete |
 | operator-socket | v2 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
 | operator-socket | v3 | `draft` | `amendable` | — |
+| operator-socket | v4 | `draft` | `amendable` | — |
 | runtime-config | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | runtime-config | v2 | `draft` | `amendable` | — |
 | runtime-config-orchestration | v1 | `draft` | `amendable` | — |
@@ -623,6 +624,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | tier-c-approval | v1 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
 | tier-c-approval | v2 | `draft` | `amendable` | — |
 | tier-c-approvers | v1 | `draft` | `amendable` | — |
+| tier-c-approvers | v2 | `draft` | `amendable` | — |
 | transport-security | v1 | `draft` | `amendable` | — |
 
 ## Deprecation
