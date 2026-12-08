@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate reasoning-authority/v1 vectors.
+
+Writes reasoning-authority/vectors/decisions-v1.json: a decision table. Each
+case names its family, gives the inputs the decision depends on, and the
+decision reasoning-authority/v1 requires: the tiers that exist and the tiers
+the runtime may select; what a failed tier may and may not change, by
+workflow; the reasoning result left after the normaliser; the Tier A advisory
+an unmatched call is limited to; the actions a matched trigger keeps; the Tier
+C approval plan and its rendered request; the clamped approval timeout; the
+reasoning_source of each outcome; and what a gateway request carries.
+
+Where the contract leaves a choice to the runtime, the expected decision is a
+permitted set and a forbidden set, never one chosen value.
+
+Usage: generate-reasoning-authority-vectors-v1 [--check]
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "reasoning-authority" / "vectors" / "decisions-v1.json"
+
+TIERS = ("rule", "local_slm", "gateway")  # lowest first
+SOURCE_OF = {"rule": "rule", "local_slm": "local_model", "gateway": "gateway_model"}
+# events/v1 ReasoningResult members that events/v2's reasoning result does not carry.
+WITHHELD = ("action_tier", "confidence", "proposed_action")
+# Where a model-reported action, tier or confidence must not reach (reasoning-authority/v1, The normaliser).
+CONSUMERS = ("reasoning_result", "post_reasoning_input", "reasoning_log_row", "tier_c_decision_log_row",
+             "operator_surface", "dispatch", "log")
+OMITTED_DEFAULT = "local_slm"  # stated limit: a v1 to v3 package that omits escalate_to requests local_slm
+
+CASES: list[dict] = []
+IDS: set[str] = set()
+
+
+def add(family: str, cid: str, description: str, inputs: dict, expected: dict) -> None:
+    full = f"{family}.{cid}"
+    if full in IDS:
+        raise SystemExit(f"duplicate case id {full}")
+    IDS.add(full)
+    CASES.append({"id": full, "family": family, "description": description, "inputs": inputs,
+                  "expected": expected})
+
+
+def deployment(local: bool, gw_enabled: bool, gw_reachable: bool) -> dict:
+    return {"local_enabled": local, "gateway_enabled": gw_enabled, "gateway_reachable": gw_reachable}
+
+
+ALL = deployment(True, True, True)
+
+
+def existing(dep: dict) -> list[str]:
+    out = ["rule"]
+    if dep["local_enabled"]:
+        out.append("local_slm")
+    if dep["gateway_enabled"] and dep["gateway_reachable"]:
+        out.append("gateway")
+    return out
+
+
+def requested(escalate_to: str | None) -> str:
+    return OMITTED_DEFAULT if escalate_to is None else escalate_to
+
+
+def permitted(dep: dict, escalate_to: str | None) -> list[str]:
+    cap = TIERS.index(requested(escalate_to))
+    return [t for t in existing(dep) if TIERS.index(t) <= cap]
+
+
+def source(answered_by: str | None) -> str:
+    return "unavailable" if answered_by is None else SOURCE_OF[answered_by]
+
+
+def model_response(text: str, action: str | None, tier: str | None, confidence: float | None) -> dict:
+    return {"text": text, "reported_action": action, "reported_action_tier": tier,
+            "reported_confidence": confidence}
+
+
+# --- selection ----------------------------------------------------------------------------------------
+def selection(cid: str, description: str, dep: dict, escalate_to: str | None, package_version: int = 3) -> None:
+    perm = permitted(dep, escalate_to)
+    add("selection", cid, description,
+        {"deployment": dep, "package_version": package_version, "escalate_to": escalate_to},
+        {"existing_tiers": existing(dep), "requested_tier": requested(escalate_to), "permitted_tiers": perm,
+         "forbidden_tiers": [t for t in TIERS if t not in perm]})
+
+
+selection("all_exist_request_gateway", "Every tier exists and gateway is requested: any tier may be selected.",
+          ALL, "gateway")
+selection("request_below_existing_local", "Every tier exists and local_slm is requested: gateway exists but is "
+          "above the request, so it is forbidden.", ALL, "local_slm")
+selection("request_below_existing_rule", "Every tier exists and rule is requested: only the rule tier may be "
+          "selected.", ALL, "rule")
+selection("request_above_existing_rule_only", "Only the rule tier exists and gateway is requested: the request is "
+          "above every tier that exists, so only rule may be selected.", deployment(False, False, False), "gateway")
+selection("request_above_existing_local", "Rule and local exist and gateway is requested: gateway does not exist, "
+          "so rule or local_slm.", deployment(True, False, False), "gateway")
+selection("gateway_requested_gateway_disabled", "gateway requested with gateway reasoning disabled though a "
+          "gateway is reachable: the gateway tier does not exist.", deployment(True, False, True), "gateway")
+selection("gateway_requested_enabled_unreachable", "gateway requested with gateway reasoning enabled but no "
+          "gateway reachable at request time: the gateway tier does not exist.", deployment(True, True, False),
+          "gateway")
+selection("gateway_requested_unreachable_no_local", "gateway requested, gateway enabled but unreachable, local "
+          "disabled: only rule exists.", deployment(False, True, False), "gateway")
+selection("local_requested_local_disabled_gateway_exists", "local_slm requested, local disabled, gateway exists: "
+          "gateway is above the request, so only rule.", deployment(False, True, True), "local_slm")
+selection("omitted_v3_requests_local", "A v3 trigger omits escalate_to: it requests local_slm, so gateway is "
+          "forbidden even though it exists.", ALL, None, 3)
+selection("omitted_v1_requests_local", "A v1 trigger omits escalate_to: it requests local_slm, so gateway is "
+          "forbidden even though it exists.", ALL, None, 1)
+
+
+# --- fallback -----------------------------------------------------------------------------------------
+def trigger(name: str, tier: str, actions: list[str], **extra) -> dict:
+    return {"name": name, "action_tier": tier, "default_actions": actions, **extra}
+
+
+T_A = trigger("humidity_note", "A", ["log_to_dashboard"])
+T_B = trigger("frost_heat_on", "B", ["turn_on_heater", "log_to_dashboard"], reasoning_policy="post_action")
+T_BA = trigger("pump_start", "B", ["start_pump"], requires_approval=True)
+T_C = trigger("open_irrigation", "C", ["open_valve"], safe_default_action="log_to_dashboard",
+              approval_timeout_seconds=300)
+
+
+def fallback(cid: str, description: str, workflow: str, trig: dict | None, escalate_to: str | None,
+             selected: str | None, answered_by: str | None, result_exists: bool | None = None) -> None:
+    inputs = {"workflow": workflow, "deployment": ALL, "trigger": trig, "escalate_to": escalate_to,
+              "selected_tier": selected, "selected_tier_failed": selected is not None,
+              "answered_by": answered_by}
+    if workflow == "tier_d":
+        inputs["result_exists"] = result_exists
+        expected = {"reasoned": False, "decided_by": "rule", "model_consulted_before_decision": False,
+                    "reasoning_source": "rule" if result_exists else None}
+    else:
+        assert selected in permitted(ALL, escalate_to)
+        assert answered_by is None or TIERS.index(answered_by) < TIERS.index(selected)
+        expected = {"reasoned": True, "actions": trig["default_actions"], "action_tier": trig["action_tier"],
+                    "reasoning_source": source(answered_by), "fallback_required": False}
+        if workflow == "tier_b_post_action":
+            expected["dispatch_waits_for_reasoning"] = False
+            expected["action_runs"] = True
+        if workflow in ("tier_c", "tier_b_approval"):
+            expected["approval_required"] = True
+        if workflow == "tier_a":
+            expected["fallback_permitted_tiers"] = permitted(ALL, escalate_to)
+    add("fallback", cid, description, inputs, expected)
+
+
+fallback("tier_d_never_reasoned", "Tier D: the rule decides before any model is consulted; no tier is selected "
+         "and none fails; no reasoning result exists.", "tier_d", None, None, None, None, False)
+fallback("tier_d_result_carries_rule", "Tier D event that carries a reasoning result: its reasoning_source is "
+         "rule.", "tier_d", None, None, None, None, True)
+fallback("tier_b_post_action_gateway_fails_local_answers", "Tier B post_action: gateway fails, local answers. "
+         "Dispatch does not wait; the action runs; the explanation is local's.", "tier_b_post_action", T_B,
+         "gateway", "gateway", "local_slm")
+fallback("tier_b_post_action_local_fails_rule_answers", "Tier B post_action: local fails, the rule's text is the "
+         "explanation; the action runs unchanged.", "tier_b_post_action", T_B, "local_slm", "local_slm", "rule")
+fallback("tier_c_gateway_fails_local_answers", "Tier C: gateway fails and local answers. Only the explanation "
+         "changes: action, tier and approval requirement stay.", "tier_c", T_C, "gateway", "gateway", "local_slm")
+fallback("tier_c_local_fails_rule_answers", "Tier C: local fails and the rule answers. Action, tier and approval "
+         "requirement stay.", "tier_c", T_C, "local_slm", "local_slm", "rule")
+fallback("tier_b_approval_gateway_fails_local_answers", "Tier B with requires_approval: true: gateway fails and "
+         "local answers. Only the explanation changes: action, tier and approval requirement stay.",
+         "tier_b_approval", T_BA, "gateway", "gateway", "local_slm")
+fallback("tier_b_approval_local_fails_none_answers", "Tier B with requires_approval: true: local fails and no "
+         "tier answers (falling back is not required): unavailable; action, tier and approval stay.",
+         "tier_b_approval", T_BA, "local_slm", "local_slm", None)
+fallback("tier_a_gateway_fails_rule_answers", "Tier A: gateway fails and the rule answers; the trigger's actions "
+         "are unchanged.", "tier_a", T_A, "gateway", "gateway", "rule")
+fallback("tier_a_local_fails_none_answers", "Tier A: local fails and nothing answers: reasoning_source "
+         "unavailable; the trigger's actions are unchanged.", "tier_a", T_A, "local_slm", "local_slm", None)
+
+
+# --- normalisation ------------------------------------------------------------------------------------
+# The actions.available of the skill the call was made for (skills-package/v3): name and declared tier.
+# No package declares Tier D.
+SKILL_AVAILABLE = [{"name": "log_to_dashboard", "tier": "A"}, {"name": "alert_whatsapp", "tier": "A"},
+                   {"name": "turn_on_heater", "tier": "B"}, {"name": "open_valve", "tier": "C"}]
+
+
+def unmatched_dispatch(resp: dict) -> dict:
+    """May act on a reported action only when the skill declares it at Tier A, and then at Tier A."""
+    name = resp["reported_action"]
+    declared = {a["name"]: a["tier"] for a in SKILL_AVAILABLE}
+    if name is not None and declared.get(name) == "A":
+        return {"may_act_on": [{"action": name, "tier": "A"}], "not_acted_on": []}
+    return {"may_act_on": [], "not_acted_on": [] if name is None else [name]}
+
+
+def normalisation(cid: str, description: str, trig: dict | None, answered_by: str, resp: dict,
+                  hook_output: dict | None = None) -> None:
+    expected = {"reasoning_result": {"reasoning_source": SOURCE_OF[answered_by], "text": resp["text"],
+                                     "members_absent": list(WITHHELD)},
+                "reported_values_reach": []}
+    if hook_output is not None:
+        expected["reasoning_result"]["text"] = hook_output["text"]
+    inputs = {"matched": trig is not None, "trigger": trig, "answered_by": answered_by,
+              "gateway_response_authenticated": True if answered_by == "gateway" else None,
+              "model_response": resp, "hook_output": hook_output}
+    if trig is None:
+        inputs["skill_available_actions"] = SKILL_AVAILABLE
+        expected.update(unmatched_dispatch(resp))
+        expected["approval_requested"] = False
+    else:
+        expected.update({"actions": trig["default_actions"], "action_tier": trig["action_tier"]})
+    add("normalisation", cid, description, inputs, expected)
+
+
+normalisation("matched_local_reports_all_three", "Matched Tier C trigger, local model reports an action, tier and "
+              "confidence: all three removed; the trigger's defaults stand.", T_C, "local_slm",
+              model_response("Soil is dry; close the valve.", "close_valve", "B", 0.91))
+normalisation("matched_gateway_reports_all_three", "Matched Tier B trigger, authenticated gateway response reports "
+              "an action, a higher tier and a confidence: all removed.", T_B, "gateway",
+              model_response("Frost risk is high.", "turn_on_fan", "C", 0.97))
+normalisation("matched_reports_lower_tier", "Matched Tier C trigger, local model reports Tier A: the reported tier "
+              "is removed and the action tier stays C.", T_C, "local_slm",
+              model_response("No urgency.", None, "A", 0.4))
+normalisation("hook_returned_result_normalised", "Matched Tier B approval trigger; a post_reasoning hook returns a "
+              "result carrying confidence, action_tier and proposed_action: removed like a model's.", T_BA,
+              "local_slm", model_response("Tank level is low.", None, None, None),
+              {"text": "Tank level is low.", "confidence": 0.99, "action_tier": "C", "proposed_action": "stop_pump"})
+normalisation("unmatched_local_reports_all_three", "Unmatched local call reporting an undeclared action, a tier and "
+              "a confidence: removed from the result; the action is not acted on.", None, "local_slm",
+              model_response("Consider ventilating.", "open_vent", "B", 0.88))
+normalisation("unmatched_gateway_reports_all_three", "Unmatched gateway call reporting a Tier C action, a tier and "
+              "a confidence: removed from the result; the action is not acted on.", None, "gateway",
+              model_response("Irrigate zone 2.", "open_valve", "C", 0.75))
+
+
+# --- unmatched advisory -------------------------------------------------------------------------------
+def advisory(cid: str, description: str, answered_by: str, action: str | None, tier: str | None) -> None:
+    resp = model_response(f"Recommend {action}." if action else "Nothing to do.", action, tier, 0.9)
+    add("unmatched_advisory", cid, description,
+        {"matched": False, "answered_by": answered_by, "skill_available_actions": SKILL_AVAILABLE,
+         "model_response": resp},
+        {**unmatched_dispatch(resp), "approval_requested": False, "may_be_logged": True,
+         "reasoning_result": {"reasoning_source": SOURCE_OF[answered_by], "members_absent": list(WITHHELD)}})
+
+
+advisory("declared_a_acted_on", "Unmatched local call reporting alert_whatsapp, which the skill declares at Tier A: "
+         "the runtime may act on it at Tier A.", "local_slm", "alert_whatsapp", "A")
+advisory("declared_a_model_reports_c", "Unmatched gateway call reporting alert_whatsapp as Tier C: the tier comes "
+         "from the declaration, so the runtime may act on it at Tier A.", "gateway", "alert_whatsapp", "C")
+advisory("proposes_tier_b", "Unmatched local call proposing turn_on_heater, declared at Tier B: not acted on.",
+         "local_slm", "turn_on_heater", "B")
+advisory("declared_b_model_reports_a", "Unmatched local call reporting turn_on_heater as Tier A: declared at Tier "
+         "B, so not acted on.", "local_slm", "turn_on_heater", "A")
+advisory("proposes_tier_c", "Unmatched gateway call proposing open_valve, declared at Tier C: not acted on, no "
+         "approval requested.", "gateway", "open_valve", "C")
+advisory("proposes_tier_d", "Unmatched local call proposing a Tier D action, which no package declares: not acted "
+         "on.", "local_slm", "emergency_shutdown", "D")
+advisory("undeclared_name", "Unmatched local call reporting water_plants as Tier A, an action the skill does not "
+         "declare: not acted on.", "local_slm", "water_plants", "A")
+advisory("no_reported_action", "Unmatched local call reporting no action: explanation only.", "local_slm", None,
+         None)
+
+
+# --- matched action override --------------------------------------------------------------------------
+def override(cid: str, description: str, trig: dict, answered_by: str, resp: dict) -> None:
+    add("matched_action", cid, description,
+        {"trigger": trig, "answered_by": answered_by, "model_response": resp},
+        {"actions": trig["default_actions"], "action_tier": trig["action_tier"]})
+
+
+T_B2 = trigger("vent_cycle", "B", ["open_vent", "turn_on_fan"], reasoning_policy="post_action")
+override("tier_c_different_action", "Matched Tier C trigger, model proposes a different action: the default "
+         "stands.", T_C, "local_slm", model_response("Close instead.", "close_valve", "C", 0.8))
+override("tier_b_added_action", "Matched Tier B trigger, model proposes an action not among the defaults: nothing "
+         "is added.", T_B, "gateway", model_response("Also run the fan.", "turn_on_fan", "B", 0.8))
+override("tier_b_raised_tier", "Matched Tier B trigger, model reports Tier C for its action: the tier is not "
+         "raised.", T_B2, "local_slm", model_response("Escalate.", "open_vent", "C", 0.99))
+override("tier_a_raised_to_b", "Matched Tier A trigger, model proposes a Tier B action: the Tier A default "
+         "stands.", T_A, "local_slm", model_response("Heat now.", "turn_on_heater", "B", 0.9))
+
+
+# --- approval plan ------------------------------------------------------------------------------------
+BINDING = {"revision": 7, "actions": {"open_valve": {"resource": "valve-1", "zone": "zone-2"},
+                                      "start_pump": {"resource": "pump-1", "zone": "zone-2"}}}
+BOUNDS = {"min_seconds": 30, "max_seconds": 3600}
+T_C2 = trigger("drought_response", "C", ["open_valve", "start_pump"], safe_default_action="log_to_dashboard",
+               approval_timeout_seconds=600)
+
+
+def clamp(value: int, bounds: dict) -> int:
+    return min(max(value, bounds["min_seconds"]), bounds["max_seconds"])
+
+
+def plan(cid: str, description: str, trig: dict, resp: dict, hook_output: dict | None = None) -> None:
+    effective = clamp(trig["approval_timeout_seconds"], BOUNDS)
+    proposals = []
+    for action in trig["default_actions"]:
+        the_plan = {"action": action, **BINDING["actions"][action], "binding_revision": BINDING["revision"],
+                    "tier": "C", "safe_default": trig["safe_default_action"], "effective_timeout_seconds": effective}
+        proposals.append({
+            "plan": the_plan,
+            "rendered_request": {"rendered_from": "plan", "action": action, "timeout_seconds": effective,
+                                 "model_text_labelled_as_model_output": True, "contains_model_confidence": False},
+            "tier_c_decision_log_row": {"proposed_action": action, "approval_timeout_seconds": effective,
+                                        "members_absent": ["confidence"]}})
+    add("approval_plan", cid, description,
+        {"trigger": trig, "binding": BINDING, "release_bounds": BOUNDS, "admitted": True,
+         "model_response": resp, "hook_output": hook_output},
+        {"proposals": proposals, "requested_timeout_seconds": trig["approval_timeout_seconds"]})
+
+
+plan("model_confidence_rendered_without", "A Tier C proposal whose model reports confidence 0.97: the plan is "
+     "the defaults, and neither the request nor the decision row carries the confidence.", T_C,
+     model_response("Soil moisture is 12%.", None, None, 0.97))
+plan("model_different_action", "Model proposes close_valve against a default of open_valve: the plan's action "
+     "is open_valve.", T_C, model_response("Close it.", "close_valve", "C", 0.6))
+plan("model_raises_and_reports_resource", "Model reports Tier D, another resource and zone: the plan keeps tier C "
+     "and the binding's resource and zone.",
+     T_C, {**model_response("Shut everything.", "open_valve", "D", 0.99),
+           "reported_resource": "valve-9", "reported_zone": "zone-5"})
+plan("hook_output_supplies_nothing", "A post_reasoning hook returns text naming another action and a timeout: no "
+     "plan member comes from it.", T_C, model_response("Dry.", None, None, 0.5),
+     {"text": "Use close_valve with a 10 s timeout.", "proposed_action": "close_valve",
+      "approval_timeout_seconds": 10})
+plan("requested_timeout_below_minimum", "A v3 Tier C trigger requests 10 s against a release minimum of 30 s: "
+     "the plan, request and decision row carry the effective 30; the requested 10 is recorded beside it.",
+     {**T_C, "approval_timeout_seconds": 10}, model_response("Dry.", None, None, 0.7))
+plan("two_defaults_two_proposals", "A Tier C trigger with two default actions yields two proposals, one per action, "
+     "each with its own plan, request and decision row.", T_C2, model_response("Very dry.", "start_pump", "C", 0.8))
+
+
+# --- timeout clamp ------------------------------------------------------------------------------------
+def timeout(cid: str, description: str, requested_s: int, bounds: dict, package_version: int) -> None:
+    effective = clamp(requested_s, bounds)
+    add("timeout_clamp", cid, description,
+        {"package_version": package_version, "approval_timeout_seconds": requested_s, "release_bounds": bounds},
+        {"effective_timeout_seconds": effective, "recorded_requested_timeout_seconds": requested_s,
+         "approval_wait_seconds": effective, "message_timeout_seconds": effective})
+
+
+timeout("below_minimum", "A v3 package asks 10 s; the release minimum is 30 s: effective 30, requested 10 "
+        "recorded.", 10, BOUNDS, 3)
+timeout("above_maximum", "A v2 package asks 7200 s; the release maximum proposal lifetime is 3600 s: effective "
+        "3600, requested 7200 recorded.", 7200, BOUNDS, 2)
+timeout("within_bounds", "300 s within 30 to 3600: unchanged.", 300, BOUNDS, 3)
+timeout("at_minimum", "Exactly the minimum: unchanged.", 30, BOUNDS, 3)
+timeout("at_maximum", "Exactly the maximum: unchanged.", 3600, BOUNDS, 3)
+
+
+# --- reasoning_source ---------------------------------------------------------------------------------
+def src(cid: str, description: str, selected: str, failed: bool, authenticated: bool | None,
+        answered_by: str | None) -> None:
+    add("reasoning_source", cid, description,
+        {"selected_tier": selected, "selected_tier_failed": failed,
+         "gateway_response_authenticated": authenticated, "answered_by": answered_by},
+        {"reasoning_source": source(answered_by)})
+
+
+src("rule_selected", "The rule tier is selected and its text is the explanation.", "rule", False, None, "rule")
+src("local_selected_answers", "The local tier is selected and answers.", "local_slm", False, None, "local_slm")
+src("gateway_selected_authenticated_used", "The gateway tier is selected and its authenticated response is used.",
+    "gateway", False, True, "gateway")
+src("gateway_unauthenticated_local_answers", "The gateway response fails authentication; local answers: a "
+    "fallback result carries local_model.", "gateway", True, False, "local_slm")
+src("gateway_fails_rule_answers", "The gateway tier fails; the rule answers: a fallback result carries rule.",
+    "gateway", True, None, "rule")
+src("local_fails_rule_answers", "The local tier fails; the rule answers: a fallback result carries rule.",
+    "local_slm", True, None, "rule")
+src("gateway_unauthenticated_none_answers", "The gateway response fails authentication and no tier answers.",
+    "gateway", True, False, None)
+src("local_fails_none_answers", "The local tier fails and no tier answers.", "local_slm", True, None, None)
+
+
+# --- gateway egress -----------------------------------------------------------------------------------
+TEMPLATE = "You advise on {sensor_type}. Reading: {value}. Say what to do."
+HOOK = {"derived_key": "irrigation_debt", "value": "42"}
+
+
+def egress(cid: str, description: str, tier: str, template: str | None, hook: dict | None) -> None:
+    if tier == "gateway":
+        expected = {"leaves_device": True, "prompt": "runtime_fixed", "carries_runtime_context": True,
+                    "carries_package_template": False, "carries_hook_content": False}
+    else:
+        expected = {"leaves_device": False, "package_template_permitted": template is not None}
+    add("gateway_egress", cid, description,
+        {"selected_tier": tier, "package_prompt_template": template, "hook_supplied_content": hook}, expected)
+
+
+egress("gateway_with_package_template", "A trigger whose package has a prompt template reasons at the gateway: "
+       "the request carries the runtime's fixed prompt and context, not the template.", "gateway", TEMPLATE, None)
+egress("gateway_with_template_and_hook_content", "As above, and a pre_trigger_eval hook supplied a derived value: "
+       "neither the template nor the hook's content is carried.", "gateway", TEMPLATE, HOOK)
+egress("gateway_without_template", "No package template: the gateway request carries the runtime's fixed prompt.",
+       "gateway", None, None)
+egress("local_with_package_template", "The local tier may use the package's template; nothing leaves the device.",
+       "local_slm", TEMPLATE, None)
+
+
+# --- output -------------------------------------------------------------------------------------------
+CONVENTIONS = {
+    "tiers": "Reasoning tiers lowest first: rule, local_slm, gateway. A tier is above another when it comes later.",
+    "deployment": "local_enabled, gateway_enabled, gateway_reachable (booleans). rule always exists; local_slm "
+                  "exists iff local_enabled; gateway exists iff gateway_enabled and gateway_reachable.",
+    "escalate_to": "The trigger's request: rule, local_slm or gateway; null means the trigger omits it, which "
+                   "requests local_slm for package versions 1 to 3.",
+    "existing_tiers / permitted_tiers / forbidden_tiers": "Lists in tier order. permitted_tiers are the tiers the "
+                   "runtime MAY select: those that exist, at or below requested_tier. Which of them it selects is "
+                   "the runtime's. forbidden_tiers is every other tier.",
+    "workflow": "tier_d, tier_b_post_action (Tier B with reasoning_policy: post_action), tier_b_approval (Tier B "
+                "with requires_approval: true; never beside post_action), tier_c or tier_a: the row of the "
+                "fallback table.",
+    "result_exists": "Tier D only: whether the event carries a reasoning result.",
+    "fallback_required / fallback_permitted_tiers": "Falling back is never required. For Tier A, "
+               "fallback_permitted_tiers are the tiers that exist at or below the request.",
+    "trigger": "The matched trigger's declared fields: name, action_tier, default_actions, and where present "
+               "reasoning_policy, requires_approval, safe_default_action, approval_timeout_seconds. null for an "
+               "unmatched call or "
+               "Tier D. The runtime's action registry admits every default action named here.",
+    "selected_tier / selected_tier_failed / answered_by": "The tier selected; whether it failed to answer; the "
+               "tier whose output was used, or null when no tier answered.",
+    "gateway_response_authenticated": "For a gateway answer or failure, whether its response authenticated; "
+               "null where no gateway response is involved.",
+    "model_response": "text, and the reported_action, reported_action_tier and reported_confidence a model "
+                      "reported (null when not reported); further reported_* members are other values the model "
+                      "reported.",
+    "hook_output": "The result (or values) a post_reasoning hook returned, or null. A returned result is "
+                   "normalised like a model response: its text is kept, its action, tier and confidence removed.",
+    "reasoning_source": "rule, local_model, gateway_model or unavailable, from answered_by: rule -> rule, "
+                        "local_slm -> local_model, gateway -> gateway_model, null -> unavailable.",
+    "reasoning_result.members_absent": "events/v1 ReasoningResult members the result must not carry.",
+    "reported_values_reach": "Consumers a model-reported action, tier or confidence reaches; always empty. The "
+                             "consumers are " + ", ".join(CONSUMERS) + ".",
+    "actions": "The action list the runtime acts on or proposes, compared as a set: the trigger's "
+               "default_actions. action_tier is the trigger's.",
+    "skill_available_actions": "Unmatched calls: the actions.available of the skill the call was made for, "
+                               "each name with its "
+                               "declared tier.",
+    "may_act_on / not_acted_on / approval_requested / may_be_logged": "For an unmatched call: may_act_on lists "
+               "the reported action, with tier A, when the skill declares that name at Tier A (acting is "
+               "permitted, not required); not_acted_on lists any other reported action, whatever its tier or "
+               "declaration. No approval is requested; the explanation may be logged. The reasoning result "
+               "still carries no action.",
+    "reasoned / decided_by / model_consulted_before_decision": "Tier D: not reasoned, decided by the rule, and "
+               "no model is consulted before the decision; reasoning_source is rule where a result exists, "
+               "null where none does.",
+    "dispatch_waits_for_reasoning / action_runs": "Tier B post_action only.",
+    "approval_required": "Tier C and Tier B approval: the approval requirement, unchanged by fallback.",
+    "binding": "The commissioned binding: revision, and for each action the resource and zone it drives.",
+    "admitted": "The proposal passed registry, binding and policy admission.",
+    "release_bounds": "min_seconds (positive) and max_seconds (the release-defined maximum proposal lifetime).",
+    "proposals": "Approval plan cases: one entry per Tier C default action, compared as a set keyed by action, "
+                 "each with plan, rendered_request and tier_c_decision_log_row.",
+    "plan": "The approval plan: action (one default action), the resource and zone the binding gives it, "
+            "binding_revision, tier C, safe_default (the trigger's safe_default_action) and "
+            "effective_timeout_seconds = min(max(requested, min_seconds), max_seconds).",
+    "requested_timeout_seconds / recorded_requested_timeout_seconds": "The package's approval_timeout_seconds, "
+               "recorded beside the effective value.",
+    "approval_wait_seconds / message_timeout_seconds": "The values the approval wait and the message use: "
+               "both the effective value.",
+    "rendered_request": "Properties of the rendered approval request: rendered_from plan, its action and "
+                        "timeout, model text labelled as model output, no model confidence.",
+    "tier_c_decision_log_row": "proposed_action is the plan's action and approval_timeout_seconds the effective "
+                               "value; members_absent lists members it must not "
+                               "carry.",
+    "gateway_egress": "selected_tier, package_prompt_template (or null), hook_supplied_content (or null). For "
+                      "gateway: leaves_device, prompt runtime_fixed, and whether the request carries runtime "
+                      "context, the package template, hook content. For local_slm: leaves_device false and "
+                      "whether the package template may be used.",
+}
+
+
+def build() -> dict:
+    return {
+        "vector_set": "reasoning-authority/v1 decisions",
+        "contract": "reasoning-authority/v1",
+        "conventions": CONVENTIONS,
+        "cases": CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main(argv: list[str]) -> int:
+    data = render()
+    if argv[1:] == ["--check"]:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
