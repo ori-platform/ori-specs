@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+"""Generate capability-grant/signature-set-vectors-v2.json.
+
+The corpus for capability-grant/v2: grants whose `signatures` is a signature
+set under signature-suite/v1, at each migration step S1 to S3, decided against
+one capability authority registry of key sets, plus authority registries
+decided at load. It covers the stages v2 changes (`parse` for the
+`signatures` field, `schema`, `signature_set`, `key_resolution`, `signature`);
+the stages v2 carries unchanged keep grant-vectors-v1.json as their proof.
+
+Every grant case carries the archive tree in v1's form, and every case's only
+defect is the one it names: each is built from a valid grant, and re-signed
+wherever the defect is not a signature defect.
+
+Ed25519 is signed here by this script's own RFC 8032 code; ML-DSA by
+dilithium-py, deterministically. The independent checker verifies with
+pyca/cryptography, so two implementations stand on either side of every vector.
+
+    python3 scripts/generate-capability-grant-signature-vectors-v2          # write
+    python3 scripts/generate-capability-grant-signature-vectors-v2 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "capability-grant" / "signature-set-vectors-v2.json"
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+GRANT_DOMAIN = b"ori.capability_grant.v2"
+REGISTRY_ORDER = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SEED_DOMAIN = b"ori.capability_grant.v2.vectors\x00"
+
+STEPS = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-87"], "required": ["ed25519"]},
+    "S2": {"generation": 1, "accepted": ["ed25519", "ml-dsa-87"], "required": ["ed25519"]},
+    "S3": {"generation": 2, "accepted": ["ed25519", "ml-dsa-87"], "required": ["ed25519", "ml-dsa-87"]},
+}
+
+# --- Ed25519, RFC 8032 section 5.1, signing only ------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_GY = 4 * pow(5, _P - 2, _P) % _P
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _recover_x(y: int, sign: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_G = (_recover_x(_GY, 0), _GY, 1, _recover_x(_GY, 0) * _GY % _P)
+
+
+def _add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s, point):
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _encode(point) -> bytes:
+    x, y, z, _ = point
+    zi = pow(z, _P - 2, _P)
+    x, y = x * zi % _P, y * zi % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(seed: bytes):
+    h = _sha512(seed)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    return _encode(_mul(_expand(seed)[0], _G))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(seed)
+    public = _encode(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _encode(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    return big_r + int.to_bytes((r + k * a) % _L, 32, "little")
+
+
+# --- Keys and signing ---------------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def b64d(text: str) -> bytes:
+    return base64.b64decode(text, validate=True)
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(SEED_DOMAIN + label.encode()).digest()
+
+
+class KeySet:
+    def __init__(self, label: str, algorithms: tuple[str, ...]):
+        self.label = label
+        self.seeds: dict[str, bytes] = {}
+        self.keys: dict[str, tuple[bytes, bytes]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            self.seeds[alg] = s
+            if alg == "ed25519":
+                self.keys[alg] = (ed25519_public(s), s)
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+                self.keys[alg] = (public, private)
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.keys[alg][0])
+
+    def sign(self, alg: str, data: bytes) -> bytes:
+        private = self.keys[alg][1]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)
+        return MLDSA[alg].sign(private, data, deterministic=True)
+
+    def registry_keys(self) -> dict[str, str]:
+        return {alg: self.public_b64(alg) for alg in REGISTRY_ORDER if alg in self.keys}
+
+    def disclosed(self) -> dict[str, dict[str, str]]:
+        return {alg: {"seed_hex": self.seeds[alg].hex(), "public_b64": self.public_b64(alg)}
+                for alg in REGISTRY_ORDER if alg in self.keys}
+
+
+ACTIVE_ID = "cap-authority-2027-01"
+VERIFY_ONLY_ID = "cap-authority-2026-01"
+REVOKED_ID = "cap-authority-2025-01"
+ED_ONLY_ID = "cap-authority-2026-ed"
+UNKNOWN_ID = "cap-authority-2099-01"
+
+ACTIVE = KeySet(ACTIVE_ID, ("ed25519", "ml-dsa-87"))
+VERIFY_ONLY = KeySet(VERIFY_ONLY_ID, ("ed25519", "ml-dsa-87"))
+REVOKED = KeySet(REVOKED_ID, ("ed25519", "ml-dsa-87"))
+ED_ONLY = KeySet(ED_ONLY_ID, ("ed25519",))
+# Signs components no registry key set holds; never in the registry.
+ROGUE = KeySet("rogue", ("ed25519", "ml-dsa-65", "ml-dsa-87"))
+KEY_SETS = (ACTIVE, VERIFY_ONLY, REVOKED, ED_ONLY, ROGUE)
+
+# An Ed25519 public key that ed25519-key-admission/v1 refuses as small_order:
+# the identity point.
+SMALL_ORDER_KEY = b64(bytes([1]) + bytes(31))
+
+
+def negated(key_b64: str) -> str:
+    raw = bytearray(b64d(key_b64))
+    raw[31] ^= 0x80
+    return b64(bytes(raw))
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def message(grant: dict) -> bytes:
+    body = {k: v for k, v in grant.items() if k != "signatures"}
+    return GRANT_DOMAIN + b"\n" + canonical(body)
+
+
+def sign_set(grant: dict, signers: dict[str, KeySet]) -> list[str]:
+    """Sign `grant` (its `signatures` excluded) with one component per signer."""
+    ordered = [a for a in REGISTRY_ORDER if a in signers]
+    suite = ",".join(ordered).encode("ascii")
+    data = SUITE_DOMAIN + b"\x00" + suite + b"\x00" + message(grant)
+    return [f"{alg}:{b64(signers[alg].sign(alg, data))}" for alg in ordered]
+
+
+def both(keys: KeySet) -> dict[str, KeySet]:
+    return {"ed25519": keys, "ml-dsa-87": keys}
+
+
+def signed(grant: dict, signers: dict[str, KeySet]) -> dict:
+    out = {k: v for k, v in grant.items() if k != "signatures"}
+    out["signatures"] = sign_set(out, signers)
+    return out
+
+
+def with_signatures(grant: dict, signatures: object) -> dict:
+    out = dict(grant)
+    out["signatures"] = signatures
+    return out
+
+
+def flip_byte(component: str, index: int) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(b64d(text))
+    raw[index] ^= 0x01
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+def pad_bits_set(b64_text: str) -> str:
+    """The same bytes, spelled with a non-zero pad bit: non-canonical base64."""
+    assert b64_text.endswith("=")
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    body = b64_text.rstrip("=")
+    altered = body[:-1] + alphabet[alphabet.index(body[-1]) ^ 1] + b64_text[len(body):]
+    assert base64.b64decode(altered) == b64d(b64_text) and altered != b64_text
+    return altered
+
+
+def pad_bits_component(component: str) -> str:
+    alg, value = component.split(":", 1)
+    return f"{alg}:{pad_bits_set(value)}"
+
+
+# --- Packages -----------------------------------------------------------------
+
+HOOKS = b"def enrich(ctx):\n    return {}\n"
+PROMPT = "Is {value} anomalous? Answer plainly — two sentences.\n".encode()
+
+
+def manifest_bytes(name: str, version: str) -> bytes:
+    manifest = {
+        "name": name,
+        "version": version,
+        "author": "vector-author",
+        "triggers": [{"name": "anomalous_draw", "condition": "value > 12.0", "action_tier": "A"}],
+        "actions": {"available": [{"name": "alert_whatsapp", "tier": "A"},
+                                  {"name": "terminate_process", "tier": "B"}]},
+    }
+    return json.dumps(manifest, indent=2, ensure_ascii=False).encode("utf-8")
+
+
+def payload_entries(name: str, version: str) -> list[tuple[bytes, str, bytes | None]]:
+    return [
+        (b"hooks.py", "file", HOOKS),
+        (b"skill.yaml", "file", manifest_bytes(name, version)),
+        (b"prompts", "dir", None),
+        (b"prompts/anomalous_draw.txt", "file", PROMPT),
+        (b"assets/empty.bin", "file", b""),
+    ]
+
+
+def payload_sha256(entries) -> str:
+    h = hashlib.sha256()
+    for path, kind, content in sorted(entries, key=lambda e: e[0]):
+        if kind != "file" or path == b"grant.json":
+            continue
+        h.update(path + b"\x00" + str(len(content)).encode("ascii") + b"\x00" + content)
+    return "sha256:" + h.hexdigest()
+
+
+def tree(entries, grant: dict) -> list[dict]:
+    out = []
+    for path, kind, content in entries + [(b"grant.json", "file", canonical(grant))]:
+        entry = {"path_b64": b64(path), "kind": kind}
+        if content is not None:
+            entry["content_b64"] = b64(content)
+        out.append(entry)
+    return out
+
+
+BASE_NAME, BASE_VERSION = "grid-guard", "1.4.0"
+BASE_ENTRIES = payload_entries(BASE_NAME, BASE_VERSION)
+
+# The longest identity fields skills-package/v3 permits: a 64-character name
+# and a 32-character version.
+LONG_NAME = "grid-guard-" + "x" * 41 + ".community-1"
+LONG_VERSION = "2027.1.15-rc.1+build.0123456789a"
+assert len(LONG_NAME) == 64 and len(LONG_VERSION) == 32
+LONG_ENTRIES = payload_entries(LONG_NAME, LONG_VERSION)
+# The largest permitted lists in the corpus: 64 entries each, the
+# skills-package/v3 per-skill budget for triggers and actions.available.
+LONG_TRIGGERS = ["anomalous_draw"] + [f"site_condition_{i:02d}" for i in range(1, 64)]
+LONG_ACTIONS = ["alert_whatsapp", "terminate_process"] + [f"site_action_{i:02d}" for i in range(1, 63)]
+assert len(LONG_TRIGGERS) == 64 and len(LONG_ACTIONS) == 64
+
+
+def unsigned_grant(**override) -> dict:
+    grant = {
+        "schema": "ori.capability_grant.v2",
+        "skill_name": BASE_NAME,
+        "skill_version": BASE_VERSION,
+        "payload_sha256": payload_sha256(BASE_ENTRIES),
+        "permitted_triggers": ["anomalous_draw"],
+        "permitted_actions": ["alert_whatsapp", "terminate_process"],
+        "max_tier": "C",
+        "authority_key_id": ACTIVE_ID,
+    }
+    grant.update(override)
+    return grant
+
+
+# --- Registry -----------------------------------------------------------------
+
+
+def key_set_entry(key_id: str, keys: dict[str, str], status: str) -> dict:
+    return {"key_id": key_id, "keys": keys, "status": status}
+
+
+REGISTRY = {
+    "key_sets": [
+        key_set_entry(ACTIVE_ID, ACTIVE.registry_keys(), "active"),
+        key_set_entry(VERIFY_ONLY_ID, VERIFY_ONLY.registry_keys(), "verify_only"),
+        key_set_entry(REVOKED_ID, REVOKED.registry_keys(), "revoked"),
+        key_set_entry(ED_ONLY_ID, ED_ONLY.registry_keys(), "active"),
+    ],
+    "schema": "ori.capability_authority_keys.v2",
+}
+
+
+def registry_with(**changes) -> dict:
+    reg = json.loads(json.dumps(REGISTRY))
+    for index, entry in changes.get("entries", {}).items():
+        if entry is None:
+            continue
+        reg["key_sets"][index] = entry
+    for k, v in changes.get("top", {}).items():
+        if v is None:
+            reg.pop(k)
+        else:
+            reg[k] = v
+    return reg
+
+
+def text(value: object) -> str:
+    return canonical(value).decode("utf-8")
+
+
+def duplicate_member(doc_text: str, member: str) -> str:
+    assert doc_text.count(member) == 1, member
+    return doc_text.replace(member, member + "," + member)
+
+
+# --- Cases --------------------------------------------------------------------
+
+CASES: list[dict] = []
+REGISTRY_CASES: list[dict] = []
+
+
+def admitted() -> dict:
+    return {"result": "admitted"}
+
+
+def refused(stage: str, reason: str) -> dict:
+    return {"result": "refused", "stage": stage, "reason": reason}
+
+
+def case(case_id: str, description: str, step: str, grant: dict, expected: dict,
+         entries=None, **evidence) -> None:
+    CASES.append({
+        "id": case_id,
+        "description": description,
+        "step": step,
+        "policy": STEPS[step],
+        "tree": tree(entries if entries is not None else BASE_ENTRIES, grant),
+        **evidence,
+        "expected": expected,
+    })
+
+
+def registry_case(case_id: str, description: str, doc_text: str, expected: dict) -> None:
+    REGISTRY_CASES.append({"id": case_id, "description": description,
+                           "registry_text": doc_text, "expected": expected})
+
+
+def build_cases() -> dict:
+    base = unsigned_grant()
+    dual = signed(base, both(ACTIVE))
+    ed_c, ml_c = dual["signatures"]
+
+    # --- admitted ---------------------------------------------------------
+    case("admitted_s1", "S1: an Ed25519-only set from the active Ed25519-only key set", "S1",
+         signed(unsigned_grant(authority_key_id=ED_ONLY_ID), {"ed25519": ED_ONLY}), admitted())
+    case("admitted_s2", "S2: both components from the active key set", "S2", dual, admitted())
+    case("admitted_s3", "S3: both components, both required", "S3", dual, admitted())
+    case("admitted_verify_only", "S3: both components from the verify_only key set", "S3",
+         signed(unsigned_grant(authority_key_id=VERIFY_ONLY_ID), both(VERIFY_ONLY)), admitted())
+    largest_unsigned = unsigned_grant(skill_name=LONG_NAME, skill_version=LONG_VERSION,
+                                      payload_sha256=payload_sha256(LONG_ENTRIES),
+                                      permitted_triggers=LONG_TRIGGERS,
+                                      permitted_actions=LONG_ACTIONS)
+    largest = signed(largest_unsigned, both(ACTIVE))
+    case("largest_grant", "S3: both components, a 64-character skill_name, a 32-character "
+         "skill_version and 64 entries in each permitted list", "S3", largest, admitted(),
+         entries=LONG_ENTRIES)
+
+    # --- parse and schema -------------------------------------------------
+    v1_shaped = dict(base)
+    v1_shaped["signature"] = "ed25519:" + ed_c.split(":", 1)[1]
+    case("v1_signature_beside_signatures",
+         "v1's signature field beside a valid signatures set (re-signed with it present)", "S2",
+         signed(v1_shaped, both(ACTIVE)), refused("parse", "unknown_field"))
+    case("signatures_not_array", "signatures is a string, not a JSON array", "S2",
+         with_signatures(base, ed_c), refused("parse", "wrong_type"))
+    case("v1_schema", "schema is ori.capability_grant.v1, re-signed", "S2",
+         signed(unsigned_grant(schema="ori.capability_grant.v1"), both(ACTIVE)),
+         refused("schema", "wrong_schema"))
+
+    # --- signature_set ----------------------------------------------------
+    def set_case(case_id, description, signatures, reason, step="S2"):
+        case(case_id, description, step, with_signatures(base, signatures),
+             refused("signature_set", reason))
+
+    set_case("set_empty", "rule 1: an empty set", [], "malformed_signature_set")
+    set_case("set_non_string", "rule 1: the ML-DSA component replaced by an integer",
+             [ed_c, 7], "malformed_signature_set")
+    set_case("set_no_colon", "rule 2: the Ed25519 component without its colon",
+             [ed_c.replace(":", "", 1), ml_c], "unknown_algorithm")
+    set_case("set_identifier_case", "rule 2: identifier spelled Ed25519",
+             ["E" + ed_c[1:], ml_c], "unknown_algorithm")
+    set_case("set_unknown_algorithm", "rule 2: identifier ml-dsa-44, which the suite does not define",
+             [ed_c, "ml-dsa-44:" + ml_c.split(":", 1)[1]], "unknown_algorithm")
+    set_case("set_pad_bits", "rule 3: the Ed25519 base64 with a non-zero pad bit",
+             [pad_bits_component(ed_c), ml_c], "malformed_signature_set")
+    set_case("set_no_padding", "rule 3: the Ed25519 base64 without its padding",
+             [ed_c.rstrip("="), ml_c], "malformed_signature_set")
+    set_case("set_wrong_length", "rule 4: the Ed25519 signature truncated to 63 bytes",
+             ["ed25519:" + b64(b64d(ed_c.split(":", 1)[1])[:63]), ml_c], "malformed_signature_set")
+    set_case("set_duplicate_identifier", "rule 5: the Ed25519 component twice",
+             [ed_c, ed_c, ml_c], "malformed_signature_set")
+    set_case("set_out_of_order", "rule 6: both valid components, ML-DSA first",
+             [ml_c, ed_c], "malformed_signature_set")
+    set_case("set_algorithm_not_accepted", "an ml-dsa-65 component beside a valid Ed25519 one",
+             sign_set(base, {"ed25519": ACTIVE, "ml-dsa-65": ROGUE}), "algorithm_not_accepted")
+    set_case("set_missing_required_at_s3", "S3: an Ed25519-only set, validly signed",
+             sign_set(base, {"ed25519": ACTIVE}), "missing_required_component", step="S3")
+
+    # --- key_resolution ---------------------------------------------------
+    case("unknown_key_id", "authority_key_id names no key set, signed by the active keys", "S2",
+         signed(unsigned_grant(authority_key_id=UNKNOWN_ID), both(ACTIVE)),
+         refused("key_resolution", "unknown_key_id"))
+    case("revoked_key", "authority_key_id names the revoked key set, signed by its keys", "S2",
+         signed(unsigned_grant(authority_key_id=REVOKED_ID), both(REVOKED)),
+         refused("key_resolution", "revoked_key"))
+    case("unknown_signer", "S1: an ml-dsa-87 component under the key set that holds Ed25519 alone",
+         "S1", signed(unsigned_grant(authority_key_id=ED_ONLY_ID),
+                      {"ed25519": ED_ONLY, "ml-dsa-87": ROGUE}),
+         refused("key_resolution", "unknown_signer"))
+
+    # --- signature --------------------------------------------------------
+    case("stripped_set", "the ML-DSA component removed after signing both", "S2",
+         with_signatures(base, [ed_c]), refused("signature", "bad_signature"))
+    signed_at_b = signed(unsigned_grant(max_tier="B"), both(ACTIVE))
+    case("tampered_ceiling", "signed at max_tier B, presented at C", "S2",
+         with_signatures(base, signed_at_b["signatures"]), refused("signature", "bad_signature"))
+    other_unsigned = unsigned_grant(skill_version="1.3.0")
+    other = signed(other_unsigned, both(ACTIVE))
+    case("component_from_other_grant",
+         "the ML-DSA component taken from another grant signed by the same key set", "S2",
+         with_signatures(base, [ed_c, other["signatures"][1]]), refused("signature", "bad_signature"),
+         donor_grant_b64=b64(canonical(other_unsigned)), donor_suite="ed25519,ml-dsa-87")
+    changed_offset = 1000
+    case("invalid_component_beside_valid_required",
+         "S2: a valid required Ed25519 component and an ML-DSA component with one byte changed",
+         "S2", with_signatures(base, [ed_c, flip_byte(ml_c, changed_offset)]),
+         refused("signature", "bad_signature"),
+         original_component=ml_c, changed_byte_offset=changed_offset)
+
+    # --- registry load ----------------------------------------------------
+    base_text = text(REGISTRY)
+    schema_member = '"schema":"ori.capability_authority_keys.v2"'
+    invalid = {"result": "refused", "reason": "invalid_authority_registry"}
+    shared = {"result": "refused", "reason": "shared_key"}
+    active_entry = REGISTRY["key_sets"][0]
+    ed_entry = REGISTRY["key_sets"][3]
+
+    def entry0(**fields):
+        e = json.loads(json.dumps(active_entry))
+        for k, v in fields.items():
+            if v is None:
+                e.pop(k)
+            else:
+                e[k] = v
+        return e
+
+    registry_case("registry_loads", "the corpus registry", base_text, {"result": "loaded"})
+    registry_case("registry_duplicate_member", "schema twice at the top level",
+                  duplicate_member(base_text, schema_member), invalid)
+    registry_case("registry_missing_member", "no schema",
+                  text(registry_with(top={"schema": None})), invalid)
+    registry_case("registry_unknown_member", "an extra top-level member",
+                  text(registry_with(top={"revision": 1})), invalid)
+    registry_case("registry_wrong_schema", "schema ori.capability_authority_keys.v1",
+                  text(registry_with(top={"schema": "ori.capability_authority_keys.v1"})), invalid)
+    entry_text = text(ed_entry)
+    assert entry_text.endswith(',"status":"active"}') and base_text.count(entry_text) == 1
+    registry_case("entry_duplicate_member", "status twice in the Ed25519-only key set",
+                  base_text.replace(entry_text, entry_text[:-1] + ',"status":"active"}'), invalid)
+    registry_case("entry_missing_member", "a key set with no status",
+                  text(registry_with(entries={0: entry0(status=None)})), invalid)
+    registry_case("entry_unknown_member", "a key set with an extra member",
+                  text(registry_with(entries={0: entry0(algorithm="ed25519")})), invalid)
+    registry_case("key_id_empty", "a key set whose key_id is the empty string",
+                  text(registry_with(entries={0: entry0(key_id="")})), invalid)
+    registry_case("key_id_not_string", "a key set whose key_id is an integer",
+                  text(registry_with(entries={0: entry0(key_id=2027)})), invalid)
+    registry_case("key_id_duplicate", "two key sets with the same key_id",
+                  text(registry_with(entries={3: dict(ed_entry, key_id=ACTIVE_ID)})), invalid)
+    registry_case("key_sets_not_array", "key_sets is the active key set object, not an array",
+                  text(registry_with(top={"key_sets": active_entry})), invalid)
+    registry_case("entry_not_object", "the Ed25519-only key set replaced by its key_id string",
+                  text(registry_with(entries={3: ED_ONLY_ID})), invalid)
+    registry_case("status_not_string", "a key set whose status is the array [\"active\"]",
+                  text(registry_with(entries={0: entry0(status=["active"])})), invalid)
+    registry_case("keys_not_object", "a key set whose keys is an array of its two base64 strings",
+                  text(registry_with(entries={0: entry0(keys=[active_entry["keys"]["ed25519"],
+                                                              active_entry["keys"]["ml-dsa-87"]])})),
+                  invalid)
+    registry_case("key_value_not_string", "an ed25519 member whose value is the number 32",
+                  text(registry_with(entries={3: dict(ed_entry, keys={"ed25519": 32})})), invalid)
+    registry_case("status_unknown", "a key set whose status is retired",
+                  text(registry_with(entries={0: entry0(status="retired")})), invalid)
+    registry_case("keys_empty", "a key set with no keys",
+                  text(registry_with(entries={0: entry0(keys={})})), invalid)
+    registry_case("keys_unknown_identifier", "an ml-dsa-65 member in keys",
+                  text(registry_with(entries={0: entry0(keys=dict(
+                      active_entry["keys"], **{"ml-dsa-65": ROGUE.public_b64("ml-dsa-65")}))})),
+                  invalid)
+    ed_key_member = f'"ed25519":"{ed_entry["keys"]["ed25519"]}"'
+    registry_case("keys_duplicate_identifier", "ed25519 twice in one key set's keys",
+                  duplicate_member(base_text, ed_key_member), invalid)
+    registry_case("key_non_canonical_base64", "an Ed25519 key whose base64 has a non-zero pad bit",
+                  text(registry_with(entries={3: dict(ed_entry, keys={
+                      "ed25519": pad_bits_set(ed_entry["keys"]["ed25519"])})})), invalid)
+    registry_case("key_unpadded_base64", "an Ed25519 key without its base64 padding",
+                  text(registry_with(entries={3: dict(ed_entry, keys={
+                      "ed25519": ed_entry["keys"]["ed25519"].rstrip("=")})})), invalid)
+    registry_case("ed25519_key_refused_by_admission",
+                  "an Ed25519 key that ed25519-key-admission/v1 refuses as small_order",
+                  text(registry_with(entries={3: dict(ed_entry, keys={"ed25519": SMALL_ORDER_KEY})})),
+                  invalid)
+    registry_case("ml_dsa_key_wrong_length", "an ml-dsa-87 key of 2,591 bytes",
+                  text(registry_with(entries={0: entry0(keys=dict(
+                      active_entry["keys"],
+                      **{"ml-dsa-87": b64(b64d(active_entry["keys"]["ml-dsa-87"])[:-1])}))})),
+                  invalid)
+    registry_case("shared_ed25519_key", "the active key set's Ed25519 key also in the Ed25519-only key set",
+                  text(registry_with(entries={3: dict(ed_entry, keys={
+                      "ed25519": ACTIVE.public_b64("ed25519")})})), shared)
+    registry_case("shared_negated_ed25519_key",
+                  "the negation of the active key set's Ed25519 key in the Ed25519-only key set",
+                  text(registry_with(entries={3: dict(ed_entry, keys={
+                      "ed25519": negated(ACTIVE.public_b64("ed25519"))})})), shared)
+    registry_case("shared_ml_dsa_key", "the active key set's ml-dsa-87 key also in the verify_only key set",
+                  text(registry_with(entries={1: dict(REGISTRY["key_sets"][1], keys={
+                      "ed25519": VERIFY_ONLY.public_b64("ed25519"),
+                      "ml-dsa-87": ACTIVE.public_b64("ml-dsa-87")})})), shared)
+
+    # --- sizes ------------------------------------------------------------
+    size = len(canonical(largest))
+    set_size = len(canonical(largest["signatures"]))
+    for c in CASES:
+        grant_entry = next(e for e in c["tree"] if e["path_b64"] == b64(b"grant.json"))
+        assert len(b64d(grant_entry["content_b64"])) <= size, c["id"]
+
+    return {
+        "contract": "capability-grant/v2",
+        "comment": "Grants under capability-grant/v2, whose signatures field is a signature set under "
+                   "signature-suite/v1, each decided against the registry below under its case's kept "
+                   "policy; and capability authority registries decided at load. Every key is derived "
+                   "from a disclosed seed and is a test key only.",
+        "purpose": "capability_grant",
+        "message_domain": GRANT_DOMAIN.decode("ascii"),
+        "seed_derivation": "sha256(\"ori.capability_grant.v2.vectors\\0\" + label), label "
+                           "<key set>/<identifier>; Ed25519 keys per RFC 8032 section 5.1.5 from the "
+                           "seed, ML-DSA keys by ML-DSA.KeyGen_internal from the seed as xi",
+        "key_sets": {ks.label: ks.disclosed() for ks in KEY_SETS},
+        "registry": REGISTRY,
+        "largest_grant": {"case": "largest_grant", "size_bytes": size, "signature_set_bytes": set_size},
+        "cases": CASES,
+        "registry_cases": REGISTRY_CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build_cases(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
