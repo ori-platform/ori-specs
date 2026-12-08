@@ -1,0 +1,521 @@
+#!/usr/bin/env python3
+"""Generate device-policy/signature-set-vectors-v4.json.
+
+The corpus for device-policy/v4: DevicePolicy payloads carrying a signature
+set under signature-suite/v1, decided against the commercial anchor's key set
+at each migration step S1 to S3, with the stage and reason a consumer refuses
+each with. It covers Verification steps 1 to 3; step 4, v3's skew and version
+checks, is unchanged from v3 and not exercised here.
+
+Ed25519 is signed here by this script's own RFC 8032 code; ML-DSA by
+dilithium-py. The independent checker verifies with other implementations, so
+two stand on either side of every vector.
+
+    python3 scripts/generate-device-policy-signature-vectors-v4          # write
+    python3 scripts/generate-device-policy-signature-vectors-v4 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "device-policy" / "signature-set-vectors-v4.json"
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+DOMAIN = b"ori.device_policy.v4"
+REGISTRY = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SIGNATURE_LENGTH = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+STEPS = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S2": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S3": {"generation": 2, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519", "ml-dsa-65"]},
+}
+VERIFICATION_ORDER = ["form", "signature_set", "signature"]
+
+# --- Ed25519, RFC 8032 section 5.1, signing only ------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_GY = 4 * pow(5, _P - 2, _P) % _P
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _recover_x(y: int, sign: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_G = (_recover_x(_GY, 0), _GY, 1, _recover_x(_GY, 0) * _GY % _P)
+
+
+def _add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s, point):
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _encode(point) -> bytes:
+    x, y, z, _ = point
+    zi = pow(z, _P - 2, _P)
+    x, y = x * zi % _P, y * zi % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(seed: bytes):
+    h = _sha512(seed)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    return _encode(_mul(_expand(seed)[0], _G))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(seed)
+    public = _encode(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _encode(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    return big_r + int.to_bytes((r + k * a) % _L, 32, "little")
+
+
+# --- Keys and signing ---------------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.device_policy.v4.vectors\x00" + label.encode()).digest()
+
+
+class KeySet:
+    def __init__(self, label: str, algorithms: tuple[str, ...]):
+        self.label = label
+        self.seeds: dict[str, bytes] = {}
+        self.keys: dict[str, tuple[bytes, object]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            self.seeds[alg] = s
+            if alg == "ed25519":
+                self.keys[alg] = (ed25519_public(s), s)
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+                self.keys[alg] = (public, private)
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.keys[alg][0])
+
+    def sign(self, alg: str, data: bytes) -> bytes:
+        private = self.keys[alg][1]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)  # type: ignore[arg-type]
+        return MLDSA[alg].sign(private, data, deterministic=True)  # type: ignore[arg-type]
+
+    def entry(self) -> dict[str, dict[str, str]]:
+        return {alg: {"label": f"{self.label}/{alg}", "seed_hex": self.seeds[alg].hex(),
+                      "public_b64": self.public_b64(alg)} for alg in self.keys}
+
+
+COMMERCIAL = KeySet("commercial", ("ed25519", "ml-dsa-65"))
+ROGUE = KeySet("rogue", ("ed25519", "ml-dsa-65", "ml-dsa-87"))
+SETS = {ks.label: ks for ks in (COMMERCIAL, ROGUE)}
+
+BOTH = ("ed25519", "ml-dsa-65")
+ED = ("ed25519",)
+
+# The commercial anchor is one slot; each configuration names the members of
+# the commercial key set it holds.
+ANCHOR_CONFIGS = {"full": BOTH, "s1_commercial_ed25519_only": ED}
+
+
+def anchors_json() -> dict:
+    return {name: {"commercial": {"key_set": COMMERCIAL.label,
+                                  "keys": {a: COMMERCIAL.public_b64(a) for a in algs}}}
+            for name, algs in ANCHOR_CONFIGS.items()}
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def only_integers(value: object) -> bool:
+    """True when every number in the value is an integer (a bool is not a number here)."""
+    if isinstance(value, float):
+        return False
+    if isinstance(value, dict):
+        return all(only_integers(v) for v in value.values())
+    if isinstance(value, list):
+        return all(only_integers(v) for v in value)
+    return True
+
+
+def suite_of(algorithms) -> str:
+    return ",".join(a for a in REGISTRY if a in algorithms)
+
+
+def message_of(payload) -> bytes | None:
+    """The v4 message a verifier derives from the payload as carried, or None."""
+    if not isinstance(payload, dict):
+        return None
+    signed_part = {k: v for k, v in payload.items() if k != "signatures"}
+    if not only_integers(signed_part):
+        return None
+    return DOMAIN + b"\x00" + canonical(signed_part)
+
+
+def signing_input(message: bytes, algs) -> bytes:
+    return SUITE_DOMAIN + b"\x00" + suite_of(algs).encode() + b"\x00" + message
+
+
+def sign_set(signers: dict, message: bytes, algs) -> list[str]:
+    """Each component, in registry order, signs the signing input of the whole set."""
+    ordered = [a for a in REGISTRY if a in algs]
+    data = signing_input(message, ordered)
+    return [f"{alg}:{b64(signers[alg].sign(alg, data))}" for alg in ordered]
+
+
+def by(ks: KeySet) -> dict:
+    return {a: ks for a in REGISTRY}
+
+
+def flip(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 1
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def noncanonical(component: str) -> str:
+    """Set a pad bit in the last character before the padding."""
+    alg, text = component.split(":", 1)
+    body = text.rstrip("=")
+    pad = text[len(body):]
+    last = body[-1]
+    return f"{alg}:{body[:-1] + ALPHABET[ALPHABET.index(last) ^ 1] + pad}"
+
+
+# --- Payloads -----------------------------------------------------------------
+
+ISSUED_AT = 1800000000
+# v3's required fields, signature aside.
+POLICY = {
+    "tier": "B",
+    "relay_b_enabled": True,
+    "relay_c_enabled": False,
+    "cloud_llm_enabled": True,
+    "valid_until": ISSUED_AT + 30 * 86400,
+    "policy_version": 7,
+    "issued_at": ISSUED_AT,
+    "timestamp": ISSUED_AT,
+}
+# Every optional field v3 defines, with an alerts member for every class.
+FULL_POLICY = dict(POLICY, entitlement_status="grace", grace_until=ISSUED_AT + 7 * 86400,
+                   alert_sms_monthly_cap=40, alert_whatsapp_monthly_cap=-1,
+                   alerts={"generator_running_too_long": False, "unusual_consumption_spike": True,
+                           "battery_underperforming": False, "grid_power_restored": True})
+
+
+def signed(policy: dict, signers: dict | None = None, algs=BOTH, message_from: dict | None = None) -> dict:
+    """Attach a set signing `message_from` (default: the policy itself)."""
+    src = policy if message_from is None else message_from
+    out = dict(policy)
+    out["signatures"] = sign_set(signers or by(COMMERCIAL), DOMAIN + b"\x00" + canonical(src), algs)
+    return out
+
+
+def valid(policy: dict = POLICY, algs=BOTH) -> dict:
+    return signed(policy, by(COMMERCIAL), algs)
+
+
+# --- Cases ---------------------------------------------------------------------
+
+CASES: list[dict] = []
+
+
+def accepted() -> dict:
+    return {"result": "accepted"}
+
+
+def refused(stage: str, reason: str) -> dict:
+    assert stage in VERIFICATION_ORDER
+    return {"result": "refused", "stage": stage, "reason": reason}
+
+
+def well_formed_suite(sigs) -> str | None:
+    """The suite of the set, when it is a well-formed signature set; else None."""
+    if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+        return None
+    ids = []
+    for s in sigs:
+        if ":" not in s:
+            return None
+        alg, text = s.split(":", 1)
+        if alg not in REGISTRY:
+            return None
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError:
+            return None
+        if b64(raw) != text or len(raw) != SIGNATURE_LENGTH[alg]:
+            return None
+        ids.append(alg)
+    if len(set(ids)) != len(ids) or ids != [a for a in REGISTRY if a in ids]:
+        return None
+    return ",".join(ids)
+
+
+def case(name: str, step: str, payload, expected: dict, note: str, *,
+         anchors: str = "full", stored: bool = False) -> None:
+    message = message_of(payload)
+    sigs = payload.get("signatures") if isinstance(payload, dict) else None
+    suite = well_formed_suite(sigs) if message is not None else None
+    sig_input = (SUITE_DOMAIN + b"\x00" + suite.encode() + b"\x00" + message
+                 if suite is not None else None)
+    CASES.append({
+        "name": name,
+        "note": note,
+        "step": step,
+        "policy": STEPS[step],
+        "anchors": anchors,
+        "stored": stored,
+        "payload": payload,
+        "payload_size": len(canonical(payload)),
+        "message_b64": b64(message) if message is not None else None,
+        "signing_input_b64": b64(sig_input) if sig_input is not None else None,
+        "expected": expected,
+    })
+
+
+def build() -> dict:
+    CASES.clear()
+    good = valid()
+    ed_c, ml_c = good["signatures"]
+
+    # --- accepted ------------------------------------------------------------------
+    case("s1_accepted_signs_ed25519", "S1", valid(algs=ED), accepted(),
+         "S1: the anchor holds both keys and the signer signs with Ed25519 alone")
+    case("s1_accepted_anchor_ed25519_only", "S1", valid(algs=ED), accepted(),
+         "S1: the anchor holds Ed25519 alone", anchors="s1_commercial_ed25519_only")
+    case("s2_accepted_dual_signed", "S2", good, accepted(), "S2: signed with both keys")
+    case("s2_accepted_ed25519_only", "S2", valid(algs=ED), accepted(),
+         "S2: a set with only a valid Ed25519 component is still accepted")
+    case("s3_accepted_dual_signed", "S3", good, accepted(), "S3: signed with both keys")
+    case("largest_payload", "S3", valid(FULL_POLICY), accepted(),
+         "every optional field v3 defines, an alerts member for every class, and both components: "
+         "the size v4's Size section records")
+    case("alerts_member_not_boolean_accepted", "S3",
+         valid(dict(POLICY, alerts={"grid_power_restored": "off", "unknown_class": 3})), accepted(),
+         "alerts members that are not booleans, and a class this version does not define: none rejects "
+         "the policy, as v3 states")
+
+    # --- stored: decided at load by steps 1 to 3 -------------------------------------
+    case("stored_s2_ed25519_only_accepted_at_load", "S2", valid(algs=ED), accepted(),
+         "the stored policy, signed with Ed25519 alone, loaded under the S2 policy", stored=True)
+    case("stored_s3_ed25519_only_refused_at_load", "S3", valid(algs=ED),
+         refused("signature_set", "missing_required_component"),
+         "the stored policy, signed with Ed25519 alone, loaded under the S3 policy: it lacks the required "
+         "ml-dsa-65, so the runtime holds no verified policy", stored=True)
+    case("stored_s3_dual_signed_accepted_at_load", "S3", good, accepted(),
+         "the stored policy, signed with both keys, loaded under the S3 policy", stored=True)
+
+    # --- form ------------------------------------------------------------------------
+    v3 = dict(POLICY)
+    v3["signature"] = b64(COMMERCIAL.sign("ed25519", canonical(POLICY)))
+    case("form_v3_payload", "S1", v3, refused("form", "malformed"),
+         "a v3 payload: a valid Ed25519 signature over v3's bytes, no domain, carried as signature")
+    case("form_signature_beside_signatures", "S2", dict(good, signature=v3["signature"]),
+         refused("form", "malformed"), "v3's signature member beside signatures")
+    case("form_missing_signatures", "S2", dict(POLICY), refused("form", "malformed"),
+         "no signatures member")
+    case("form_signatures_not_array", "S2", dict(good, signatures=ed_c), refused("form", "malformed"),
+         "signatures is a string")
+    no_version = {k: v for k, v in POLICY.items() if k != "policy_version"}
+    case("form_missing_required_field", "S2", valid(no_version), refused("form", "malformed"),
+         "no policy_version; signed over the payload without it")
+    case("form_required_field_wrong_type", "S2", valid(dict(POLICY, relay_b_enabled="true")),
+         refused("form", "malformed"), "relay_b_enabled is the string \"true\"")
+    case("form_boolean_as_integer", "S2", valid(dict(POLICY, policy_version=True)),
+         refused("form", "malformed"), "policy_version is the JSON boolean true, not an integer")
+    fraction = dict(POLICY, valid_until=float(POLICY["valid_until"]))
+    case("form_integer_written_with_fraction", "S2", signed(fraction), refused("form", "malformed"),
+         "valid_until written as 1802592000.0: a number with a fraction cannot be serialized as the "
+         "signed bytes; signed over a serialization that keeps the fraction")
+    in_alerts = dict(POLICY, alerts={"grid_power_restored": 0.5})
+    case("form_non_integer_in_alerts", "S2", signed(in_alerts), refused("form", "malformed"),
+         "an alerts member holding 0.5: the one alerts member that rejects the policy, because the payload "
+         "cannot be serialized as the signed bytes")
+    case("form_not_an_object", "S2", [good], refused("form", "malformed"), "the payload is an array")
+
+    # --- signature_set -----------------------------------------------------------------
+    def with_sigs(sigs):
+        return dict(good, signatures=sigs)
+
+    case("set_empty", "S2", with_sigs([]), refused("signature_set", "malformed_signature_set"),
+         "an empty set (suite rule 1)")
+    case("set_member_not_string", "S2", with_sigs([ed_c, 7]),
+         refused("signature_set", "malformed_signature_set"), "a member that is not a string (suite rule 1)")
+    case("set_unknown_algorithm", "S2", with_sigs([ed_c, "ml-dsa-44:" + ml_c.split(":", 1)[1]]),
+         refused("signature_set", "unknown_algorithm"), "an identifier the suite does not define")
+    case("set_component_without_colon", "S2", with_sigs([ed_c.replace(":", "", 1), ml_c]),
+         refused("signature_set", "unknown_algorithm"), "a component with no colon (suite rule 2)")
+    case("set_noncanonical_base64", "S2", with_sigs([noncanonical(ed_c), ml_c]),
+         refused("signature_set", "malformed_signature_set"),
+         "an Ed25519 component with a nonzero pad bit (suite rule 3)")
+    case("set_component_trailing_newline", "S2", with_sigs([ed_c, ml_c + "\n"]),
+         refused("signature_set", "malformed_signature_set"),
+         "the ML-DSA-65 component's base64 followed by a newline (suite rule 3)")
+    case("set_wrong_signature_length", "S2",
+         with_sigs(["ed25519:" + b64(base64.b64decode(ed_c.split(":", 1)[1])[:63]), ml_c]),
+         refused("signature_set", "malformed_signature_set"), "an Ed25519 component of 63 bytes (suite rule 4)")
+    case("set_duplicate_identifier", "S2", with_sigs([ed_c, ed_c, ml_c]),
+         refused("signature_set", "malformed_signature_set"), "ed25519 twice (suite rule 5)")
+    case("set_out_of_registry_order", "S2", with_sigs([ml_c, ed_c]),
+         refused("signature_set", "malformed_signature_set"), "components out of registry order (suite rule 6)")
+    ml87 = signed(POLICY, {"ed25519": COMMERCIAL, "ml-dsa-87": ROGUE}, ("ed25519", "ml-dsa-87"))
+    case("set_ml_dsa_87_not_accepted", "S2", ml87, refused("signature_set", "algorithm_not_accepted"),
+         "an ml-dsa-87 component, outside the policy's accepted set")
+    case("set_s3_ml_dsa_87_in_place_of_65", "S3", ml87, refused("signature_set", "algorithm_not_accepted"),
+         "at S3 an ml-dsa-87 component where ml-dsa-65 is required: algorithm_not_accepted is decided first")
+    case("set_s3_ed25519_only", "S3", valid(algs=ED), refused("signature_set", "missing_required_component"),
+         "at S3 a set signed with Ed25519 alone lacks the required ml-dsa-65")
+    case("set_ml_dsa_65_only", "S2", valid(algs=("ml-dsa-65",)),
+         refused("signature_set", "missing_required_component"), "a set of ml-dsa-65 alone lacks ed25519")
+
+    # --- signature ---------------------------------------------------------------------
+    case("signature_stripped_set", "S2", with_sigs([ed_c]), refused("signature", "bad_signature"),
+         "the ml-dsa-65 component removed: the Ed25519 component signed suite ed25519,ml-dsa-65")
+    other = valid(dict(POLICY, policy_version=8))
+    case("signature_component_from_another_payload", "S2", with_sigs([other["signatures"][0], ml_c]),
+         refused("signature", "bad_signature"), "the Ed25519 component from the signer's policy_version 8")
+    case("signature_member_changed_after_signing", "S2", dict(good, relay_c_enabled=True),
+         refused("signature", "bad_signature"), "relay_c_enabled changed to true after signing")
+    case("signature_invalid_ml_dsa_beside_valid_ed25519", "S2", with_sigs([ed_c, flip(ml_c)]),
+         refused("signature", "bad_signature"), "a valid Ed25519 component does not compensate")
+    case("signature_invalid_ed25519_beside_valid_ml_dsa", "S2", with_sigs([flip(ed_c), ml_c]),
+         refused("signature", "bad_signature"), "an invalid Ed25519 component")
+    bare = dict(POLICY)
+    bare["signatures"] = ["ed25519:" + b64(COMMERCIAL.sign("ed25519", DOMAIN + b"\x00" + canonical(POLICY)))]
+    case("signature_over_message_not_signing_input", "S1", bare, refused("signature", "bad_signature"),
+         "the Ed25519 component signs the message itself, not the suite's signing input")
+    v3_in_set = dict(POLICY, signatures=["ed25519:" + v3["signature"]])
+    case("signature_v3_signature_in_set", "S1", v3_in_set, refused("signature", "bad_signature"),
+         "v3's signature over v3's bytes, carried as an ed25519 component: it signs no signing input and its "
+         "message has no domain")
+    nodomain = dict(POLICY)
+    nodomain["signatures"] = sign_set(by(COMMERCIAL), canonical(POLICY), BOTH)
+    case("signature_message_without_domain", "S2", nodomain, refused("signature", "bad_signature"),
+         "both components sign a signing input whose message omits ori.device_policy.v4 and its NUL")
+    case("signature_by_rogue_key_set", "S2", signed(POLICY, by(ROGUE)), refused("signature", "bad_signature"),
+         "a key set the anchor does not hold signed it")
+    case("signature_ml_dsa_by_rogue_key", "S2", signed(POLICY, {"ed25519": COMMERCIAL, "ml-dsa-65": ROGUE}),
+         refused("signature", "bad_signature"), "a valid commercial Ed25519 component beside a rogue ML-DSA one")
+    case("signature_anchor_holds_no_key_for_component", "S1", good, refused("signature", "bad_signature"),
+         "a dual-signed set while the anchor holds Ed25519 alone: no key for ml-dsa-65",
+         anchors="s1_commercial_ed25519_only")
+
+    names = [c["name"] for c in CASES]
+    assert len(names) == len(set(names)), "duplicate case name"
+    largest = next(c for c in CASES if c["name"] == "largest_payload")
+    assert largest["payload_size"] == max(c["payload_size"] for c in CASES if c["expected"]["result"] == "accepted")
+    return {
+        "contract": "device-policy/v4",
+        "version": "v4",
+        "comment": "DevicePolicy payloads carrying a signature set under signature-suite/v1, decided against the "
+                   "named configuration of the commercial anchor under the named step's policy, by "
+                   "device-policy/v4's Verification steps 1 to 3. Step 4, v3's skew and version checks, is not "
+                   "exercised. Every key is derived from a disclosed seed label and is a test key only.",
+        "seed_derivation": "sha256(\"ori.device_policy.v4.vectors\\0\" + label), label <key set>/<identifier>; "
+                           "Ed25519 keys take it as the RFC 8032 private key, ML-DSA keys as the FIPS 204 seed of "
+                           "ML-DSA.KeyGen_internal",
+        "signing": "Ed25519 by RFC 8032; ML-DSA by FIPS 204 deterministic signing with the empty context "
+                   "string. Each component signs ori.signature_suite.v1 NUL <suite> NUL <message>, the message "
+                   "being ori.device_policy.v4 NUL and the canonical signed payload.",
+        "domain": DOMAIN.decode(),
+        "suite_domain": SUITE_DOMAIN.decode(),
+        "verification_order": VERIFICATION_ORDER,
+        "steps": STEPS,
+        "key_sets": {label: ks.entry() for label, ks in SETS.items()},
+        "anchor_configurations": anchors_json(),
+        "fields": {
+            "payload": "the fetched or stored payload exactly as carried",
+            "stored": "true when the payload is the runtime's stored policy, decided at load by Verification "
+                      "steps 1 to 3; false when it is fetched",
+            "anchors": "the name of the configuration in anchor_configurations the case is decided on",
+            "policy": "the kept policy for device_policy, the step's",
+            "payload_size": "byte length of the payload as JSON with members sorted, compact separators and no escape a character does not need, signatures included; a number that is not an integer is written as carried, and a payload that is not an object is serialized the same way",
+            "message_b64": "ori.device_policy.v4 NUL the canonical signed payload, derived from the payload as "
+                           "carried; null when the payload is not an object or holds a number that is not an "
+                           "integer",
+            "signing_input_b64": "ori.signature_suite.v1 NUL <suite> NUL <message>, the suite being that of the "
+                                 "carried set; null when the set is not well formed or the message is null",
+            "expected": "{result: accepted} or {result: refused, stage, reason}",
+        },
+        "largest_payload": {"case": largest["name"], "size": largest["payload_size"]},
+        "cases": CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
