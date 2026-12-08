@@ -587,6 +587,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | operator-socket | v2 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
 | operator-socket | v3 | `draft` | `amendable` | — |
 | operator-socket | v4 | `draft` | `amendable` | — |
+| reasoning-authority | v1 | `draft` | `amendable` | — |
 | runtime-config | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | runtime-config | v2 | `draft` | `amendable` | — |
 | runtime-config-orchestration | v1 | `draft` | `amendable` | — |
