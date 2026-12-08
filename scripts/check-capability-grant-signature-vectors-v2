@@ -1,0 +1,1622 @@
+#!/usr/bin/env python3
+"""Check capability-grant/signature-set-vectors-v2.json against capability-grant/v2.
+
+The checker is written from the contract text alone and shares no code with
+`scripts/generate-capability-grant-signature-vectors-v2` or any other script.
+It reads:
+
+- capability-grant/v2.md: Purpose, The grant object, The authority registry,
+  Verification, Migration, Size and Vectors;
+- capability-grant/v1.md: archive admission, the payload tree digest, field
+  validity, identity binding, package admission and canonical bytes, which v2
+  carries by reference;
+- signature-suite/v1.md: signature set rules 1 to 6, the signing input, signer
+  keys and the verification order;
+- ed25519-key-admission/v1.md: the five refusal clauses and key identity (the
+  32 bytes with bit 255 cleared), implemented here with its own curve
+  arithmetic.
+
+What it does:
+
+1. Runs every grant case through a v2 consumer, stages 1 to 11 in order, over
+   the case's `tree`, its kept `policy` and the file's `registry`, verifying
+   Ed25519 and ML-DSA-87 with pyca/cryptography. Each case must produce its
+   `expected` result and stage; the reason is compared at stages 2 and 3 where
+   v2 names the corpus labels, and at stages 5 to 8 where the codes are the
+   suite's and v1's. Stages 1, 4 and 9 to 11 have no named codes, so only the
+   stage is compared there. A key set's status is decided at `key_status`,
+   after every signature verifies (signature-suite/v1: authority is decided
+   only after all five verification steps pass).
+   A case may carry one defect besides the one it names only if it is one of
+   v2's two ordering cases: a revoked key set with a failing component,
+   refused at `signature`; and a revoked key set whose asset bytes fail
+   payload binding, refused at `key_status`. `--mutations` runs wrong-order
+   judges that decide the key set's status before the signature or after any
+   later stage, and each must be refused.
+2. Loads every `registry_cases` document under The authority registry and
+   requires its `expected` result and reason, and requires each refused one to
+   break exactly one load condition.
+3. Re-derives every published key from its seed under `seed_derivation`, and
+   recomputes `largest_grant`, holding it to the figures v2's Size states.
+4. Holds the corpus to every bullet of v2's Vectors coverage list, each mapped
+   to a predicate. The bullets are pinned: an edit to the list fails here until
+   this checker is updated.
+
+The checker reports every disagreement it finds, then exits non-zero if there
+was any. `--mutations` applies corpus and text mutants and requires each to add
+at least one disagreement to those of the unmutated corpus; it prints how many
+it refused and fails if any survives.
+
+Needs pyca/cryptography with ML-DSA (the version pinned in
+scripts/vector-check-requirements.txt).
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import functools
+import hashlib
+import json
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric import mldsa
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+        Ed25519PrivateKey,
+        Ed25519PublicKey,
+    )
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+except ImportError as exc:  # pragma: no cover - environment guard
+    sys.exit(
+        "check-capability-grant-signature-vectors-v2: needs pyca/cryptography with ML-DSA "
+        f"(scripts/vector-check-requirements.txt): {exc}"
+    )
+
+ROOT = Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "capability-grant" / "signature-set-vectors-v2.json"
+V2_MD = ROOT / "capability-grant" / "v2.md"
+V1_MD = ROOT / "capability-grant" / "v1.md"
+SUITE_MD = ROOT / "signature-suite" / "v1.md"
+ADMISSION_MD = ROOT / "ed25519-key-admission" / "v1.md"
+
+# --- constants read from the contracts -----------------------------------------
+
+DOMAIN = b"ori.capability_grant.v2"
+SCHEMA_V2 = "ori.capability_grant.v2"
+SCHEMA_V1 = "ori.capability_grant.v1"
+REGISTRY_SCHEMA = "ori.capability_authority_keys.v2"
+SUITE_PREFIX = b"ori.signature_suite.v1"
+SEED_PREFIX = b"ori.capability_grant.v2.vectors\0"
+
+# signature-suite/v1, Algorithms: identifier -> (public key bytes, signature bytes),
+# in registry order.
+ALGORITHMS = {
+    "ed25519": (32, 64),
+    "ml-dsa-65": (1952, 3309),
+    "ml-dsa-87": (2592, 4627),
+}
+REGISTRY_ORDER = list(ALGORITHMS)
+# capability-grant/v2, Kept policy and The authority registry.
+PURPOSE_IDS = ("ed25519", "ml-dsa-87")
+
+GRANT_FIELDS = {
+    "schema": str,
+    "skill_name": str,
+    "skill_version": str,
+    "payload_sha256": str,
+    "permitted_triggers": list,
+    "permitted_actions": list,
+    "max_tier": str,
+    "authority_key_id": str,
+    "signatures": list,
+}
+STAGES = [
+    "archive",
+    "parse",
+    "schema",
+    "field_validity",
+    "signature_set",
+    "key_resolution",
+    "signature",
+    "key_status",
+    "payload_binding",
+    "identity_binding",
+    "package_admission",
+]
+# Stages whose reasons v2 or the suite name as codes the corpus must match.
+NAMED_REASON_STAGES = {"parse", "schema", "signature_set", "key_resolution", "signature", "key_status"}
+REASONS = {
+    "parse": {"unknown_field", "missing_field", "wrong_type", "duplicate_key", "invalid_json"},
+    "schema": {"wrong_schema"},
+    "signature_set": {
+        "malformed_signature_set",
+        "unknown_algorithm",
+        "algorithm_not_accepted",
+        "missing_required_component",
+    },
+    "key_resolution": {"unknown_key_id", "unknown_signer"},
+    "signature": {"bad_signature"},
+    "key_status": {"revoked_key"},
+}
+
+# capability-grant/v2, Migration: the kept policy of each step.
+MIGRATION = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-87"], "required": ["ed25519"]},
+    "S2": {"generation": 1, "accepted": ["ed25519", "ml-dsa-87"], "required": ["ed25519"]},
+    "S3": {"generation": 2, "accepted": ["ed25519", "ml-dsa-87"], "required": ["ed25519", "ml-dsa-87"]},
+}
+# capability-grant/v2, Vectors: the only cases that carry what they are derived from.
+DERIVATION_FIELDS = {
+    "component_from_other_grant": ("donor_grant_b64", "donor_suite"),
+    "invalid_component_beside_valid_required": ("original_component", "changed_byte_offset"),
+}
+# capability-grant/v2, Size.
+SIZE_GRANT = 9028
+SIZE_SET = 6285
+TIER_RANK = {"A": 1, "B": 2, "C": 3}
+B64_RE = re.compile(r"^[A-Za-z0-9+/]*={0,2}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+PAYLOAD_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+# --- pinned text -----------------------------------------------------------------
+
+COVERAGE_BULLETS = (
+    "an admitted grant at each step, S1 to S3, and one under a `verify_only` key set;",
+    ("a grant of this version's shape carrying v1's `schema`, refused at `schema`, "
+    "and a `signatures` that is not an array, refused at `parse`;"),
+    "a grant carrying v1's `signature` beside `signatures`, refused at `parse`;",
+    ("each suite refusal at `signature_set`: one per well-formedness rule, `unknown_algorithm`, "
+    "`algorithm_not_accepted` (an `ml-dsa-65` component), and `missing_required_component` at S3;"),
+    ("at `key_resolution`: an unknown key id, and an `ml-dsa-87` component under a key set that "
+    "holds Ed25519 alone;"),
+    ("at `key_status`: a revoked key set; a revoked key set whose grant also carries a corrupted "
+    "component, refused at `signature` as `bad_signature`; and a correctly signed grant under a revoked "
+    "key set whose asset bytes also fail payload binding, refused at `key_status` as `revoked_key`;"),
+    ("at `signature`: a stripped set (a component removed after signing both), a tampered "
+    "ceiling, a component from another grant, and an invalid component beside a valid required one;"),
+    ("a registry refused at load for each `invalid_authority_registry` condition and for "
+    "`shared_key`, a negated Ed25519 key included;"),
+    "the largest grant, recorded with its size.",
+)
+
+V2_PINS = (
+    ("| `capability_grant` | The capability authority key set that `authority_key_id` names | "
+    "`ori.capability_grant.v2`, one `\\n` (0x0A), then the canonical unsigned grant bytes |"),
+    "ori.signature_suite.v1 0x00 <suite> 0x00 ori.capability_grant.v2 0x0A <canonical unsigned grant bytes>",
+    ("The **canonical unsigned grant bytes** are the grant with the `signatures` field removed, "
+    "canonicalised as v1 states"),
+    "| `schema` | `string` | Exactly `ori.capability_grant.v2`. |",
+    "Unknown fields, a `signature` field included, and duplicate keys are refused at parse.",
+    ("`signatures` must be present and be a JSON array at parse, so a value that is not a list is "
+    "refused there, before the suite's rule 1."),
+    ("the registry and every entry reject duplicate, missing or unknown fields, and `schema` is "
+    "exactly `ori.capability_authority_keys.v2`;"),
+    ("every field has the type shown: `key_sets` an array, each entry an object, `key_id` and "
+    "`status` strings, `keys` an object of strings;"),
+    "`key_id` values are non-empty and unique;",
+    "`status` is `active`, `verify_only` or `revoked`;",
+    ("`keys` holds one or more members, each named `ed25519` or `ml-dsa-87`, with a standard padded "
+    "base64 value that re-encodes to the same text. An `ed25519` key is admitted under "
+    "[ed25519-key-admission/v1](../ed25519-key-admission/v1.md). An `ml-dsa-87` key decodes to "
+    "exactly 2,592 bytes."),
+    ("A registry that passes those rules and holds one public key in two key sets is refused at "
+    "load as `shared_key`"),
+    "so a key and its negation count as one.",
+    "1. **`archive`.** v1's archive admission, unchanged.",
+    "2. **`parse`.** Valid JSON, no duplicate keys, exactly the fields of",
+    "3. **`schema`.** `schema` is exactly `ori.capability_grant.v2`.",
+    "4. **`field_validity`.** v1's field validity, unchanged.",
+    "1. `malformed_signature_set`, or `unknown_algorithm` for a string that breaks the suite's rule 2, a missing colon included;",
+    "2. `algorithm_not_accepted`;",
+    "3. `missing_required_component`.",
+    "`authority_key_id` names no key set in the registry: `unknown_key_id`, as in v1;",
+    "a component whose identifier has no key in the named key set: `unknown_signer`.",
+    "A key set's status is not consulted here.",
+    ("7. **`signature`.** Any component fails to verify over its signing input under the named key "
+    "set's key for its identifier: `bad_signature`. Every component present is verified, whether "
+    "or not it is required."),
+    ("8. **`key_status`.** Only now, under the suite's rule that authority is decided after every "
+    "signature verifies: the named key set is `revoked`: `revoked_key`, v1's code. v1 refused a revoked "
+    "key before the signature; v2 refuses it after, so a revoked key set with a bad signature is "
+    "`bad_signature`."),
+    "9. **`payload_binding`.** v1's, unchanged.",
+    "10. **`identity_binding`.** v1's, unchanged.",
+    "11. **`package_admission`.** v1's, unchanged.",
+    "Reasons at stages 1 to 4 and 9 to 11 are v1's refusals, which v1 does not name as codes.",
+    "The reasons at stages 5 to 7 are the suite's and v1's codes named above, and stage 8's is v1's.",
+    ("The corpus labels those at parse and schema `unknown_field`, `missing_field`, `wrong_type` "
+    "and `wrong_schema`;"),
+    "| S1 | `ed25519` | `ed25519`, `ml-dsa-87` | `ed25519` | 1 |",
+    "| S2 | `ed25519`, `ml-dsa-87` | `ed25519`, `ml-dsa-87` | `ed25519` | 1 |",
+    "| S3 | `ed25519`, `ml-dsa-87` | `ed25519`, `ml-dsa-87` | `ed25519`, `ml-dsa-87` | 2 |",
+    "measures 9,028 bytes as canonical JSON, of which the set is 6,285 bytes.",
+    "(a 64-character `skill_name`, a 32-character `skill_version`, and 64 entries in each list)",
+    "the stage and reason names of [Verification](#verification).",
+    ("Each case's only defect is the one it names, except the ordering cases, whose two defects each "
+    "show which stage refuses first. A reject case must be refused for its declared reason."),
+    ("`component_from_other_grant` carries `donor_grant_b64`, the canonical unsigned bytes of the grant its "
+    "transplanted component was signed over, and `donor_suite`, the suite it was signed under;"),
+    ("`invalid_component_beside_valid_required` carries `original_component`, the valid component before the "
+    "change, and `changed_byte_offset`, the index in its decoded bytes of the one byte changed. No other case "
+    "carries these fields."),
+)
+V1_PINS = (
+    "except exactly `grant.json` at the package root.",
+    "<path-utf8> 0x00 <decimal-content-length> 0x00 <file-bytes>",
+    ("4. **Field validity.** `max_tier` is one of `A`, `B`, `C`; `payload_sha256` matches "
+    "`sha256:<64-lowercase-hex>`; list entries are unique strings; identity fields satisfy the "
+    "manifest's own identity-field rules."),
+    ("keys sorted lexicographically at every level, compact `,` and `:` separators, UTF-8, "
+    "unescaped Unicode, JSON scalars only, non-finite numbers refused, duplicate keys refused at parse."),
+)
+SUITE_PINS = (
+    "1. it is a list of one or more strings;",
+    ("2. each string contains a colon, and the text before the first colon is an identifier in the "
+    "algorithm table, exactly as written there;"),
+    "4. the decoded bytes have exactly the signature length the identifier names;",
+    "5. no identifier appears twice;",
+    "6. the strings appear in registry order.",
+    "Each rule is checked against every string before the next rule is checked",
+    "ori.signature_suite.v1 0x00 <suite> 0x00 <message>",
+    "Rule 2 is reported as `unknown_algorithm` instead",
+    "the **empty context string**",
+    "Only after all five pass does the citing contract decide authority",
+    "| `ed25519` | Ed25519, RFC 8032 section 5.1 (pure, not Ed25519ph or Ed25519ctx) | 32 bytes | 64 bytes | 96 characters |",
+    "| `ml-dsa-65` | ML-DSA-65, FIPS 204 (pure ML-DSA, not HashML-DSA) | 1,952 bytes | 3,309 bytes | 4,422 characters |",
+    "| `ml-dsa-87` | ML-DSA-87, FIPS 204 (pure ML-DSA, not HashML-DSA) | 2,592 bytes | 4,627 bytes | 6,182 characters |",
+)
+ADMISSION_PINS = (
+    "MUST compare the key's identity: its 32 bytes with bit 255 cleared.",
+    "1. `non_canonical`: y ≥ p, whatever bit 255 holds.",
+    "3. `invalid_sign`: the recovered x is 0 and bit 255 is set.",
+    "2^252 + 27742317777372353535851937790883648493.",
+)
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def coverage_bullets(v2_text: str) -> list[str]:
+    lines = v2_text.splitlines()
+    try:
+        start = lines.index("The corpus covers at least:")
+    except ValueError:
+        return []
+    bullets: list[str] = []
+    for line in lines[start + 1 :]:
+        if line.startswith("- "):
+            bullets.append(line[2:].strip())
+        elif line.startswith("  ") and bullets:
+            bullets[-1] += " " + line.strip()
+        elif line.strip() == "" and not bullets:
+            continue
+        else:
+            break
+    return [flat(b) for b in bullets]
+
+
+# --- Ed25519 key admission (own arithmetic) -------------------------------------
+
+P = 2**255 - 19
+D = (-121665 * pow(121666, P - 2, P)) % P
+L = 2**252 + 27742317777372353535851937790883648493
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+
+def _add(a, b):
+    (x1, y1), (x2, y2) = a, b
+    t = D * x1 * x2 * y1 * y2 % P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, P - 2, P) % P, (y1 * y2 + x1 * x2) * pow(1 - t, P - 2, P) % P)
+
+
+def _mul(k, pt):
+    acc, q = (0, 1), pt
+    while k:
+        if k & 1:
+            acc = _add(acc, q)
+        q = _add(q, q)
+        k >>= 1
+    return acc
+
+
+@functools.cache
+def ed25519_admission(key: bytes) -> str | None:
+    """The refusing clause of ed25519-key-admission/v1, or None when admitted."""
+    if len(key) != 32:
+        return "length"
+    n = int.from_bytes(key, "little")
+    sign, y = n >> 255, n & ((1 << 255) - 1)
+    if y >= P:
+        return "non_canonical"
+    u, v = (y * y - 1) % P, (D * y * y + 1) % P
+    x2 = u * pow(v, P - 2, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P:
+        x = x * SQRT_M1 % P
+    if (x * x - x2) % P:
+        return "off_curve"
+    if x == 0 and sign:
+        return "invalid_sign"
+    if (x & 1) != sign:
+        x = P - x
+    pt = (x, y)
+    if _mul(8, pt) == (0, 1):
+        return "small_order"
+    if _mul(L, pt) != (0, 1):
+        return "mixed_order"
+    return None
+
+
+def ed_identity(key: bytes) -> bytes:
+    return key[:31] + bytes([key[31] & 0x7F])
+
+
+# --- strict JSON and canonical bytes ---------------------------------------------
+
+
+class DuplicateKey(ValueError):
+    pass
+
+
+def _no_dup(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise DuplicateKey(k)
+        out[k] = v
+    return out
+
+
+def _no_const(name):
+    raise ValueError(f"non-finite number {name}")
+
+
+def strict_loads(raw: bytes | str):
+    if isinstance(raw, bytes):
+        raw = raw.decode("utf-8")
+    return json.loads(raw, object_pairs_hook=_no_dup, parse_constant=_no_const)
+
+
+def canonical(obj) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def canonical_b64(text) -> bytes | None:
+    if not isinstance(text, str) or not B64_RE.match(text) or len(text) % 4:
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except ValueError:
+        return None
+    return raw if base64.b64encode(raw).decode() == text else None
+
+
+# --- the authority registry ------------------------------------------------------
+
+
+def registry_violations(text: str) -> tuple[list[str], dict | None]:
+    """Every invalid_authority_registry condition the document breaks, and the
+    loaded key sets when it breaks none."""
+    v: list[str] = []
+    dups: list[str] = []
+
+    def hook(pairs):
+        seen, out = set(), {}
+        for k, val in pairs:
+            if k in seen:
+                dups.append(k)
+            seen.add(k)
+            out[k] = val
+        out_obj = out
+        return out_obj
+
+    try:
+        doc = json.loads(text, object_pairs_hook=hook, parse_constant=_no_const)
+    except ValueError:
+        return ["invalid_json"], None
+    # Locate each duplicate's level by re-parsing level by level.
+    level_dups = _dup_levels(text)
+    v += level_dups
+    if not isinstance(doc, dict):
+        return v + ["type:registry"], None
+    fields = {"key_sets", "schema"}
+    if fields - set(doc):
+        v.append("registry:missing")
+    if set(doc) - fields:
+        v.append("registry:unknown")
+    if "schema" in doc and doc["schema"] != REGISTRY_SCHEMA:
+        v.append("registry:schema")
+    sets = doc.get("key_sets")
+    loaded: dict = {}
+    if "key_sets" in doc and not isinstance(sets, list):
+        v.append("type:key_sets")
+        sets = []
+    ids: list = []
+    for entry in sets or []:
+        if not isinstance(entry, dict):
+            v.append("type:entry")
+            continue
+        efields = {"key_id", "keys", "status"}
+        if efields - set(entry):
+            v.append("entry:missing")
+        if set(entry) - efields:
+            v.append("entry:unknown")
+        kid, status, keys = entry.get("key_id"), entry.get("status"), entry.get("keys")
+        if "key_id" in entry:
+            if not isinstance(kid, str):
+                v.append("type:key_id")
+            elif kid == "":
+                v.append("key_id:empty")
+            else:
+                ids.append(kid)
+        if "status" in entry:
+            if not isinstance(status, str):
+                v.append("type:status")
+            elif status not in ("active", "verify_only", "revoked"):
+                v.append("status:unknown")
+        decoded: dict = {}
+        if "keys" in entry:
+            if not isinstance(keys, dict):
+                v.append("type:keys")
+            elif not all(isinstance(x, str) for x in keys.values()):
+                v.append("type:key_value")
+            else:
+                if not keys:
+                    v.append("keys:empty")
+                for name, val in keys.items():
+                    if name not in PURPOSE_IDS:
+                        v.append("keys:unknown_identifier")
+                        continue
+                    raw = canonical_b64(val)
+                    if raw is None:
+                        v.append("keys:base64")
+                        continue
+                    if name == "ed25519" and ed25519_admission(raw) is not None:
+                        v.append("keys:ed25519_admission")
+                    elif name == "ml-dsa-87" and len(raw) != 2592:
+                        v.append("keys:ml_dsa_length")
+                    else:
+                        decoded[name] = raw
+        if isinstance(kid, str) and kid:
+            loaded.setdefault(kid, []).append({"status": status, "keys": decoded})
+    if len(ids) != len(set(ids)):
+        v.append("key_id:duplicate")
+    if v:
+        return v, None
+    return [], {k: e[0] for k, e in loaded.items()}
+
+
+def _dup_levels(text: str) -> list[str]:
+    """Name the level of each duplicate member: registry, entry or keys."""
+    out: list[str] = []
+
+    def hook(pairs):
+        names = [k for k, _ in pairs]
+        obj = dict(pairs)
+        if len(names) != len(set(names)):
+            if "key_sets" in names or "schema" in names and "key_id" not in names:
+                out.append("registry:duplicate")
+            elif "key_id" in names or "status" in names:
+                out.append("entry:duplicate")
+            else:
+                out.append("keys:duplicate")
+        return obj
+
+    try:
+        json.loads(text, object_pairs_hook=hook, parse_constant=_no_const)
+    except ValueError:
+        pass
+    return out
+
+
+def shared_key(key_sets: dict) -> bool:
+    seen: dict = {}
+    for kid, ks in key_sets.items():
+        for name, raw in ks["keys"].items():
+            ident = (name, ed_identity(raw) if name == "ed25519" else raw)
+            if ident in seen and seen[ident] != kid:
+                return True
+            seen[ident] = kid
+    return False
+
+
+def load_registry(text: str) -> tuple[dict, str | None]:
+    """(outcome, key sets) for one registry document."""
+    violations, sets = registry_violations(text)
+    if violations:
+        return {"result": "refused", "reason": "invalid_authority_registry"}, None
+    if shared_key(sets):
+        return {"result": "refused", "reason": "shared_key"}, None
+    return {"result": "loaded"}, sets
+
+
+# --- the kept policy --------------------------------------------------------------
+
+
+def policy_valid(policy) -> bool:
+    if not isinstance(policy, dict) or set(policy) != {"generation", "accepted", "required"}:
+        return False
+    g, acc, req = policy["generation"], policy["accepted"], policy["required"]
+    if not isinstance(g, int) or isinstance(g, bool) or g < 0:
+        return False
+    if not isinstance(acc, list) or not isinstance(req, list):
+        return False
+    for ids in (acc, req):
+        if len(ids) != len(set(ids)) or any(i not in ALGORITHMS for i in ids):
+            return False
+    if not req or not set(req) <= set(acc):
+        return False
+    if {"ml-dsa-65", "ml-dsa-87"} <= set(acc):
+        return False
+    if g > 2**53 - 1 - len(set(acc) - set(req)):
+        return False
+    # capability-grant/v2, Kept policy: no identifier other than ed25519 and ml-dsa-87.
+    return set(acc) <= set(PURPOSE_IDS)
+
+
+# --- the signature set -------------------------------------------------------------
+
+
+def set_rule(sigs) -> int | None:
+    """The lowest well-formedness rule (signature-suite/v1) the set breaks."""
+    if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+        return 1
+    if any(":" not in s or s.split(":", 1)[0] not in ALGORITHMS for s in sigs):
+        return 2
+    raws = []
+    for s in sigs:
+        raw = canonical_b64(s.split(":", 1)[1])
+        if raw is None:
+            return 3
+        raws.append(raw)
+    for s, raw in zip(sigs, raws):
+        if len(raw) != ALGORITHMS[s.split(":", 1)[0]][1]:
+            return 4
+    ids = [s.split(":", 1)[0] for s in sigs]
+    if len(ids) != len(set(ids)):
+        return 5
+    if [REGISTRY_ORDER.index(i) for i in ids] != sorted(REGISTRY_ORDER.index(i) for i in ids):
+        return 6
+    return None
+
+
+def components(sigs) -> list[tuple[str, bytes]]:
+    return [(s.split(":", 1)[0], base64.b64decode(s.split(":", 1)[1])) for s in sigs]
+
+
+def signing_input(suite: str, unsigned: bytes) -> bytes:
+    return SUITE_PREFIX + b"\0" + suite.encode() + b"\0" + DOMAIN + b"\n" + unsigned
+
+
+@functools.cache
+def verify(ident: str, key: bytes, sig: bytes, message: bytes) -> bool:
+    try:
+        if ident == "ed25519":
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, message)
+        elif ident == "ml-dsa-87":
+            mldsa.MLDSA87PublicKey.from_public_bytes(key).verify(sig, message)
+        elif ident == "ml-dsa-65":
+            mldsa.MLDSA65PublicKey.from_public_bytes(key).verify(sig, message)
+        else:
+            return False
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def unsigned_bytes(grant: dict) -> bytes:
+    return canonical({k: val for k, val in grant.items() if k != "signatures"})
+
+
+# --- v1 stages carried unchanged ---------------------------------------------------
+
+
+def archive_admission(tree) -> tuple[str | None, dict]:
+    """None and the files when admitted, else a refusal label."""
+    seen: set = set()
+    files: dict = {}
+    grant_count = 0
+    manifest_count = 0
+    for e in tree:
+        path = base64.b64decode(e["path_b64"])
+        kind = e["kind"]
+        if not path or b"\0" in path or b"\\" in path or path.startswith(b"/"):
+            return "unsafe_path", {}
+        try:
+            path.decode("utf-8")
+        except UnicodeDecodeError:
+            return "invalid_utf8", {}
+        if any(seg in (b"", b".", b"..") for seg in path.split(b"/")):
+            return "unsafe_path", {}
+        if path in seen:
+            return "duplicate_path", {}
+        seen.add(path)
+        if kind not in ("file", "dir"):
+            return "non_regular_entry", {}
+        if path == b"grant.json":
+            grant_count += 1
+        if path == b"skill.yaml":
+            if kind != "file":
+                return "non_regular_manifest", {}
+            manifest_count += 1
+        if kind == "file":
+            files[path] = base64.b64decode(e.get("content_b64", ""))
+    if grant_count and b"grant.json" not in files:
+        return "non_regular_grant", {}
+    if manifest_count != 1:
+        return "missing_manifest", {}
+    return None, files
+
+
+def payload_digest(files: dict) -> str:
+    h = hashlib.sha256()
+    for path in sorted(p for p in files if p != b"grant.json"):
+        data = files[path]
+        h.update(path + b"\0" + str(len(data)).encode() + b"\0" + data)
+    return "sha256:" + h.hexdigest()
+
+
+def identity_ok(value: str, maximum: int, pattern=None) -> bool:
+    if not value.strip() or len(value) > maximum:
+        return False
+    for ch in value:
+        if unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") or ch == "\x7f":
+            return False
+    return pattern is None or bool(pattern.match(value))
+
+
+def field_validity(g: dict) -> str | None:
+    if g["max_tier"] not in TIER_RANK:
+        return "max_tier"
+    if not PAYLOAD_RE.match(g["payload_sha256"]):
+        return "payload_sha256"
+    for name in ("permitted_triggers", "permitted_actions"):
+        lst = g[name]
+        if not all(isinstance(x, str) for x in lst) or len(lst) != len(set(lst)):
+            return name
+    if not identity_ok(g["skill_name"], 64, NAME_RE):
+        return "skill_name"
+    if not identity_ok(g["skill_version"], 32):
+        return "skill_version"
+    return None
+
+
+def package_admission(manifest: dict, permitted_triggers, permitted_actions, max_tier: str) -> str | None:
+    ceiling = TIER_RANK[max_tier]
+    for t in manifest.get("triggers") or []:
+        if t.get("name") not in permitted_triggers:
+            return "unpermitted trigger"
+        if TIER_RANK.get(t.get("action_tier"), 99) > ceiling:
+            return "tier above ceiling"
+    for a in (manifest.get("actions") or {}).get("available") or []:
+        if a.get("name") not in permitted_actions:
+            return "unpermitted action"
+        if TIER_RANK.get(a.get("tier"), 99) > ceiling:
+            return "tier above ceiling"
+    return None
+
+
+# --- the v2 consumer ---------------------------------------------------------------
+
+
+def refused(stage: str, reason: str) -> dict:
+    return {"result": "refused", "stage": stage, "reason": reason}
+
+
+def consume(tree, policy, registry: dict, judge: str | None = None) -> dict:
+    """capability-grant/v2 Verification, stages 1 to 11, refusing at the first failure.
+
+    `judge` names a wrong-order judge for the mutation run only: "revoked_first"
+    refuses a revoked key set before the signature, as v1 did, and
+    "key_status_after:<stage>" decides the key set's status after that later
+    stage instead of straight after the signature."""
+    reason, files = archive_admission(tree)
+    if reason:
+        return refused("archive", reason)
+    try:
+        manifest = strict_loads(files[b"skill.yaml"])
+    except (ValueError, UnicodeDecodeError):
+        manifest = None
+    if b"grant.json" not in files:
+        # v1's no-grant branch: an implicit Tier A ceiling, package admission enforced.
+        if not isinstance(manifest, dict):
+            return refused("package_admission", "manifest")
+        excess = package_admission(manifest, [t.get("name") for t in manifest.get("triggers") or []],
+                                   [a.get("name") for a in (manifest.get("actions") or {}).get("available") or []], "A")
+        return refused("package_admission", excess) if excess else {"result": "admitted"}
+    # 2. parse
+    try:
+        grant = strict_loads(files[b"grant.json"])
+    except DuplicateKey:
+        return refused("parse", "duplicate_key")
+    except (ValueError, UnicodeDecodeError):
+        return refused("parse", "invalid_json")
+    if not isinstance(grant, dict):
+        return refused("parse", "wrong_type")
+    if set(grant) - set(GRANT_FIELDS):
+        return refused("parse", "unknown_field")
+    if set(GRANT_FIELDS) - set(grant):
+        return refused("parse", "missing_field")
+    for name, typ in GRANT_FIELDS.items():
+        if not isinstance(grant[name], typ):
+            return refused("parse", "wrong_type")
+    # 3. schema
+    if grant["schema"] != SCHEMA_V2:
+        return refused("schema", "wrong_schema")
+    # 4. field validity
+    bad = field_validity(grant)
+    if bad:
+        return refused("field_validity", bad)
+    # 5. signature set, under the kept policy
+    sigs = grant["signatures"]
+    rule = set_rule(sigs)
+    if rule == 2:
+        return refused("signature_set", "unknown_algorithm")
+    if rule:
+        return refused("signature_set", "malformed_signature_set")
+    comps = components(sigs)
+    ids = [i for i, _ in comps]
+    if any(i not in policy["accepted"] for i in ids):
+        return refused("signature_set", "algorithm_not_accepted")
+    if any(i not in ids for i in policy["required"]):
+        return refused("signature_set", "missing_required_component")
+    # 6. key resolution
+    ks = registry.get(grant["authority_key_id"])
+    if ks is None:
+        return refused("key_resolution", "unknown_key_id")
+    if judge == "revoked_first" and ks["status"] == "revoked":
+        # Labelled key_status, so only the ordering case can tell it apart.
+        return refused("key_status", "revoked_key")
+    if any(i not in ks["keys"] for i in ids):
+        return refused("key_resolution", "unknown_signer")
+    # 7. signature: every component present is verified
+    message = signing_input(",".join(ids), unsigned_bytes(grant))
+    results = [verify(i, ks["keys"][i], sig, message) for i, sig in comps]
+    if not all(results):
+        return refused("signature", "bad_signature")
+    # 8 to 11, in order: key status (only after every component verifies),
+    # payload binding, identity binding, package admission.
+    def key_status():
+        return refused("key_status", "revoked_key") if ks["status"] == "revoked" else None
+
+    def payload_binding():
+        if payload_digest(files) != grant["payload_sha256"]:
+            return refused("payload_binding", "digest mismatch")
+        return None
+
+    def identity_binding():
+        if not isinstance(manifest, dict) or manifest.get("name") != grant["skill_name"] \
+                or manifest.get("version") != grant["skill_version"]:
+            return refused("identity_binding", "identity mismatch")
+        return None
+
+    def admission():
+        excess = package_admission(manifest, grant["permitted_triggers"], grant["permitted_actions"], grant["max_tier"])
+        return refused("package_admission", excess) if excess else None
+
+    post = [("key_status", key_status), ("payload_binding", payload_binding),
+            ("identity_binding", identity_binding), ("package_admission", admission)]
+    if judge == "revoked_first":
+        post = post[1:]
+    elif judge and judge.startswith("key_status_after:"):
+        names = [n for n, _ in post]
+        post = post[1:]
+        post.insert(names.index(judge.split(":", 1)[1]), ("key_status", key_status))
+    for _, stage in post:
+        out = stage()
+        if out:
+            return out
+    return {"result": "admitted"}
+
+
+# --- helpers over cases ------------------------------------------------------------
+
+
+def case_grant(case) -> dict | None:
+    for e in case.get("tree", []):
+        if base64.b64decode(e["path_b64"]) == b"grant.json" and "content_b64" in e:
+            try:
+                g = strict_loads(base64.b64decode(e["content_b64"]))
+            except (ValueError, UnicodeDecodeError):
+                return None
+            return g if isinstance(g, dict) else None
+    return None
+
+
+def case_grant_raw(case) -> bytes | None:
+    for e in case.get("tree", []):
+        if base64.b64decode(e["path_b64"]) == b"grant.json" and "content_b64" in e:
+            return base64.b64decode(e["content_b64"])
+    return None
+
+
+def all_test_keys(corpus) -> list[tuple[str, str, bytes]]:
+    out = []
+    for label, members in corpus.get("key_sets", {}).items():
+        for ident, m in members.items():
+            raw = canonical_b64(m.get("public_b64"))
+            if raw is not None:
+                out.append((label, ident, raw))
+    return out
+
+
+def outcome_matches(actual: dict, expected: dict) -> bool:
+    if actual["result"] != expected.get("result"):
+        return False
+    if actual["result"] == "admitted":
+        return set(expected) == {"result"}
+    if set(expected) != {"result", "stage", "reason"} or actual["stage"] != expected["stage"]:
+        return False
+    if expected["stage"] in NAMED_REASON_STAGES:
+        return actual["reason"] == expected["reason"]
+    return True
+
+
+# --- the check ---------------------------------------------------------------------
+
+
+def check(corpus: dict, texts: dict, judge: str | None = None) -> list[str]:
+    errs: list[str] = []
+    E = errs.append
+
+    # pinned text
+    for name, pins in (("capability-grant/v2.md", V2_PINS), ("capability-grant/v1.md", V1_PINS),
+                       ("signature-suite/v1.md", SUITE_PINS), ("ed25519-key-admission/v1.md", ADMISSION_PINS)):
+        ftxt = flat(texts[name])
+        for pin in pins:
+            if flat(pin) not in ftxt:
+                E(f"pin: {name} no longer says, verbatim: {pin!r}")
+    bullets = coverage_bullets(texts["capability-grant/v2.md"])
+    if tuple(bullets) != tuple(flat(b) for b in COVERAGE_BULLETS):
+        E(f"pin: the Vectors coverage list changed; update COVERAGE_BULLETS and its predicates: {bullets!r}")
+
+    # file layout
+    expected_fields = {"contract", "comment", "purpose", "message_domain", "seed_derivation", "key_sets",
+                       "registry", "largest_grant", "cases", "registry_cases"}
+    if set(corpus) - expected_fields or {f for f in expected_fields if f != "comment"} - set(corpus):
+        E(f"layout: top-level fields {sorted(corpus)}")
+    if corpus.get("contract") != "capability-grant/v2":
+        E("layout: contract is not capability-grant/v2")
+    if corpus.get("purpose") != "capability_grant" or corpus.get("message_domain") != "ori.capability_grant.v2":
+        E("layout: purpose or message_domain")
+
+    # keys derive from their seeds
+    for label, members in corpus.get("key_sets", {}).items():
+        for ident, m in members.items():
+            seed = hashlib.sha256(SEED_PREFIX + f"{label}/{ident}".encode()).digest()
+            if m.get("seed_hex") != seed.hex():
+                E(f"keys: {label}/{ident} seed_hex is not sha256(prefix + label)")
+                continue
+            if ident == "ed25519":
+                pub = Ed25519PrivateKey.from_private_bytes(seed).public_key()
+            elif ident == "ml-dsa-87":
+                pub = mldsa.MLDSA87PrivateKey.from_seed_bytes(seed).public_key()
+            elif ident == "ml-dsa-65":
+                pub = mldsa.MLDSA65PrivateKey.from_seed_bytes(seed).public_key()
+            else:
+                E(f"keys: {label} has unknown identifier {ident}")
+                continue
+            raw = pub.public_bytes(Encoding.Raw, PublicFormat.Raw)
+            if m.get("public_b64") != base64.b64encode(raw).decode():
+                E(f"keys: {label}/{ident} public_b64 does not derive from its seed")
+
+    # the registry every case is decided against
+    reg_doc = corpus.get("registry")
+    outcome, registry = load_registry(json.dumps(reg_doc))
+    if registry is None:
+        E(f"registry: the corpus registry does not load: {outcome}")
+        registry = {}
+    else:
+        statuses = {}
+        for kid, ks in registry.items():
+            statuses.setdefault((ks["status"], tuple(sorted(ks["keys"]))), []).append(kid)
+        for want in (("active", ("ed25519", "ml-dsa-87")), ("verify_only", ("ed25519", "ml-dsa-87")),
+                     ("revoked", ("ed25519", "ml-dsa-87")), ("active", ("ed25519",))):
+            if want not in statuses:
+                E(f"registry: no {want[0]} key set holding {want[1]}")
+        published = {}
+        for label, ident, raw in all_test_keys(corpus):
+            published[(ident, ed_identity(raw) if ident == "ed25519" else raw)] = label
+        for kid, ks in registry.items():
+            for ident, raw in ks["keys"].items():
+                owner = published.get((ident, ed_identity(raw) if ident == "ed25519" else raw))
+                if owner is None:
+                    E(f"registry: {kid}/{ident} is not a published test key")
+                elif owner == "rogue":
+                    E(f"registry: {kid}/{ident} is the rogue key")
+                elif owner != kid:
+                    E(f"registry: {kid}/{ident} is key set {owner}'s key")
+
+    # grant cases
+    cases = corpus.get("cases", [])
+    ids = [c.get("id") for c in cases]
+    if len(ids) != len(set(ids)):
+        E("cases: duplicate case ids")
+    results: dict = {}
+    for c in cases:
+        cid = c.get("id")
+        base_fields = {"id", "description", "step", "policy", "tree", "expected"}
+        # v2 Vectors: exactly the two named cases carry their derivation fields.
+        if set(c) != base_fields | set(DERIVATION_FIELDS.get(cid, ())):
+            E(f"case {cid}: fields {sorted(c)}, expected {sorted(base_fields | set(DERIVATION_FIELDS.get(cid, ())))}")
+            continue
+        if c["step"] not in MIGRATION:
+            E(f"case {cid}: step {c['step']!r} is not S1, S2 or S3")
+        elif c["policy"] != MIGRATION[c["step"]]:
+            E(f"case {cid}: policy {c['policy']} is not step {c['step']}'s kept policy {MIGRATION[c['step']]}")
+        if not policy_valid(c["policy"]):
+            E(f"case {cid}: policy {c['policy']} is refused at load as invalid_policy")
+            continue
+        exp = c["expected"]
+        if exp.get("result") == "refused":
+            if exp.get("stage") not in STAGES:
+                E(f"case {cid}: stage {exp.get('stage')!r} is not a Verification stage")
+            elif exp["stage"] in REASONS and exp.get("reason") not in REASONS[exp["stage"]]:
+                E(f"case {cid}: reason {exp.get('reason')!r} is not one named at {exp['stage']}")
+        actual = consume(c["tree"], c["policy"], registry, judge)
+        results[cid] = actual
+        if not outcome_matches(actual, exp):
+            E(f"case {cid}: expected {exp}, the consumer gives {actual}")
+        raw = case_grant_raw(c)
+        g = case_grant(c)
+        if raw is not None and g is not None:
+            try:
+                if canonical(g) != raw:
+                    E(f"case {cid}: grant.json is not the canonical grant bytes")
+            except ValueError:
+                E(f"case {cid}: grant.json is not canonicalisable")
+        # only defect: the stages after the declared one, where checkable, pass
+        if g is not None and exp.get("result") == "refused":
+            errs.extend(only_defect(c, g, registry, corpus))
+    # v2 Vectors: "except the ordering cases": one of each, and no other two-defect case.
+    for kind in ("signature", "payload_binding"):
+        ordering = [c.get("id") for c in cases if ordering_case(c, registry) == kind]
+        if len(ordering) > 1:
+            E(f"cases: {ordering} are each the revoked-key-set ordering case against {kind}; v2 names one")
+
+    # registry cases
+    rcases = corpus.get("registry_cases", [])
+    rres: dict = {}
+    for rc in rcases:
+        rid = rc.get("id")
+        if set(rc) != {"id", "description", "registry_text", "expected"}:
+            E(f"registry case {rid}: fields {sorted(rc)}")
+            continue
+        out, _ = load_registry(rc["registry_text"])
+        violations, sets = registry_violations(rc["registry_text"])
+        rres[rid] = (out, violations, sets)
+        if out != rc["expected"]:
+            E(f"registry case {rid}: expected {rc['expected']}, the loader gives {out}")
+        if out["result"] == "refused" and out["reason"] == "invalid_authority_registry" and len(violations) != 1:
+            E(f"registry case {rid}: breaks {violations}, not exactly one condition")
+    if not any(o[0] == {"result": "loaded"} and strict_loads(rc["registry_text"]) == reg_doc
+               for rc in rcases if rc.get("id") in rres for o in [rres[rc["id"]]]):
+        E("registry cases: none loads the corpus registry")
+
+    # largest grant
+    lg = corpus.get("largest_grant", {})
+    lcase = next((c for c in cases if c.get("id") == lg.get("case")), None)
+    if lcase is None or case_grant(lcase) is None:
+        E("largest_grant: names no case with a grant")
+    else:
+        g = case_grant(lcase)
+        size, set_size = len(canonical(g)), len(canonical(g["signatures"]))
+        if lg.get("size_bytes") != size or lg.get("signature_set_bytes") != set_size:
+            E(f"largest_grant: recorded {lg}, measured {size} and {set_size}")
+        if (size, set_size) != (SIZE_GRANT, SIZE_SET):
+            E(f"largest_grant: v2's Size states {SIZE_GRANT} and {SIZE_SET}, the corpus measures {size} and {set_size}")
+        if results.get(lcase["id"]) != {"result": "admitted"} or lcase["expected"] != {"result": "admitted"}:
+            E("largest_grant: the case is not admitted")
+        if len(g.get("skill_name", "")) != 64 or len(g.get("skill_version", "")) != 32 or \
+                len(g.get("permitted_triggers", [])) != 64 or len(g.get("permitted_actions", [])) != 64:
+            E("largest_grant: not a 64-character skill_name, 32-character skill_version and 64 entries per list")
+        for c in cases:
+            other = case_grant(c)
+            if other is not None and len(canonical(other)) > size:
+                E(f"largest_grant: case {c['id']} is larger")
+
+    errs.extend(coverage(corpus, results, rres, registry))
+    return errs
+
+
+def only_defect(c, g, registry, corpus) -> list[str]:
+    """For a refused case, the checks after its declared stage that need no
+    signature pass, so the declared defect is the only one."""
+    errs: list[str] = []
+    cid, stage = c["id"], c["expected"]["stage"]
+    idx = STAGES.index(stage)
+    _, files = archive_admission(c["tree"])
+    if not files:
+        return errs
+    try:
+        manifest = strict_loads(files.get(b"skill.yaml", b"null"))
+    except ValueError:
+        manifest = None
+    fields_ok = set(g) >= set(GRANT_FIELDS) - {"signatures"} and all(
+        isinstance(g.get(k), t) for k, t in GRANT_FIELDS.items() if k != "signatures")
+    if not fields_ok:
+        return [f"case {cid}: grant lacks a typed v1 field, a second defect"]
+    if idx < STAGES.index("field_validity") and stage != "schema" and g.get("schema") != SCHEMA_V2:
+        errs.append(f"case {cid}: schema is also wrong, a second defect")
+    if field_validity(g):
+        errs.append(f"case {cid}: field validity also fails, a second defect")
+    ks = registry.get(g["authority_key_id"])
+    if idx < STAGES.index("key_resolution") and ks is None:
+        errs.append(f"case {cid}: authority_key_id also fails resolution, a second defect")
+    # A revoked key set is a defect refused at key_status; before that stage it
+    # is a second defect, except in the signature ordering case v2 Vectors names.
+    if idx < STAGES.index("key_status") and ks is not None and ks["status"] == "revoked" \
+            and ordering_case(c, registry) != "signature":
+        errs.append(f"case {cid}: its key set is also revoked, a second defect")
+    # Payload binding failing is a second defect, except in the payload ordering case.
+    if payload_digest(files) != g["payload_sha256"] and ordering_case(c, registry) != "payload_binding":
+        errs.append(f"case {cid}: payload binding also fails, a second defect")
+    if not isinstance(manifest, dict) or manifest.get("name") != g["skill_name"] or manifest.get("version") != g["skill_version"]:
+        errs.append(f"case {cid}: identity binding also fails, a second defect")
+    elif package_admission(manifest, g["permitted_triggers"], g["permitted_actions"], g["max_tier"]):
+        errs.append(f"case {cid}: package admission also fails, a second defect")
+    # Before signature: every well-formed component is genuine under some
+    # published key set, over its own set's signing input.
+    sigs = g.get("signatures")
+    if idx < STAGES.index("signature") and isinstance(sigs, list) and set_rule(sigs) is None:
+        comps = components(sigs)
+        msg = signing_input(",".join(i for i, _ in comps), unsigned_bytes(g))
+        keys = all_test_keys(corpus)
+        for ident, sig in comps:
+            if not any(verify(ident, raw, sig, msg) for _, kid_ident, raw in keys if kid_ident == ident):
+                errs.append(f"case {cid}: its {ident} component is also invalid, a second defect")
+    return errs
+
+
+def ordering_case(c, registry) -> str | None:
+    """Which of v2 Vectors' two ordering cases this is, if either: "signature",
+    refused at signature as bad_signature under a revoked key set; or
+    "payload_binding", refused at key_status as revoked_key while its asset
+    bytes also fail payload binding. Each is allowed exactly its second defect."""
+    g = case_grant(c)
+    e = c.get("expected", {})
+    ks = registry.get((g or {}).get("authority_key_id"))
+    if ks is None or ks["status"] != "revoked":
+        return None
+    if e.get("stage") == "signature" and e.get("reason") == "bad_signature":
+        return "signature"
+    if e.get("stage") == "key_status" and e.get("reason") == "revoked_key" and isinstance(g, dict):
+        _, files = archive_admission(c.get("tree", []))
+        if files and payload_digest(files) != g.get("payload_sha256"):
+            return "payload_binding"
+    return None
+
+
+def donor_problems(c, g, keys, failing, verdict) -> list[str]:
+    """The transplanted component verifies over the donor's signing input, the
+    donor is a different grant, and the rest of the set is genuine."""
+    out: list[str] = []
+    donor_raw = canonical_b64(c.get("donor_grant_b64"))
+    suite = c.get("donor_suite")
+    if donor_raw is None:
+        return ["donor_grant_b64 is not canonical standard base64"]
+    try:
+        donor = strict_loads(donor_raw)
+    except (ValueError, UnicodeDecodeError):
+        return ["donor_grant_b64 is not a JSON grant"]
+    if not isinstance(donor, dict) or "signatures" in donor or canonical(donor) != donor_raw:
+        out.append("donor_grant_b64 is not canonical unsigned grant bytes")
+    if not isinstance(suite, str) or set_rule([f"{i}:" + base64.b64encode(bytes(ALGORITHMS.get(i, (0, 0))[1])).decode()
+                                              for i in suite.split(",")]) is not None:
+        return out + [f"donor_suite {suite!r} is not a suite"]
+    if donor_raw == unsigned_bytes(g):
+        out.append("the donor is the presented grant")
+    if len(failing) != 1:
+        return out + [f"{len(failing)} components fail, not one transplanted component"]
+    ident, sig = failing[0]
+    if ident not in suite.split(","):
+        out.append(f"the donor suite {suite} has no {ident} component")
+    elif not verify(ident, keys[ident], sig, signing_input(suite, donor_raw)):
+        out.append(f"its {ident} component does not verify over the donor's signing input")
+    if not all(ok for i, ok in verdict.items() if i != ident):
+        out.append("a component other than the transplanted one also fails")
+    return out
+
+
+def original_problems(c, g, keys, failing, verdict, required) -> list[str]:
+    """The original verifies over this grant's signing input, the presented
+    component differs from it only at the recorded offset, and every required
+    component verifies."""
+    out: list[str] = []
+    orig, offset = c.get("original_component"), c.get("changed_byte_offset")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        out.append(f"changed_byte_offset {offset!r} is not a non-negative integer index")
+    if not isinstance(orig, str) or set_rule([orig]) is not None:
+        return out + ["original_component is not a well-formed component"]
+    ident, osig = components([orig])[0]
+    if len(failing) != 1 or failing[0][0] != ident:
+        return out + [f"the failing components are {[i for i, _ in failing]}, not the changed {ident}"]
+    if ident in required:
+        out.append(f"the changed {ident} component is required, not beside a valid required one")
+    if not all(verdict.get(r) for r in required):
+        out.append("a required component fails")
+    present = ",".join(verdict)
+    if not verify(ident, keys[ident], osig, signing_input(present, unsigned_bytes(g))):
+        out.append("original_component does not verify over this grant's signing input")
+    psig = failing[0][1]
+    diff = [k for k in range(max(len(psig), len(osig))) if k >= len(psig) or k >= len(osig) or psig[k] != osig[k]]
+    idx = offset if isinstance(offset, int) and not isinstance(offset, bool) else (
+        int(offset) if isinstance(offset, str) and offset.isdigit() else None)
+    if len(psig) != len(osig) or diff != [idx]:
+        out.append(f"the presented component differs from the original at {diff}, not only at {offset!r}")
+    return out
+
+
+def coverage(corpus, results, rres, registry) -> list[str]:
+    """One predicate per pinned bullet of v2's Vectors coverage list."""
+    errs: list[str] = []
+    cases = [c for c in corpus.get("cases", []) if c.get("id") in results]
+
+    def exp(c):
+        return c["expected"]
+
+    def refused_at(c, stage, reason=None):
+        e = exp(c)
+        return e.get("result") == "refused" and e.get("stage") == stage and (reason is None or e.get("reason") == reason) \
+            and outcome_matches(results[c["id"]], e)
+
+    def admitted(c):
+        return exp(c) == {"result": "admitted"} and results[c["id"]] == {"result": "admitted"}
+
+    # 1. admitted at each step, and one under a verify_only key set
+    for step in ("S1", "S2", "S3"):
+        if not any(admitted(c) and c["step"] == step for c in cases):
+            errs.append(f"coverage[1]: no admitted grant at {step}")
+    if not any(admitted(c) and (registry.get((case_grant(c) or {}).get("authority_key_id")) or {}).get("status") == "verify_only"
+               for c in cases):
+        errs.append("coverage[1]: no admitted grant under a verify_only key set")
+
+    # 2. v1's schema at schema; signatures not an array at parse
+    if not any(refused_at(c, "schema", "wrong_schema") and (case_grant(c) or {}).get("schema") == SCHEMA_V1
+               and "signatures" in (case_grant(c) or {}) for c in cases):
+        errs.append("coverage[2]: no grant of v2's shape carrying v1's schema refused at schema")
+    if not any(refused_at(c, "parse", "wrong_type") and "signatures" in (case_grant(c) or {})
+               and not isinstance(case_grant(c)["signatures"], list) for c in cases):
+        errs.append("coverage[2]: no signatures that is not an array refused at parse")
+
+    # 3. v1's signature beside signatures, at parse
+    if not any(refused_at(c, "parse") and {"signature", "signatures"} <= set(case_grant(c) or {}) for c in cases):
+        errs.append("coverage[3]: no grant carrying signature beside signatures refused at parse")
+
+    # 4. signature_set: one per rule, unknown_algorithm, ml-dsa-65 not accepted, missing at S3
+    for rule in range(1, 7):
+        reason = "unknown_algorithm" if rule == 2 else "malformed_signature_set"
+        if not any(refused_at(c, "signature_set", reason) and set_rule((case_grant(c) or {}).get("signatures")) == rule
+                   for c in cases):
+            errs.append(f"coverage[4]: no set refused for well-formedness rule {rule}")
+    if not any(refused_at(c, "signature_set", "unknown_algorithm") and any(
+            isinstance(s, str) and ":" in s and s.split(":", 1)[0] not in ALGORITHMS
+            and s.split(":", 1)[0].lower() not in ALGORITHMS
+            for s in (case_grant(c) or {}).get("signatures", [])) for c in cases):
+        errs.append("coverage[4]: no unknown_algorithm case naming an identifier the suite does not define")
+    if not any(refused_at(c, "signature_set", "algorithm_not_accepted") and any(
+            s.startswith("ml-dsa-65:") for s in (case_grant(c) or {}).get("signatures", [])) for c in cases):
+        errs.append("coverage[4]: no algorithm_not_accepted case with an ml-dsa-65 component")
+    if not any(refused_at(c, "signature_set", "missing_required_component") and c["step"] == "S3" for c in cases):
+        errs.append("coverage[4]: no missing_required_component case at S3")
+
+    # 5. key_resolution
+    if not any(refused_at(c, "key_resolution", "unknown_key_id") for c in cases):
+        errs.append("coverage[5]: no unknown key id")
+
+    def ed_only_named(c):
+        ks = registry.get((case_grant(c) or {}).get("authority_key_id"))
+        return ks is not None and set(ks["keys"]) == {"ed25519"}
+
+    if not any(refused_at(c, "key_resolution", "unknown_signer") and ed_only_named(c) and any(
+            s.startswith("ml-dsa-87:") for s in (case_grant(c) or {}).get("signatures", [])) for c in cases):
+        errs.append("coverage[5]: no ml-dsa-87 component under a key set holding Ed25519 alone")
+
+    def named_keys(g):
+        ks = registry.get(g.get("authority_key_id"))
+        return ks["keys"] if ks else {}
+
+    def revoked_named(c):
+        ks = registry.get((case_grant(c) or {}).get("authority_key_id"))
+        return ks is not None and ks["status"] == "revoked"
+
+    # 6. key_status: a revoked key set; and a revoked key set whose grant also
+    # carries a corrupted component, refused at signature as bad_signature.
+    if not any(refused_at(c, "key_status", "revoked_key") and revoked_named(c) for c in cases):
+        errs.append("coverage[6]: no revoked key set refused at key_status")
+
+    def one_corrupted(c):
+        g = case_grant(c) or {}
+        keys = named_keys(g)
+        sigs = g.get("signatures")
+        if not isinstance(sigs, list) or set_rule(sigs) is not None:
+            return False
+        comps = components(sigs)
+        if any(i not in keys for i, _ in comps):
+            return False
+        msg = signing_input(",".join(i for i, _ in comps), unsigned_bytes(g))
+        return sum(not verify(i, keys[i], sig, msg) for i, sig in comps) == 1
+
+    if not any(refused_at(c, "signature", "bad_signature") and revoked_named(c) and one_corrupted(c)
+               for c in cases):
+        errs.append("coverage[6]: no revoked key set with one corrupted component refused at signature as bad_signature")
+
+    def payload_fails(c):
+        g = case_grant(c) or {}
+        _, files = archive_admission(c.get("tree", []))
+        return bool(files) and payload_digest(files) != g.get("payload_sha256")
+
+    # Correctly signed: the consumer reached key_status, so every component verified.
+    if not any(refused_at(c, "key_status", "revoked_key") and revoked_named(c) and payload_fails(c)
+               and ordering_case(c, registry) == "payload_binding" for c in cases):
+        errs.append("coverage[6]: no correctly signed grant under a revoked key set whose asset bytes also fail "
+                    "payload binding, refused at key_status as revoked_key")
+
+    # 7. signature
+    stripped = tampered = foreign = beside = False
+    for c in cases:
+        if not refused_at(c, "signature", "bad_signature"):
+            continue
+        g = case_grant(c)
+        keys = named_keys(g)
+        comps = components(g["signatures"])
+        ub = unsigned_bytes(g)
+        present = [i for i, _ in comps]
+        # stripped: every remaining component verifies over a larger suite's input
+        for extra in PURPOSE_IDS:
+            if extra in present:
+                continue
+            suite = ",".join(i for i in REGISTRY_ORDER if i in present or i == extra)
+            if all(verify(i, keys[i], s, signing_input(suite, ub)) for i, s in comps if i in keys):
+                stripped = True
+        # tampered ceiling: the components verify with max_tier changed
+        for tier in TIER_RANK:
+            if tier == g["max_tier"]:
+                continue
+            alt = unsigned_bytes({**g, "max_tier": tier})
+            if all(verify(i, keys[i], s, signing_input(",".join(present), alt)) for i, s in comps if i in keys):
+                tampered = True
+        ok_here = [verify(i, keys[i], s, signing_input(",".join(present), ub)) for i, s in comps if i in keys]
+        verdict = dict(zip(present, ok_here))
+        failing = [(i, s) for (i, s), ok in zip(comps, ok_here) if not ok]
+        req = c["policy"]["required"]
+        # a component from another grant: confirmed against the recorded donor
+        if "donor_grant_b64" in c:
+            problems = donor_problems(c, g, keys, failing, verdict)
+            errs.extend(f"case {c['id']}: {p}" for p in problems)
+            foreign = foreign or not problems
+        # invalid beside valid required: confirmed against the recorded original
+        if "original_component" in c:
+            problems = original_problems(c, g, keys, failing, verdict, req)
+            errs.extend(f"case {c['id']}: {p}" for p in problems)
+            beside = beside or not problems
+    for flag, label in ((stripped, "a stripped set"), (tampered, "a tampered ceiling"),
+                        (foreign, "a component from another grant"), (beside, "an invalid component beside a valid required one")):
+        if not flag:
+            errs.append(f"coverage[7]: no {label} refused at signature")
+
+    # 8. registry: each condition, shared_key, a negated Ed25519 key
+    conditions = ["registry:duplicate", "registry:missing", "registry:unknown", "entry:duplicate", "entry:missing",
+                  "entry:unknown", "keys:duplicate", "registry:schema", "type:key_sets", "type:entry", "type:key_id", "type:status",
+                  "type:keys", "type:key_value", "key_id:empty", "key_id:duplicate", "status:unknown", "keys:empty",
+                  "keys:unknown_identifier", "keys:base64", "keys:ed25519_admission", "keys:ml_dsa_length"]
+    rcases = {rc["id"]: rc for rc in corpus.get("registry_cases", []) if rc.get("id") in rres}
+    witnessed = {v[0] for rid, (o, v, _) in rres.items()
+                 if len(v) == 1 and rcases[rid]["expected"] == o and o.get("reason") == "invalid_authority_registry"}
+    for cond in conditions:
+        if cond not in witnessed:
+            errs.append(f"coverage[8]: no registry refused at load for the condition {cond}")
+    shared = [rid for rid, (o, v, _) in rres.items() if o.get("reason") == "shared_key" and rcases[rid]["expected"] == o]
+    if not shared:
+        errs.append("coverage[8]: no registry refused as shared_key")
+    negated = False
+    for rid in shared:
+        doc = strict_loads(rcases[rid]["registry_text"])
+        eds = [canonical_b64(e["keys"]["ed25519"]) for e in doc["key_sets"] if "ed25519" in e["keys"]]
+        for a in eds:
+            for b in eds:
+                if a != b and ed_identity(a) == ed_identity(b):
+                    negated = True
+    if not negated:
+        errs.append("coverage[8]: no shared_key registry holding a key and its negation")
+
+    # 9. the largest grant, recorded with its size
+    lg = corpus.get("largest_grant", {})
+    if not lg.get("case") or "size_bytes" not in lg or "signature_set_bytes" not in lg:
+        errs.append("coverage[9]: the largest grant is not recorded with its size")
+    return errs
+
+
+# --- mutations ---------------------------------------------------------------------
+
+
+def _set_grant(case, mutate):
+    for e in case["tree"]:
+        if base64.b64decode(e["path_b64"]) == b"grant.json":
+            g = strict_loads(base64.b64decode(e["content_b64"]))
+            mutate(g)
+            e["content_b64"] = base64.b64encode(canonical(g)).decode()
+
+
+def mutants(corpus: dict, texts: dict):
+    """(label, corpus, texts[, judge]) tuples, each of which must add a
+    disagreement. `judge` runs a wrong-order judge (see consume)."""
+    def cm(fn):
+        c = copy.deepcopy(corpus)
+        fn(c)
+        return c
+
+    def by_id(c, cid):
+        return next(x for x in c["cases"] if x["id"] == cid)
+
+    other_reason = {
+        "unknown_field": "missing_field", "missing_field": "wrong_type", "wrong_type": "unknown_field",
+        "wrong_schema": "wrong_type", "malformed_signature_set": "unknown_algorithm",
+        "unknown_algorithm": "malformed_signature_set", "algorithm_not_accepted": "missing_required_component",
+        "missing_required_component": "algorithm_not_accepted", "unknown_key_id": "unknown_signer",
+        "revoked_key": "unknown_signer", "unknown_signer": "unknown_key_id", "bad_signature": "unknown_signer",
+    }
+    for case in corpus["cases"]:
+        cid, e = case["id"], case["expected"]
+        if e["result"] == "refused":
+            yield f"flip reason of {cid}", cm(lambda c, cid=cid, r=other_reason[e["reason"]]: by_id(c, cid)["expected"].update(reason=r)), texts
+            i = STAGES.index(e["stage"])
+            swap = STAGES[i + 1] if i + 1 < len(STAGES) else STAGES[i - 1]
+            yield f"swap stage of {cid}", cm(lambda c, cid=cid, s=swap: by_id(c, cid)["expected"].update(stage=s)), texts
+            yield f"{cid} expected admitted", cm(lambda c, cid=cid: by_id(c, cid).update(expected={"result": "admitted"})), texts
+        else:
+            yield f"{cid} expected refused", cm(lambda c, cid=cid: by_id(c, cid).update(
+                expected={"result": "refused", "stage": "signature", "reason": "bad_signature"})), texts
+
+            def corrupt(c, cid=cid):
+                def m(g):
+                    ident, b64 = g["signatures"][-1].split(":", 1)
+                    raw = bytearray(base64.b64decode(b64))
+                    raw[len(raw) // 2] ^= 0x01
+                    g["signatures"][-1] = f"{ident}:{base64.b64encode(bytes(raw)).decode()}"
+                _set_grant(by_id(c, cid), m)
+            yield f"corrupt a signature byte in {cid}", cm(corrupt), texts
+
+            def tier(c, cid=cid):
+                _set_grant(by_id(c, cid), lambda g: g.update(max_tier="A" if g["max_tier"] != "A" else "B"))
+            yield f"change max_tier in {cid}", cm(tier), texts
+            # policy changes
+            yield f"policy of {cid}: required ml-dsa-87 only", cm(lambda c, cid=cid: by_id(c, cid)["policy"].update(
+                required=["ml-dsa-87"])), texts
+            yield f"policy of {cid}: generation bumped", cm(lambda c, cid=cid: by_id(c, cid)["policy"].update(
+                generation=by_id(c, cid)["policy"]["generation"] + 1)), texts
+            yield f"policy of {cid}: accepts ed25519 only", cm(lambda c, cid=cid: by_id(c, cid)["policy"].update(
+                accepted=["ed25519"], required=["ed25519"])), texts
+            yield f"policy of {cid}: accepts ml-dsa-65", cm(lambda c, cid=cid: by_id(c, cid)["policy"].update(
+                accepted=["ed25519", "ml-dsa-65"])), texts
+    # the ordering cases: a revoked key set with a failing component, and with failing payload binding
+    _, reg0 = load_registry(json.dumps(corpus["registry"]))
+
+    def corrupt_component(index):
+        def m(g):
+            ident, b64 = g["signatures"][index].split(":", 1)
+            raw = bytearray(base64.b64decode(b64))
+            raw[len(raw) // 2] ^= 0x01
+            g["signatures"][index] = f"{ident}:{base64.b64encode(bytes(raw)).decode()}"
+        return m
+
+    def add_payload_byte(case):
+        for e in case["tree"]:
+            if e["kind"] == "file" and base64.b64decode(e["path_b64"]) not in (b"grant.json", b"skill.yaml"):
+                e["content_b64"] = base64.b64encode(base64.b64decode(e["content_b64"]) + b"\n").decode()
+                return
+        raise KeyError("no payload file")
+
+    for case in corpus["cases"]:
+        kind = ordering_case(case, reg0 or {})
+        cid = case["id"]
+        if kind is None:
+            # The single-defect rule holds for every other case: a payload defect added to a
+            # case refused before payload binding is a second defect.
+            e = case["expected"]
+            if e["result"] == "refused" and STAGES.index(e["stage"]) < STAGES.index("payload_binding") \
+                    and any(x["kind"] == "file" and base64.b64decode(x["path_b64"]) not in (b"grant.json", b"skill.yaml")
+                            for x in case["tree"]) and STAGES.index(e["stage"]) > STAGES.index("archive"):
+                yield f"{cid}: payload binding also broken", cm(lambda c, cid=cid: add_payload_byte(by_id(c, cid))), texts
+            continue
+        if kind == "signature":
+            yield f"{cid} expected revoked_key at key_status, v1's order", cm(lambda c, cid=cid: by_id(c, cid).update(
+                expected={"result": "refused", "stage": "key_status", "reason": "revoked_key"})), texts
+            yield f"{cid} expected revoked_key at key_resolution", cm(lambda c, cid=cid: by_id(c, cid).update(
+                expected={"result": "refused", "stage": "key_resolution", "reason": "revoked_key"})), texts
+            yield f"{cid}: a second component corrupted", cm(
+                lambda c, cid=cid: _set_grant(by_id(c, cid), corrupt_component(0))), texts
+        else:
+            yield f"{cid} expected payload_binding, payload decided before status", cm(
+                lambda c, cid=cid: by_id(c, cid).update(
+                    expected={"result": "refused", "stage": "payload_binding", "reason": "digest mismatch"})), texts
+            yield f"{cid}: a component corrupted as well", cm(
+                lambda c, cid=cid: _set_grant(by_id(c, cid), corrupt_component(-1))), texts
+        yield f"drop the {kind} ordering case {cid}", cm(lambda c, cid=cid: c.__setitem__(
+            "cases", [x for x in c["cases"] if x["id"] != cid])), texts
+        yield f"a second {kind} ordering case", cm(lambda c, cid=cid: c["cases"].append(
+            {**copy.deepcopy(by_id(c, cid)), "id": cid + "_again"})), texts
+    # the wrong-order judges: a key set's status decided before the signature, or after a later stage
+    yield "judge: revoked key set refused before the signature", corpus, texts, "revoked_first"
+    for later in ("payload_binding", "identity_binding", "package_admission"):
+        yield f"judge: key status decided after {later}", corpus, texts, f"key_status_after:{later}"
+    # drop each coverage witness class
+    def drop(*cids):
+        return lambda c: c.__setitem__("cases", [x for x in c["cases"] if x["id"] not in cids])
+
+    classes: dict[str, list[str]] = {}
+    for case in corpus["cases"]:
+        e = case["expected"]
+        key = f"{e['result']}:{e.get('stage')}:{e.get('reason')}" if e["result"] == "refused" else f"admitted:{case['step']}"
+        classes.setdefault(key, []).append(case["id"])
+    for key, cids in classes.items():
+        yield f"drop class {key}", cm(drop(*cids)), texts
+    def setf(cid, **kw):
+        return cm(lambda c: by_id(c, cid).update(**kw))
+
+    def donor_alt(c):
+        case = by_id(c, "component_from_other_grant")
+        d = strict_loads(base64.b64decode(case["donor_grant_b64"]))
+        d["skill_version"] = d["skill_version"] + "x"
+        case["donor_grant_b64"] = base64.b64encode(canonical(d)).decode()
+
+    def donor_is_presented(c):
+        case = by_id(c, "component_from_other_grant")
+        case["donor_grant_b64"] = base64.b64encode(unsigned_bytes(case_grant(case))).decode()
+
+    def orig_flip(c):
+        case = by_id(c, "invalid_component_beside_valid_required")
+        ident, b64 = case["original_component"].split(":", 1)
+        raw = bytearray(base64.b64decode(b64))
+        raw[0] ^= 1
+        case["original_component"] = f"{ident}:{base64.b64encode(bytes(raw)).decode()}"
+
+    if "component_from_other_grant" in {x["id"] for x in corpus["cases"]}:
+        yield "donor grant altered", cm(donor_alt), texts
+        yield "donor grant is the presented grant", cm(donor_is_presented), texts
+        yield "donor suite ed25519 only", setf("component_from_other_grant", donor_suite="ed25519"), texts
+        yield "drop the donor case", cm(drop("component_from_other_grant")), texts
+        yield "donor fields removed", cm(lambda c: [by_id(c, "component_from_other_grant").pop(k)
+                                                     for k in ("donor_grant_b64", "donor_suite")]), texts
+    if "invalid_component_beside_valid_required" in {x["id"] for x in corpus["cases"]}:
+        off = by_id(corpus, "invalid_component_beside_valid_required")["changed_byte_offset"]
+        n = int(off) if isinstance(off, (int, str)) and str(off).isdigit() else 0
+        yield "changed offset moved", setf("invalid_component_beside_valid_required", changed_byte_offset=n + 1), texts
+        yield "original component corrupted", cm(orig_flip), texts
+        yield "original fields removed", cm(lambda c: [by_id(c, "invalid_component_beside_valid_required").pop(k)
+                                                        for k in ("original_component", "changed_byte_offset")]), texts
+        yield "drop the one-byte case", cm(drop("invalid_component_beside_valid_required")), texts
+        yield "derivation fields on another case", cm(lambda c: by_id(c, "stripped_set").update(
+            original_component=by_id(c, "invalid_component_beside_valid_required")["original_component"],
+            changed_byte_offset=0)), texts
+    # drop every witness of one coverage sub-item at a time
+    groups: dict[str, list[str]] = {}
+    _, reg = load_registry(json.dumps(corpus["registry"]))
+    for case in corpus["cases"]:
+        g = case_grant(case) or {}
+        if case["expected"] == {"result": "admitted"} and (reg or {}).get(g.get("authority_key_id"), {}).get("status") == "verify_only":
+            groups.setdefault("admitted under verify_only", []).append(case["id"])
+        if case["expected"].get("stage") == "signature_set":
+            rule = set_rule(g.get("signatures"))
+            if rule:
+                groups.setdefault(f"set rule {rule}", []).append(case["id"])
+    for name, cids in groups.items():
+        yield f"drop {name}", cm(drop(*cids)), texts
+    rgroups: dict[str, list[str]] = {}
+    for rc in corpus["registry_cases"]:
+        violations, _ = registry_violations(rc["registry_text"])
+        for tag in violations:
+            rgroups.setdefault(tag, []).append(rc["id"])
+        if rc["expected"].get("reason") == "shared_key":
+            rgroups.setdefault("shared_key", []).append(rc["id"])
+            if "negated" in rc["id"]:
+                rgroups.setdefault("shared negated", []).append(rc["id"])
+    rgroups["loaded"] = [rc["id"] for rc in corpus["registry_cases"] if rc["expected"] == {"result": "loaded"}]
+    for name, rids in rgroups.items():
+        yield f"drop registry witnesses of {name}", cm(lambda c, rids=tuple(rids): c.__setitem__(
+            "registry_cases", [x for x in c["registry_cases"] if x["id"] not in rids])), texts
+    for rc in corpus["registry_cases"]:
+        rid = rc["id"]
+        flipped = {"result": "loaded"} if rc["expected"]["result"] == "refused" else \
+            {"result": "refused", "reason": "invalid_authority_registry"}
+        yield f"flip registry case {rid}", cm(lambda c, rid=rid, f=flipped: next(
+            x for x in c["registry_cases"] if x["id"] == rid).update(expected=f)), texts
+        if rc["expected"].get("reason") in ("invalid_authority_registry", "shared_key"):
+            other = "shared_key" if rc["expected"]["reason"] == "invalid_authority_registry" else "invalid_authority_registry"
+            yield f"swap registry reason {rid}", cm(lambda c, rid=rid, o=other: next(
+                x for x in c["registry_cases"] if x["id"] == rid)["expected"].update(reason=o)), texts
+    # keys and largest grant
+    for label, members in corpus["key_sets"].items():
+        for ident in members:
+            yield f"seed of {label}/{ident}", cm(lambda c, l=label, i=ident: c["key_sets"][l][i].update(
+                seed_hex="00" + c["key_sets"][l][i]["seed_hex"][2:])), texts
+            yield f"public key of {label}/{ident}", cm(lambda c, l=label, i=ident: c["key_sets"][l][i].update(
+                public_b64=c["key_sets"][l][i]["public_b64"][::-1])), texts
+    yield "largest_grant size", cm(lambda c: c["largest_grant"].update(size_bytes=c["largest_grant"]["size_bytes"] + 1)), texts
+    yield "largest_grant set size", cm(lambda c: c["largest_grant"].update(
+        signature_set_bytes=c["largest_grant"]["signature_set_bytes"] - 1)), texts
+    yield "registry: revoked set made active", cm(lambda c: [e.update(status="active") for e in c["registry"]["key_sets"]
+                                                             if e["status"] == "revoked"]), texts
+    yield "registry: verify_only set made revoked", cm(lambda c: [e.update(status="revoked") for e in c["registry"]["key_sets"]
+                                                                  if e["status"] == "verify_only"]), texts
+    # text mutants: each coverage bullet edited, and one pin per contract
+    v2 = texts["capability-grant/v2.md"]
+    for i, b in enumerate(COVERAGE_BULLETS):
+        first = "- " + " ".join(b.split()[:3])
+        if first in v2:
+            t = dict(texts)
+            t["capability-grant/v2.md"] = v2.replace(first, first + " also", 1)
+            yield f"text: coverage bullet {i + 1} edited", corpus, t
+        else:
+            yield f"text: coverage bullet {i + 1} not found to edit", None, None
+    t = dict(texts)
+    t["capability-grant/v2.md"] = v2.replace("measures 9,028 bytes", "measures 9,029 bytes")
+    yield "text: Size figure edited", corpus, t
+    t = dict(texts)
+    t["capability-grant/v2.md"] = flat(v2).replace("the index in its decoded bytes", "the index in its base64 text")
+    yield "text: changed_byte_offset meaning edited", corpus, t
+    t = dict(texts)
+    t["capability-grant/v2.md"] = v2.replace("A key set's status is not consulted here.", "A key set's status is consulted here.")
+    yield "text: key_resolution consults status", corpus, t
+    t = dict(texts)
+    t["capability-grant/v2.md"] = flat(v2).replace("so a revoked key set with a bad signature is `bad_signature`",
+                                                   "so a revoked key set with a bad signature is `revoked_key`")
+    yield "text: ordering rule edited", corpus, t
+    t = dict(texts)
+    t["signature-suite/v1.md"] = flat(texts["signature-suite/v1.md"]).replace(
+        "Only after all five pass does the citing contract decide authority", "The citing contract decides authority")
+    yield "text: suite authority-after-verification edited", corpus, t
+    t = dict(texts)
+    t["signature-suite/v1.md"] = texts["signature-suite/v1.md"].replace("5. no identifier appears twice;", "5. identifiers may repeat;")
+    yield "text: suite rule 5 edited", corpus, t
+    t = dict(texts)
+    t["capability-grant/v1.md"] = flat(texts["capability-grant/v1.md"]).replace("except exactly `grant.json`", "except `grant.json`")
+    yield "text: v1 digest exclusion edited", corpus, t
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--mutations", action="store_true", help="require every corpus and text mutant to be refused")
+    args = ap.parse_args()
+    texts = {
+        "capability-grant/v2.md": V2_MD.read_text(encoding="utf-8"),
+        "capability-grant/v1.md": V1_MD.read_text(encoding="utf-8"),
+        "signature-suite/v1.md": SUITE_MD.read_text(encoding="utf-8"),
+        "ed25519-key-admission/v1.md": ADMISSION_MD.read_text(encoding="utf-8"),
+    }
+    corpus = strict_loads(CORPUS.read_bytes())
+    baseline = check(corpus, texts)
+    for e in baseline:
+        print(f"check-capability-grant-signature-vectors-v2: {e}", file=sys.stderr)
+    if not args.mutations:
+        if baseline:
+            print(f"check-capability-grant-signature-vectors-v2: {len(baseline)} disagreement(s)", file=sys.stderr)
+            return 1
+        print(f"check-capability-grant-signature-vectors-v2: {len(corpus['cases'])} grant cases and "
+              f"{len(corpus['registry_cases'])} registry cases agree with capability-grant/v2")
+        return 0
+    base = set(baseline)
+    refused_count, survived = 0, []
+    for label, mc, mt, *judge in mutants(corpus, texts):
+        if mc is None:
+            survived.append(label)
+        elif set(check(mc, mt, judge[0] if judge else None)) - base:
+            refused_count += 1
+        else:
+            survived.append(label)
+    for s in survived:
+        print(f"check-capability-grant-signature-vectors-v2: mutant survived: {s}", file=sys.stderr)
+    print(f"check-capability-grant-signature-vectors-v2: refused {refused_count} of {refused_count + len(survived)} mutants"
+          + (f" (baseline has {len(baseline)} disagreement(s))" if baseline else ""))
+    return 1 if survived or baseline else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
