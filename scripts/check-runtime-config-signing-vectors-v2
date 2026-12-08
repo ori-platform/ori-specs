@@ -1,0 +1,1616 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the runtime-config-signing/v2 signature-set corpus against the contracts.
+
+Shares no code with scripts/generate-runtime-config-signing-vectors-v2 and
+imports no other script. Every answer is recomputed here, by this script's own
+model of the consumer, from the text of runtime-config-signing/v2.md and v1.md,
+runtime-config-orchestration/v1.md and signature-suite/v1.md. A case's
+`expected` is only compared with the recomputation. Each case's signed
+configuration is validated by this script's own reader of
+runtime-config/vectors/schema.json, under runtime-config/v2.md's descriptor
+extensions and delegation table.
+
+Ed25519, ML-DSA-65 and ML-DSA-87 (pure, empty context) are verified with
+OpenSSL through pyca/cryptography. The message is `ori.config_signature.v2`
+NUL canonical({config, schema, signed_at_ms, signer_id, signing_keys}), and
+each component signs `ori.signature_suite.v1` NUL suite NUL message. A legacy
+document's message is v1's canonical payload, with no domain, verified under
+v1 against the current provisioning slot's Ed25519 key alone. Canonical JSON is
+v1's: sorted keys, compact separators, UTF-8, ensure_ascii false, repr floats.
+
+Read from the text: the domain, the suite prefix, the algorithm table, the
+envelope's fields and key lengths, the S1 to S3 policies, the stage names, the
+anchors' classes and generations, the recorded size, and the coverage list,
+whose bullets are pinned verbatim, each mapped to a predicate over the corpus.
+
+Held to:
+
+- each case: the recomputed result, stage and reason equal `expected`; a
+  retained case is decided by Verification steps 1 and 2 alone, with no key
+  selected and no authority decided, and its components verify under the keys
+  it names, as a document once accepted;
+- each case's configuration is a valid runtime-config/v2 document: a v2 case's
+  `config` validates under schema.json (with its envelope too, when accepted);
+  a legacy case's `config` carries no marker, and the document runtime-config/v2's
+  Migration steps 2 to 5 derive from it validates;
+- each case's message and signing input equal `message_b64` and
+  `signing_input_b64`, null exactly where this model cannot derive them;
+- each refusal before `signature` has no second defect: a form refusal breaks
+  exactly one form rule, and every component whose key the document names
+  verifies over its signing input; a legacy refusal is otherwise valid under v1;
+- the corpus's domains, stage names and step policies equal the text's, and
+  each case's `policy` is its step's; every key re-derives from its stated
+  seed; every anchor configuration holds its key set's keys and would load
+  (no shared key across anchors, no ML-DSA slot without Ed25519);
+- every `envelope_size` is its envelope's canonical length; `largest_envelope`
+  names an accepted case of the text's recorded size, the largest accepted;
+- the coverage list.
+
+Usage:
+
+    python3 scripts/check-runtime-config-signing-vectors-v2
+    python3 scripts/check-runtime-config-signing-vectors-v2 --mutations
+
+`--mutations` corrupts the corpus and the text in turn; every mutant must
+produce a finding the unmutated inputs do not.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import hashlib
+import json
+import math
+import pathlib
+import re
+import sys
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.asymmetric.mldsa import (
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
+    MLDSA87PrivateKey,
+    MLDSA87PublicKey,
+)
+
+NAME = "check-runtime-config-signing-vectors-v2"
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "runtime-config-signing" / "signature-set-vectors-v2.json"
+PATHS = {
+    "v2": ROOT / "runtime-config-signing" / "v2.md",
+    "v1": ROOT / "runtime-config-signing" / "v1.md",
+    "orchestration": ROOT / "runtime-config-orchestration" / "v1.md",
+    "suite": ROOT / "signature-suite" / "v1.md",
+    "runtime_config": ROOT / "runtime-config" / "v2.md",
+}
+SCHEMA = ROOT / "runtime-config" / "vectors" / "schema.json"
+
+
+class Failure(Exception):
+    pass
+
+
+# --- the text --------------------------------------------------------------------
+
+# The coverage list of runtime-config-signing/v2's Vectors section, verbatim. An
+# edited, added or removed bullet fails until this list and COVERAGE are updated.
+COVERAGE_BULLETS = (
+    "an accepted document at each step, S1 to S3, signed by the current slot;",
+    ("a document signed by the previous slot, refused as `superseded_signer`, and one whose "
+     "`signing_keys` names the commissioning anchor's key set, refused as `wrong_authority`;"),
+    ("each envelope form refusal: v1's `signature` beside `signatures`, a v1 `schema`, a missing "
+     "`signing_keys`, an unknown member of `signing_keys`, a non-canonical key, and a key of the "
+     "wrong length;"),
+    ("a trailing newline after canonical base64, refused for an Ed25519 and an ML-DSA-65 key in "
+     "`signing_keys` as `malformed`, and for an Ed25519 and an ML-DSA-65 component as "
+     "`malformed_signature_set`;"),
+    "each suite refusal at step 2;",
+    ("`mixed_key_set` (Ed25519 from the current slot, ML-DSA from the previous), `unknown_signer` "
+     "for a key set no anchor holds, and for a component with no key in `signing_keys`;"),
+    ("at `signature`: a stripped set, a component from another document, a changed `signing_keys` "
+     "after signing, and an invalid component beside a valid required one;"),
+    "a legacy document refused at S3 as `missing_required_component`;",
+    ("retained documents at S3: one signed by the slot that has since become previous, accepted at "
+     "load while the same document arriving is `superseded_signer`; one whose former anchor is no longer "
+     "configured at all, accepted at load, with the key it was accepted under recorded; and one signed "
+     "with Ed25519 alone, refused as `missing_required_component`;"),
+    "the largest accepted envelope, recorded with its size.",
+)
+
+V2_PINS = (
+    "`ori.config_signature.v2`, one NUL byte, then the canonical signed payload",
+    "`signatures` is the only envelope field outside the signed bytes.",
+    ("`config` holds every top-level key of the document except `config_signature`, exactly as "
+     "parsed from raw YAML before environment interpolation, as in v1."),
+    "ori.signature_suite.v1 0x00 <suite> 0x00 ori.config_signature.v2 0x00 <canonical signed payload>",
+    ("The envelope is closed: any other field, v1's `signature` and runtime-config/v2's former "
+     "`signing_key` included, is refused."),
+    "an `ed25519` member, required, and an `ml-dsa-65` member, optional.",
+    "with no prefix, re-encoding to the same text:",
+    "reports the first refusal that applies, and reads nothing of the document before it passes:",
+    "1. `malformed_signature_set`, or `unknown_algorithm`; 2. `algorithm_not_accepted`; 3. `missing_required_component`.",
+    "selection across every configured anchor key set: `mixed_key_set`, then `unknown_signer`.",
+    "A component whose identifier has no key in `signing_keys` is `unknown_signer`.",
+    ("under the selected key set's key for its identifier: `bad_signature`. Every component "
+     "present is verified."),
+    ("over a document proven to be signed by the key set it names: `wrong_authority` or "
+     "`superseded_signer`."),
+    ("carries v1's envelope and is verified under v1, against the current provisioning anchor's "
+     "Ed25519 key alone"),
+    ("Under a kept policy whose `required` includes `ml-dsa-65`, a consumer refuses it as "
+     "`missing_required_component`, before any key is selected."),
+    "A slot whose ML-DSA variable is set without its Ed25519 variable is not configured.",
+    ("**A retained document** is the accepted provisioning document a runtime loads at start. At every "
+     "load, at every migration step, it is decided by steps 1 and 2 alone, under the kept policy then in "
+     "force. No key is selected and no authority is decided again: under runtime-config-orchestration/v1 "
+     "an accepted artifact stays accepted after rotation, so `superseded_signer` refuses only a document "
+     "that arrives. A retained document that passes them is then expanded and validated under "
+     "runtime-config/v2, as one that passes all five is."),
+    ("**S3.** A retained document is held to the kept policy at every load, under "
+     "[Verification](#verification). A runtime at S3 therefore refuses, at its next start, a retained "
+     "document whose set lacks an `ml-dsa-65` component, and with no provisioning document nothing runs."),
+    ("`accepted_under` (for a retained case, `{\"key_set\", \"keys\"}`: the provisioning key set the "
+     "document was accepted under when it arrived, with its public keys, so a checker can confirm the "
+     "document was acceptable then; it configures no anchor and a consumer does not read it; null when "
+     "the document arrives)"),
+    ("`retained` (true for the runtime's retained provisioning document, decided at load by "
+     "[Verification](#verification) steps 1 and 2 alone, as [Migration](#migration) states; false for a "
+     "document that arrives)"),
+    ("For a document that arrives, only after all five pass does the consumer expand environment "
+     "placeholders and validate the document under runtime-config/v2."),
+    "Each case's only defect is the one it names, and a reject case is refused for its declared reason.",
+)
+V1_PINS = (
+    'json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")',
+    "A finite float is written as Python's `repr` writes it",
+    "Require `config_signature.schema == \"ori.config_signature.v1\"`.",
+    "Require non-empty `signer_id`.",
+    "Require integer `signed_at_ms > 0`.",
+    "Require `signature` to use `ed25519:<base64>`.",
+    "Base64-decode signature and public key using strict validation.",
+)
+ORCHESTRATION_PINS = (
+    "Compare each named key with the key of the same algorithm in **every configured anchor of every class and generation**, as raw bytes.",
+    "The named key set must equal **one** anchor's whole key set.",
+    ("Keys that each match a key of some anchor, but not all of the same anchor, are the suite's "
+     "`mixed_key_set`. This is decided first."),
+    ("Otherwise a key that matches no anchor, or a named key set that equals no anchor's whole "
+     "key set, is `unknown_signer`."),
+    ("a selected anchor of another class is `wrong_authority`; the previous generation of the "
+     "right class is `superseded_signer`."),
+    "Artifacts already accepted stay accepted after rotation; they are not re-verified against their anchor,",
+    "A kept signature policy still applies to a retained provisioning document at every load,",
+)
+# runtime-config/v2: what a valid document and a legacy document are.
+RUNTIME_CONFIG_PINS = (
+    "A document is validated **as signed**, before `${VAR}` expansion,",
+    ("A v2 document carries `schema: ori.runtime-config.v2` at the top level, required and fixed. A "
+     "document without it is a **legacy document**"),
+    "2. Add `schema: ori.runtime-config.v2`, and `device.inventory_generation: 1`:",
+    "3. Drop every path in the retired table and report each one,",
+    "4. Drop every `skills[i].config`, an empty one included,",
+    ("5. Rewrite an integer `health_socket.mode` or `firmware_mqtt_provisioning.socket_mode` as its "
+     "quoted octal string."),
+    "a regular expression the whole value must match, as a whole and never as a prefix or a line.",
+    "Refuse an undeclared key at any depth by full path;",
+)
+SUITE_PINS = (
+    "ori.signature_suite.v1 0x00 <suite> 0x00 <message>",
+    ("Rule 2 is reported as `unknown_algorithm` instead: an identifier this version does not define "
+     "is refused before its length is examined."),
+    ("Each rule is checked against every string before the next rule is checked, so a set that "
+     "breaks two rules is always refused for the lower-numbered one, wherever its strings sit."),
+    "run with the parameter set its identifier names and the **empty context string**",
+    "joined by a single comma",
+)
+
+# Each reason to the stage of v2's Verification that reports it.
+REASON_STAGE = {
+    "malformed": "form",
+    "malformed_signature_set": "signature_set",
+    "unknown_algorithm": "signature_set",
+    "algorithm_not_accepted": "signature_set",
+    "missing_required_component": "signature_set",
+    "mixed_key_set": "key_selection",
+    "unknown_signer": "key_selection",
+    "bad_signature": "signature",
+    "wrong_authority": "authority",
+    "superseded_signer": "authority",
+}
+
+SEED_DERIVATION = ('sha256("ori.runtime_config_signing.v2.vectors\\0" + label), label <key set>/<identifier>; '
+                   "Ed25519 keys take it as the RFC 8032 private key, ML-DSA keys as the FIPS 204 seed of "
+                   "ML-DSA.KeyGen_internal")
+SEED_PREFIX = b"ori.runtime_config_signing.v2.vectors\0"
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _section(text: str, heading: str) -> str:
+    m = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.DOTALL | re.MULTILINE)
+    if not m:
+        raise Failure(f"no section {heading!r}")
+    return m.group(1)
+
+
+def _ticks(cell: str) -> list[str]:
+    return re.findall(r"`([^`]+)`", cell)
+
+
+def _rows(section: str) -> list[list[str]]:
+    rows = []
+    for line in section.splitlines():
+        if line.startswith("|") and not re.match(r"^\|\s*-", line):
+            rows.append([c.strip() for c in line.strip().strip("|").split("|")])
+    return rows
+
+
+def _pins(name: str, text: str, pins: tuple[str, ...]) -> None:
+    flat = _flat(text)
+    for pin in pins:
+        if _flat(pin) not in flat:
+            raise Failure(f"{name} no longer says, verbatim: {pin!r}")
+
+
+def contract_texts() -> dict[str, str]:
+    return {key: path.read_text() for key, path in PATHS.items()}
+
+
+def contract_model(texts: dict[str, str]) -> dict:
+    v2, v1, orch, suite = texts["v2"], texts["v1"], texts["orchestration"], texts["suite"]
+    _pins("runtime-config-signing/v2", v2, V2_PINS)
+    _pins("runtime-config-signing/v1", v1, V1_PINS)
+    _pins("runtime-config-orchestration/v1", orch, ORCHESTRATION_PINS)
+    _pins("signature-suite/v1", suite, SUITE_PINS)
+    _pins("runtime-config/v2", texts["runtime_config"], RUNTIME_CONFIG_PINS)
+
+    # A retained document: the Verification stages it is decided by, numbered from 1.
+    m = re.search(r"\*\*A retained document\*\* .*? it is decided by steps (\d) and (\d) alone", _flat(v2))
+    if not m or m.group(1) != "1":
+        raise Failure("runtime-config-signing/v2: no retained-document rule in Verification")
+    retained_through = int(m.group(2))
+    m = re.search(r"Test material, never real keys\. ((?:`[a-z_]+`(?:, | and )?)+) (?:is|are) held by no anchor",
+                  _flat(v2))
+    if not m:
+        raise Failure("runtime-config-signing/v2: no key sets held by no anchor")
+    unheld = set(_ticks(m.group(1)))
+
+    # runtime-config/v2's delegations whose absent consumer passes keys through.
+    pass_through = set()
+    for row in _rows(texts["runtime_config"].partition("**Delegation is explicit")[2].partition("\n\n\n")[0]):
+        if len(row) == 3 and re.fullmatch(r"`[a-z0-9./-]+`", row[0]) and row[2].startswith("Passes protocol keys through."):
+            pass_through.add(row[0].strip("`"))
+    if not pass_through:
+        raise Failure("runtime-config/v2: no delegation table")
+
+    m = re.search(r"\| `runtime_config` \|[^|]*\| `([a-z0-9_.]+)`, one NUL byte", v2)
+    if not m:
+        raise Failure("runtime-config-signing/v2: no message domain in the Purpose table")
+    domain = m.group(1)
+    m = re.search(r"^([a-z0-9_.]+) 0x00 <suite> 0x00 <message>$", suite, re.MULTILINE)
+    if not m:
+        raise Failure("signature-suite/v1: no signing input")
+    suite_domain = m.group(1)
+
+    algorithms = {}
+    for row in _rows(_section(suite, "Algorithms")):
+        if len(row) == 5 and re.fullmatch(r"`[a-z0-9-]+`", row[0]):
+            key = re.fullmatch(r"([\d,]+) bytes", row[2])
+            sig = re.fullmatch(r"([\d,]+) bytes", row[3])
+            algorithms[row[0].strip("`")] = {"key": int(key.group(1).replace(",", "")),
+                                             "sig": int(sig.group(1).replace(",", ""))}
+    if not algorithms:
+        raise Failure("signature-suite/v1: no algorithm table")
+
+    envelope = _section(v2, "Envelope")
+    fields = []
+    for row in _rows(envelope):
+        if len(row) == 4 and re.fullmatch(r"`[a-z_]+`", row[0]):
+            fields.append(row[0].strip("`"))
+    m = re.search(r"([\d,]+) bytes for `ed25519`, ([\d,]+) bytes for `ml-dsa-65`", _flat(envelope))
+    if not m:
+        raise Failure("runtime-config-signing/v2: no signing_keys lengths")
+    key_lengths = {"ed25519": int(m.group(1).replace(",", "")), "ml-dsa-65": int(m.group(2).replace(",", ""))}
+    for ident, length in key_lengths.items():
+        if algorithms.get(ident, {}).get("key") != length:
+            raise Failure(f"runtime-config-signing/v2 and signature-suite/v1 disagree on the {ident} key length")
+
+    steps = {}
+    for row in _rows(_section(v2, "Migration")):
+        if len(row) == 5 and re.fullmatch(r"S\d", row[0]):
+            steps[row[0]] = {"generation": int(row[4]), "accepted": _ticks(row[2]), "required": _ticks(row[3])}
+    if set(steps) != {"S1", "S2", "S3"}:
+        raise Failure(f"runtime-config-signing/v2: Migration steps {sorted(steps)}")
+
+    vectors = _section(v2, "Vectors")
+    m = re.search(r"\| `verification_order` \| The stage names: ([^|]+)\|", vectors)
+    if not m:
+        raise Failure("runtime-config-signing/v2: no stage names in the Vectors layout")
+    stages = _ticks(m.group(1))
+    m = re.search(r"\| `domain`, `suite_domain` \| `\"([^\"]+)\"`, `\"([^\"]+)\"` \|", vectors)
+    if not m or (m.group(1), m.group(2)) != (domain, suite_domain):
+        raise Failure("runtime-config-signing/v2: the layout's domains differ from Purpose and the suite")
+    m = re.search(r"\| `contract`, `version` \| `\"([^\"]+)\"`, `\"([^\"]+)\"` \|", vectors)
+    contract, version = (m.group(1), m.group(2)) if m else (None, None)
+    m = re.search(r"The largest accepted envelope in \[Vectors\]\(#vectors\), dual-signed with both keys, measures ([\d,]+) bytes", _flat(v2))
+    if not m:
+        raise Failure("runtime-config-signing/v2: no recorded size")
+    size = int(m.group(1).replace(",", ""))
+    m = re.search(r"with a (\d+)-character `signer_id`", _flat(v2))
+    largest_signer_id = int(m.group(1)) if m else None
+
+    bullets = _coverage_bullets(vectors)
+    if tuple(bullets) != COVERAGE_BULLETS:
+        extra = [b for b in bullets if b not in COVERAGE_BULLETS]
+        gone = [b for b in COVERAGE_BULLETS if b not in bullets]
+        raise Failure(f"runtime-config-signing/v2's coverage list changed: new or edited {extra!r}, "
+                      f"no longer present {gone!r}")
+
+    anchors = {}
+    for row in _rows(_section(orch, "Anchors")):
+        if len(row) == 4 and re.fullmatch(r"`[a-z_]+`", row[0]):
+            anchors[row[0].strip("`")] = {"class": row[1], "authors": row[2] == "may author"}
+    if not anchors:
+        raise Failure("runtime-config-orchestration/v1: no anchor table")
+
+    return {
+        "domain": domain, "suite_domain": suite_domain, "algorithms": algorithms,
+        "fields": fields, "key_lengths": key_lengths, "required_key": "ed25519",
+        "steps": steps, "stages": stages, "contract": contract, "version": version,
+        "size": size, "largest_signer_id": largest_signer_id, "anchors": anchors,
+        "legacy_schema": "ori.config_signature.v1",
+        "retained_through": retained_through, "pass_through": pass_through, "unheld": unheld,
+        "document_marker": "ori.runtime-config.v2",
+    }
+
+
+def _coverage_bullets(vectors: str) -> list[str]:
+    _, sep, rest = vectors.partition("The corpus covers at least:")
+    if not sep:
+        raise Failure("runtime-config-signing/v2: no coverage list")
+    bullets: list[str] = []
+    for line in rest.strip("\n").splitlines():
+        if line.startswith("- "):
+            bullets.append(line[2:].strip())
+        elif line.startswith("  ") and bullets:
+            bullets[-1] += " " + line.strip()
+        else:
+            break
+    return [_flat(b) for b in bullets]
+
+
+# --- primitives -------------------------------------------------------------------
+
+# Matched with fullmatch: `$` under match() admits a terminal newline.
+B64 = re.compile(r"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
+
+
+def _canonical_b64(text) -> bytes | None:
+    """The bytes of canonical padded base64, or None: anything else is a refusal, never an error."""
+    if not isinstance(text, str) or not B64.fullmatch(text):
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    return raw if base64.b64encode(raw).decode() == text else None
+
+
+# The reader in use; --mutations swaps in wrong ones.
+READER = {"b64": _canonical_b64}
+
+
+def canonical_b64(text) -> bytes | None:
+    return READER["b64"](text)
+
+
+def lenient_b64(text) -> bytes | None:
+    try:
+        return base64.b64decode(text) if isinstance(text, str) else None
+    except (binascii.Error, ValueError):
+        return None
+
+
+def canonical_json(value) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def verify(ident: str, public: bytes, signature: bytes, data: bytes) -> bool:
+    try:
+        if ident == "ed25519":
+            Ed25519PublicKey.from_public_bytes(public).verify(signature, data)
+        elif ident == "ml-dsa-65":
+            MLDSA65PublicKey.from_public_bytes(public).verify(signature, data)
+        elif ident == "ml-dsa-87":
+            MLDSA87PublicKey.from_public_bytes(public).verify(signature, data)
+        else:
+            return False
+        return True
+    except (InvalidSignature, ValueError):
+        return False
+
+
+def derive_public(ident: str, seed: bytes) -> bytes:
+    if ident == "ed25519":
+        return Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes_raw()
+    if ident == "ml-dsa-65":
+        return MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    if ident == "ml-dsa-87":
+        return MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    raise Failure(f"no derivation for {ident}")
+
+
+# --- the consumer -----------------------------------------------------------------
+
+def form_defects(env, model) -> list[str]:
+    """Every form rule the v2 envelope breaks, as tags."""
+    if not isinstance(env, dict):
+        return ["not_object"]
+    out = []
+    for f in model["fields"]:
+        if f not in env:
+            out.append(f"missing:{f}")
+    for f in env:
+        if f not in model["fields"]:
+            out.append(f"extra:{f}")
+    if "schema" in env and env["schema"] != model["domain"]:
+        out.append("schema")
+    if "signer_id" in env and (not isinstance(env["signer_id"], str) or not env["signer_id"]):
+        out.append("signer_id")
+    if "signed_at_ms" in env:
+        v = env["signed_at_ms"]
+        if not isinstance(v, int) or isinstance(v, bool) or v <= 0:
+            out.append("signed_at_ms")
+    if "signing_keys" in env:
+        keys = env["signing_keys"]
+        if not isinstance(keys, dict):
+            out.append("signing_keys:type")
+        else:
+            if model["required_key"] not in keys:
+                out.append("signing_keys:no_ed25519")
+            for ident, text in keys.items():
+                if ident not in model["key_lengths"]:
+                    out.append("signing_keys:unknown_member")
+                    continue
+                raw = canonical_b64(text)
+                if raw is None:
+                    out.append("signing_keys:noncanonical")
+                elif len(raw) != model["key_lengths"][ident]:
+                    out.append("signing_keys:length")
+    if "signatures" in env and not isinstance(env["signatures"], list):
+        out.append("signatures:type")
+    return out
+
+
+def set_rule(sigs: list, model) -> int | None:
+    """The lowest suite rule (1 to 6) the set breaks, or None when well formed."""
+    algs = model["algorithms"]
+    if not sigs or not all(isinstance(s, str) for s in sigs):
+        return 1
+    if not all(":" in s and s.split(":", 1)[0] in algs for s in sigs):
+        return 2
+    if not all(canonical_b64(s.split(":", 1)[1]) is not None for s in sigs):
+        return 3
+    if not all(len(canonical_b64(s.split(":", 1)[1])) == algs[s.split(":", 1)[0]]["sig"] for s in sigs):
+        return 4
+    idents = [s.split(":", 1)[0] for s in sigs]
+    if len(set(idents)) != len(idents):
+        return 5
+    order = list(algs)
+    if idents != sorted(idents, key=order.index):
+        return 6
+    return None
+
+
+def message_of(case, model) -> bytes | None:
+    env = case["config_signature"]
+    if not isinstance(env, dict):
+        return None
+    if case["legacy"]:
+        if not all(k in env for k in ("schema", "signed_at_ms", "signer_id")):
+            return None
+        return canonical_json({"config": case["config"], "schema": env["schema"],
+                               "signed_at_ms": env["signed_at_ms"], "signer_id": env["signer_id"]})
+    if not all(k in env for k in ("schema", "signed_at_ms", "signer_id", "signing_keys")):
+        return None
+    payload = {"config": case["config"], "schema": env["schema"], "signed_at_ms": env["signed_at_ms"],
+               "signer_id": env["signer_id"], "signing_keys": env["signing_keys"]}
+    return model["domain"].encode() + b"\0" + canonical_json(payload)
+
+
+def signing_input(suite: str, message: bytes, model) -> bytes:
+    return model["suite_domain"].encode() + b"\0" + suite.encode() + b"\0" + message
+
+
+def signing_input_of(case, model) -> bytes | None:
+    env = case["config_signature"]
+    msg = message_of(case, model)
+    if case["legacy"] or msg is None or not isinstance(env, dict):
+        return None
+    sigs = env.get("signatures")
+    if not isinstance(sigs, list) or set_rule(sigs, model) is not None:
+        return None
+    return signing_input(",".join(s.split(":", 1)[0] for s in sigs), msg, model)
+
+
+def configured_anchors(config: dict) -> dict[str, dict[str, bytes]]:
+    out = {}
+    for slot, held in config.items():
+        keys = {ident: canonical_b64(text) for ident, text in held["keys"].items()}
+        if "ed25519" in keys:  # a slot with ML-DSA alone is not configured
+            out[slot] = keys
+    return out
+
+
+def refused(stage: str, reason: str, **detail) -> dict:
+    return {"result": "refused", "stage": stage, "reason": reason, **detail}
+
+
+def suite_policy(idents: list[str], policy: dict) -> dict | None:
+    if any(i not in policy["accepted"] for i in idents):
+        return refused("signature_set", "algorithm_not_accepted")
+    if any(r not in idents for r in policy["required"]):
+        return refused("signature_set", "missing_required_component")
+    return None
+
+
+def decide(case, anchor_config: dict, model) -> dict:
+    env = case["config_signature"]
+    policy = case["policy"]
+    anchors = configured_anchors(anchor_config)
+    # A retained document is decided by Verification steps 1 and 2 alone.
+    stop = model["retained_through"] if case["retained"] else None
+    if case["legacy"]:
+        return decide_legacy(case, env, policy, anchors, model, stop)
+
+    defects = form_defects(env, model)
+    if defects:
+        return refused("form", "malformed", defects=defects)
+
+    sigs = env["signatures"]
+    rule = set_rule(sigs, model)
+    if rule == 2:
+        return refused("signature_set", "unknown_algorithm", rule=2)
+    if rule is not None:
+        return refused("signature_set", "malformed_signature_set", rule=rule)
+    idents = [s.split(":", 1)[0] for s in sigs]
+    verdict = suite_policy(idents, policy)
+    if verdict:
+        return verdict
+    if stop == 2:
+        return {"result": "accepted", "retained": True}
+
+    named = {ident: canonical_b64(text) for ident, text in env["signing_keys"].items()}
+    matches = {ident: {slot for slot, keys in anchors.items() if keys.get(ident) == raw}
+               for ident, raw in named.items()}
+    if all(matches.values()) and not set.intersection(*matches.values()):
+        return refused("key_selection", "mixed_key_set")
+    selected = [slot for slot, keys in anchors.items() if keys == named]
+    if len(selected) != 1:
+        return refused("key_selection", "unknown_signer", why="no anchor's whole key set")
+    slot = selected[0]
+    if any(i not in named for i in idents):
+        return refused("key_selection", "unknown_signer", why="component without key", slot=slot)
+    if stop == 3:
+        return {"result": "accepted", "retained": True}
+
+    data = signing_input(",".join(idents), message_of(case, model), model)
+    failing = [i for i, s in zip(idents, sigs)
+               if not verify(i, anchors[slot][i], canonical_b64(s.split(":", 1)[1]), data)]
+    if failing:
+        return refused("signature", "bad_signature", slot=slot, failing=failing)
+    if stop == 4:
+        return {"result": "accepted", "retained": True}
+
+    info = model["anchors"].get(slot)
+    if info is None:
+        raise Failure(f"anchor slot {slot!r} is not in runtime-config-orchestration/v1's table")
+    if info["class"] != "provisioning":
+        return refused("authority", "wrong_authority", slot=slot)
+    if not info["authors"]:
+        return refused("authority", "superseded_signer", slot=slot)
+    return {"result": "accepted", "slot": slot}
+
+
+def decide_legacy(case, env, policy, anchors, model, stop=None) -> dict:
+    # v1's Ed25519 Verification steps 1 to 4 and 6, as the envelope's form.
+    if (not isinstance(env, dict) or env.get("schema") != model["legacy_schema"]
+            or not isinstance(env.get("signer_id"), str) or not env["signer_id"]
+            or not isinstance(env.get("signed_at_ms"), int) or isinstance(env.get("signed_at_ms"), bool)
+            or env["signed_at_ms"] <= 0 or not isinstance(env.get("signature"), str)
+            or not env["signature"].startswith("ed25519:")
+            or canonical_b64(env["signature"][len("ed25519:"):]) is None):
+        return refused("form", "malformed")
+    # The one Ed25519 signature is a set of {ed25519} against the kept policy,
+    # before any key is selected (v2 Migration, "A legacy document at S3").
+    verdict = suite_policy(["ed25519"], policy)
+    if verdict:
+        return verdict
+    if stop == 2:
+        return {"result": "accepted", "retained": True}
+    current = anchors.get("provisioning_current", {}).get("ed25519")
+    sig = canonical_b64(env["signature"][len("ed25519:"):])
+    if current is None or not verify("ed25519", current, sig, message_of(case, model)):
+        return refused("signature", "bad_signature", slot="provisioning_current", failing=["ed25519"])
+    return {"result": "accepted", "slot": "provisioning_current"}
+
+
+def strip(verdict: dict) -> dict:
+    return {k: verdict[k] for k in ("result", "stage", "reason") if k in verdict}
+
+
+# --- the signed configuration ------------------------------------------------------
+#
+# This script's own reader of runtime-config/vectors/schema.json: types checked and
+# never coerced (a boolean is not an integer), numbers finite, `enum`, `minimum`,
+# `exclusive_minimum`, `maximum`, `pattern` matched against the whole value,
+# `required`, `items`, `entries`, every undeclared key refused by full path except
+# beside a `delegate` whose absent consumer passes keys through.
+
+TYPES = {
+    "string": lambda v: isinstance(v, str),
+    "integer": lambda v: isinstance(v, int) and not isinstance(v, bool),
+    "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+    "boolean": lambda v: isinstance(v, bool),
+    "array": lambda v: isinstance(v, list),
+    "object": lambda v: isinstance(v, dict),
+}
+
+
+def schema_defects(value, desc: dict, path: str, model) -> list[str]:
+    kind = desc.get("type")
+    if kind not in TYPES:
+        return [f"{path or '<document>'}: the schema declares unknown type {kind!r}"]
+    if not TYPES[kind](value):
+        return [f"{path or '<document>'}: not {kind}"]
+    if kind == "number":
+        try:
+            if not math.isfinite(float(value)):
+                return [f"{path}: not finite"]
+        except OverflowError:
+            return [f"{path}: not finite"]
+    if "enum" in desc and value not in desc["enum"]:
+        return [f"{path}: {value!r} not in {desc['enum']}"]
+    out = []
+    if "minimum" in desc and value < desc["minimum"]:
+        out.append(f"{path}: below minimum")
+    if "exclusive_minimum" in desc and value <= desc["exclusive_minimum"]:
+        out.append(f"{path}: not above exclusive_minimum")
+    if "maximum" in desc and value > desc["maximum"]:
+        out.append(f"{path}: above maximum")
+    if "pattern" in desc and not re.fullmatch(desc["pattern"], value):
+        out.append(f"{path}: does not match {desc['pattern']}")
+    if kind == "array":
+        for i, item in enumerate(value):
+            out += schema_defects(item, desc["items"], f"{path}[{i}]", model)
+    if kind == "object":
+        if "entries" in desc:
+            for key, item in value.items():
+                out += schema_defects(item, desc["entries"], f"{path}.{key}" if path else key, model)
+            return out
+        props = desc.get("properties", {})
+        for key, child in props.items():
+            where = f"{path}.{key}" if path else key
+            if key in value:
+                out += schema_defects(value[key], child, where, model)
+            elif child.get("required") is True:
+                out.append(f"{where}: required, missing")
+        if desc.get("delegate") not in model["pass_through"]:
+            out += [f"{path + '.' if path else ''}{key}: undeclared" for key in value if key not in props]
+    return out
+
+
+def load_document_schema() -> dict:
+    schema = json.loads(SCHEMA.read_text())
+    if schema.get("contract") != "runtime-config/v2":
+        raise Failure("runtime-config/vectors/schema.json is not runtime-config/v2's")
+    return schema
+
+
+def migrate_legacy_document(config: dict, schema: dict, model) -> dict:
+    """runtime-config/v2 Migration steps 2 to 5, from the text."""
+    doc = {"schema": model["document_marker"], **copy.deepcopy(config)}
+    if isinstance(doc.get("device"), dict):
+        doc["device"]["inventory_generation"] = 1
+    for path in schema.get("retired", {}):
+        *parents, leaf = path.split(".")
+        node = doc
+        for part in parents:
+            node = node.get(part) if isinstance(node, dict) else None
+        if isinstance(node, dict):
+            node.pop(leaf, None)
+    for skill in doc.get("skills") or []:
+        if isinstance(skill, dict):
+            skill.pop("config", None)
+    for section, key in (("health_socket", "mode"), ("firmware_mqtt_provisioning", "socket_mode")):
+        block = doc.get(section)
+        if isinstance(block, dict) and isinstance(block.get(key), int) and not isinstance(block[key], bool):
+            block[key] = f"0o{block[key]:03o}"
+    return doc
+
+
+def payload_defects(case, verdict, schema, model) -> list[str]:
+    """Why the case's signed configuration is not a valid runtime-config/v2 document."""
+    config = case["config"]
+    if not isinstance(config, dict):
+        return ["config is not an object"]
+    if "config_signature" in config:
+        return ["config carries config_signature"]
+    root = {"type": "object", "properties": schema["properties"]}
+    if case["legacy"]:
+        if "schema" in config:
+            return ["a legacy document carries the schema marker"]
+        return schema_defects(migrate_legacy_document(config, schema, model), root, "", model)
+    if "schema" not in config:
+        return ["a v2 document without the schema marker is a legacy document"]
+    document = dict(config)
+    if verdict.get("result") == "accepted":
+        document["config_signature"] = case["config_signature"]
+    return schema_defects(document, root, "", model)
+
+
+# --- witnesses (each case's only defect, and the coverage predicates) --------------
+
+def components(case):
+    sigs = case["config_signature"].get("signatures") if isinstance(case["config_signature"], dict) else None
+    if not isinstance(sigs, list):
+        return []
+    out = []
+    for s in sigs:
+        if isinstance(s, str) and ":" in s:
+            ident, text = s.split(":", 1)
+            raw = canonical_b64(text)
+            if raw is not None:
+                out.append((ident, raw))
+    return out
+
+
+def named_key(case, ident, model) -> bytes | None:
+    keys = case["config_signature"].get("signing_keys")
+    if not isinstance(keys, dict) or ident not in keys:
+        return None
+    raw = lenient_b64(keys[ident])
+    return raw if raw is not None and len(raw) == model["algorithms"].get(ident, {}).get("key") else None
+
+
+def second_defects(case, model) -> list[str]:
+    """Components of a refusal before `signature` that fail under a key the document names."""
+    data = signing_input_of(case, model)
+    if data is None:
+        return []
+    bad = []
+    for ident, sig in components(case):
+        key = named_key(case, ident, model)
+        if key is not None and not verify(ident, key, sig, data):
+            bad.append(ident)
+    return bad
+
+
+def with_message(case, model, *, config=None, signing_keys=None, domain=True) -> bytes:
+    env = case["config_signature"]
+    payload = {"config": case["config"] if config is None else config, "schema": env["schema"],
+               "signed_at_ms": env["signed_at_ms"], "signer_id": env["signer_id"],
+               "signing_keys": env["signing_keys"] if signing_keys is None else signing_keys}
+    body = canonical_json(payload)
+    return (model["domain"].encode() + b"\0" + body) if domain else body
+
+
+def witness_stripped(case, verdict, corpus, model) -> bool:
+    comps = components(case)
+    present = [i for i, _ in comps]
+    full = [i for i in model["algorithms"] if i in case["config_signature"]["signing_keys"]]
+    if set(present) >= set(full):
+        return False
+    data = signing_input(",".join(full), message_of(case, model), model)
+    key = configured_anchors(corpus["anchor_configurations"][case["anchors"]])[verdict["slot"]]
+    return any(verify(i, key[i], s, data) for i, s in comps if i in key)
+
+
+def witness_other_document(case, verdict, corpus, model) -> bool:
+    key = configured_anchors(corpus["anchor_configurations"][case["anchors"]])[verdict["slot"]]
+    suite = ",".join(i for i, _ in components(case))
+    gen = case["config"].get("device", {}).get("inventory_generation")
+    if not isinstance(gen, int):
+        return False
+    for other in (gen - 1, gen + 1):
+        config = copy.deepcopy(case["config"])
+        config["device"]["inventory_generation"] = other
+        data = signing_input(suite, with_message(case, model, config=config), model)
+        if any(i in verdict["failing"] and verify(i, key[i], s, data) for i, s in components(case)):
+            return True
+    return False
+
+
+def witness_keys_changed(case, verdict, corpus, model) -> bool:
+    suite = ",".join(i for i, _ in components(case))
+    named = case["config_signature"]["signing_keys"]
+    for keyset in corpus["key_sets"].values():
+        publics = {i: k["public_b64"] for i, k in keyset.items() if i in named}
+        if set(publics) != set(named) or publics == named:
+            continue
+        data = signing_input(suite, with_message(case, model, signing_keys=publics), model)
+        if all(verify(i, base64.b64decode(publics[i]), s, data) for i, s in components(case)):
+            return True
+    return False
+
+
+def witness_invalid_beside_valid(case, verdict, corpus, model) -> bool:
+    failing = verdict["failing"]
+    valid = [i for i, _ in components(case) if i not in failing]
+    return bool(failing) and any(i in case["policy"]["required"] for i in valid)
+
+
+def legacy_valid_under_v1(case, corpus, model) -> bool:
+    anchors = configured_anchors(corpus["anchor_configurations"][case["anchors"]])
+    env = case["config_signature"]
+    sig = canonical_b64(env["signature"].split(":", 1)[1]) if isinstance(env.get("signature"), str) else None
+    current = anchors.get("provisioning_current", {}).get("ed25519")
+    return bool(sig and current and verify("ed25519", current, sig, message_of(case, model)))
+
+
+# --- the run ----------------------------------------------------------------------
+
+def accepted_under_defects(case, corpus, model) -> list[str]:
+    """`accepted_under`: null for a document that arrives; for a retained one, a provisioning key set."""
+    under = case.get("accepted_under", "absent")
+    if not case["retained"]:
+        return [] if under is None else ["accepted_under is set on a document that arrives"]
+    if not isinstance(under, dict) or set(under) != {"key_set", "keys"}:
+        return ["accepted_under is not {key_set, keys}"]
+    keyset = corpus["key_sets"].get(under["key_set"])
+    if keyset is None:
+        return [f"accepted_under names no key set {under['key_set']!r}"]
+    if under["keys"] != {i: k["public_b64"] for i, k in keyset.items()}:
+        return [f"accepted_under.keys are not key set {under['key_set']}'s whole set"]
+    # A provisioning key set: none of its keys is configured in a slot of another class.
+    for config in corpus["anchor_configurations"].values():
+        for slot, held in config.items():
+            if (model["anchors"].get(slot, {}).get("class") != "provisioning"
+                    and set(held["keys"].values()) & set(under["keys"].values())):
+                return [f"accepted_under is key set {under['key_set']}, held by the {slot} slot"]
+    # A key set the text holds by no anchor is a provisioning one only by its label.
+    if under["key_set"] in model["unheld"] and not under["key_set"].startswith("provisioning_"):
+        return [f"accepted_under is {under['key_set']}, a key set no provisioning anchor ever held"]
+    return []
+
+
+def retained_once_accepted(case, corpus, model) -> list[str]:
+    """Why a retained document could not have been accepted, when it arrived, under the key set it
+    records: that key set selected, and every component verifying under it."""
+    out = accepted_under_defects(case, corpus, model)
+    if out:
+        return out
+    env = case["config_signature"]
+    if case["legacy"]:
+        return [] if legacy_valid_under_v1(case, corpus, model) else ["its v1 signature does not verify"]
+    data = signing_input_of(case, model)
+    keys = env.get("signing_keys") if isinstance(env, dict) else None
+    if data is None or not isinstance(keys, dict):
+        return ["no signing input"]
+    under = case["accepted_under"]["keys"]
+    if keys != under:
+        out.append(f"its signing_keys is not key set {case['accepted_under']['key_set']}, the one it records")
+    for ident, sig in components(case):
+        raw = canonical_b64(under.get(ident))
+        if raw is None or not verify(ident, raw, sig, data):
+            out.append(f"{ident} does not verify under the key set it was accepted under")
+    return out
+
+
+def run(corpus_bytes: bytes, model: dict, judge=None) -> list[str]:
+    judge = judge or decide
+    findings: list[str] = []
+    fail = findings.append
+    try:
+        corpus = json.loads(corpus_bytes)
+    except json.JSONDecodeError as error:
+        return [f"corpus: not JSON: {error}"]
+    schema = load_document_schema()
+    for member in ("legacy", "retained", "accepted_under"):
+        if member not in corpus.get("fields", {}):
+            fail(f"corpus: fields does not describe {member!r}")
+
+    for field, want in (("contract", model["contract"]), ("version", model["version"]),
+                        ("domain", model["domain"]), ("suite_domain", model["suite_domain"]),
+                        ("verification_order", model["stages"]), ("steps", model["steps"]),
+                        ("seed_derivation", SEED_DERIVATION)):
+        if corpus.get(field) != want:
+            fail(f"corpus: {field} is {corpus.get(field)!r}, the text says {want!r}")
+
+    # keys
+    for label, keyset in corpus["key_sets"].items():
+        for ident, key in keyset.items():
+            want_label = f"{label}/{ident}"
+            seed = hashlib.sha256(SEED_PREFIX + want_label.encode()).digest()
+            if key.get("label") != want_label:
+                fail(f"key_sets.{label}.{ident}: label {key.get('label')!r}, not {want_label!r}")
+            if key.get("seed_hex") != seed.hex():
+                fail(f"key_sets.{label}.{ident}: seed_hex does not derive from its label")
+            try:
+                public = derive_public(ident, bytes.fromhex(key.get("seed_hex", "")))
+            except (Failure, ValueError) as error:
+                fail(f"key_sets.{label}.{ident}: {error}")
+                continue
+            if key.get("public_b64") != base64.b64encode(public).decode():
+                fail(f"key_sets.{label}.{ident}: public_b64 is not the key its seed derives")
+
+    # anchor configurations
+    for name, config in corpus["anchor_configurations"].items():
+        for slot, held in config.items():
+            if held.get("key_set") in model["unheld"]:
+                fail(f"anchor_configurations.{name}.{slot}: holds {held['key_set']}, which the text says no "
+                     f"anchor holds")
+        seen: dict[tuple[str, bytes], str] = {}
+        for slot, held in config.items():
+            if slot not in model["anchors"]:
+                fail(f"anchor_configurations.{name}: {slot!r} is not an anchor of runtime-config-orchestration/v1")
+            keyset = corpus["key_sets"].get(held.get("key_set"), {})
+            for ident, text in held["keys"].items():
+                if keyset.get(ident, {}).get("public_b64") != text:
+                    fail(f"anchor_configurations.{name}.{slot}: {ident} is not key set {held.get('key_set')}'s")
+                raw = canonical_b64(text)
+                want = model["key_lengths"].get(ident) if ident in model["key_lengths"] else None
+                if raw is None or len(raw) != want:
+                    fail(f"anchor_configurations.{name}.{slot}: {ident} would be refused at load")
+                    continue
+                identity = (ident, raw[:31] + bytes([raw[31] & 0x7F]) if ident == "ed25519" else raw)
+                if identity in seen:
+                    fail(f"anchor_configurations.{name}: {slot} and {seen[identity]} share a {ident} key, "
+                         f"refused at load")
+                seen[identity] = slot
+            if "ed25519" not in held["keys"]:
+                fail(f"anchor_configurations.{name}.{slot}: ML-DSA without Ed25519, not configured")
+
+    # cases
+    names = [c["name"] for c in corpus["cases"]]
+    for dup in {n for n in names if names.count(n) > 1}:
+        fail(f"cases: {dup} appears twice")
+    verdicts: dict[str, dict] = {}
+
+    def check_case(case) -> None:
+        n = case["name"]
+        exp = case["expected"]
+        if case["step"] not in model["steps"]:
+            fail(f"{n}: step {case['step']!r} is not one of the text's")
+            return
+        if case["policy"] != model["steps"][case["step"]]:
+            fail(f"{n}: policy {case['policy']} is not {case['step']}'s kept policy")
+        if case["anchors"] not in corpus["anchor_configurations"]:
+            fail(f"{n}: anchors {case['anchors']!r} names no anchor configuration")
+            return
+        if not isinstance(case.get("legacy"), bool) or not isinstance(case.get("retained"), bool):
+            fail(f"{n}: legacy and retained must each be a boolean")
+            return
+        if exp.get("result") == "refused":
+            if REASON_STAGE.get(exp.get("reason")) != exp.get("stage"):
+                fail(f"{n}: reason {exp.get('reason')!r} is not reported at stage {exp.get('stage')!r}")
+        elif exp != {"result": "accepted"}:
+            fail(f"{n}: expected {exp!r} is neither shape")
+
+        msg = message_of(case, model)
+        got = base64.b64encode(msg).decode() if msg is not None else None
+        if case.get("message_b64") != got:
+            fail(f"{n}: message_b64 is {'null' if case.get('message_b64') is None else 'set'}, "
+                 f"the recomputed message is {'null' if got is None else 'different' if case.get('message_b64') else 'set'}")
+        si = signing_input_of(case, model)
+        got = base64.b64encode(si).decode() if si is not None else None
+        if case.get("signing_input_b64") != got:
+            fail(f"{n}: signing_input_b64 is {'null' if case.get('signing_input_b64') is None else 'set'}, "
+                 f"the recomputed signing input is {'null' if got is None else 'different' if case.get('signing_input_b64') else 'set'}")
+        size = len(canonical_json(case["config_signature"]))
+        if case.get("envelope_size") != size:
+            fail(f"{n}: envelope_size {case.get('envelope_size')}, canonical length {size}")
+
+        try:
+            verdict = judge(case, corpus["anchor_configurations"][case["anchors"]], model)
+        except (binascii.Error, ValueError, TypeError, KeyError, AttributeError) as error:
+            fail(f"{n}: the consumer raised {error!r} instead of deciding")
+            return
+        verdicts[n] = verdict
+
+        # the signed configuration is a valid runtime-config/v2 document
+        for defect in payload_defects(case, verdict, schema, model)[:3]:
+            fail(f"{n}: config is not a valid runtime-config/v2 document: {defect}")
+        # a retained document was accepted once, when it arrived, under the key set it records
+        if case["retained"]:
+            for why in retained_once_accepted(case, corpus, model):
+                fail(f"{n}: retained, but {why}")
+        else:
+            for why in accepted_under_defects(case, corpus, model):
+                fail(f"{n}: {why}")
+
+        if strip(verdict) != exp:
+            fail(f"{n}: expected {exp}, the text decides {strip(verdict)}")
+            return
+
+        # each case's only defect is the one it names
+        if verdict["result"] == "refused" and verdict["stage"] in ("form", "signature_set", "key_selection"):
+            if verdict["stage"] == "form" and not case["legacy"] and len(verdict["defects"]) != 1:
+                fail(f"{n}: breaks {len(verdict['defects'])} form rules {verdict['defects']}, not one")
+            if case["legacy"]:
+                if not legacy_valid_under_v1(case, corpus, model):
+                    fail(f"{n}: the legacy document is not otherwise valid under v1")
+            else:
+                second = second_defects(case, model)
+                if second:
+                    fail(f"{n}: a second defect: {second} fail under the keys the document names")
+
+    for case in corpus["cases"]:
+        try:
+            check_case(case)
+        except (binascii.Error, ValueError, TypeError, KeyError, AttributeError) as error:
+            fail(f"{case.get('name')}: the checker raised {error!r} instead of deciding")
+
+    # largest envelope
+    largest = corpus.get("largest_envelope", {})
+    lcase = next((c for c in corpus["cases"] if c["name"] == largest.get("case")), None)
+    if lcase is None:
+        fail(f"largest_envelope: no case {largest.get('case')!r}")
+    else:
+        accepted = [c for c in corpus["cases"] if verdicts.get(c["name"], {}).get("result") == "accepted"]
+        if verdicts.get(lcase["name"], {}).get("result") != "accepted":
+            fail("largest_envelope: its case is not accepted")
+        if largest.get("size") != lcase["envelope_size"] or largest.get("size") != model["size"]:
+            fail(f"largest_envelope: size {largest.get('size')}, its case {lcase['envelope_size']}, "
+                 f"the text {model['size']}")
+        if accepted and lcase["envelope_size"] != max(c["envelope_size"] for c in accepted):
+            fail("largest_envelope: an accepted case has a larger envelope")
+        env = lcase["config_signature"]
+        if (not isinstance(env, dict) or set(env.get("signing_keys", {})) != set(model["key_lengths"])
+                or len(env.get("signatures", [])) != len(model["key_lengths"])
+                or len(env.get("signer_id", "")) != model["largest_signer_id"]):
+            fail("largest_envelope: not both keys, both signatures and the text's signer_id length")
+
+    # coverage
+    cases = {c["name"]: c for c in corpus["cases"]}
+    for bullet, predicate in zip(COVERAGE_BULLETS, COVERAGE):
+        try:
+            ok = predicate(corpus, cases, verdicts, model)
+        except (KeyError, TypeError, ValueError, IndexError):
+            ok = False
+        if not ok:
+            fail(f"coverage: no case for {bullet!r}")
+    return findings
+
+
+def _matching(cases, verdicts, pred):
+    return [c for n, c in cases.items() if n in verdicts and strip(verdicts[n]) == c["expected"] and pred(c, verdicts[n])]
+
+
+def cov_accepted_each_step(corpus, cases, verdicts, model):
+    return all(_matching(cases, verdicts, lambda c, v, s=s: c["step"] == s and v["result"] == "accepted"
+                         and v.get("slot") == "provisioning_current" and not c["legacy"] and not c["retained"])
+               for s in model["steps"])
+
+
+def cov_authority(corpus, cases, verdicts, model):
+    sup = _matching(cases, verdicts, lambda c, v: v.get("reason") == "superseded_signer"
+                    and v["slot"] == "provisioning_previous" and not c["retained"])
+    wrong = _matching(cases, verdicts, lambda c, v: v.get("reason") == "wrong_authority"
+                      and model["anchors"][v["slot"]]["class"] == "commissioning")
+    return bool(sup and wrong)
+
+
+def cov_form(corpus, cases, verdicts, model):
+    def sole(tag, extra=lambda c: True):
+        return bool(_matching(cases, verdicts, lambda c, v: v.get("stage") == "form"
+                              and v.get("defects") == [tag] and extra(c)))
+    return (sole("extra:signature", lambda c: "signatures" in c["config_signature"])
+            and sole("schema", lambda c: c["config_signature"]["schema"] == model["legacy_schema"])
+            and sole("missing:signing_keys")
+            and sole("signing_keys:unknown_member")
+            and sole("signing_keys:noncanonical", lambda c: not any(
+                isinstance(t, str) and t.endswith("\n") for t in c["config_signature"]["signing_keys"].values()))
+            and sole("signing_keys:length"))
+
+
+def cov_suite(corpus, cases, verdicts, model):
+    reasons = {"malformed_signature_set", "unknown_algorithm", "algorithm_not_accepted", "missing_required_component"}
+    return all(_matching(cases, verdicts, lambda c, v, r=r: v.get("reason") == r and not c["legacy"]
+                         and not c["retained"]) for r in reasons)
+
+
+def _newline_after_canonical(text, length) -> bool:
+    return (isinstance(text, str) and text.endswith("\n") and canonical_b64(text) is None
+            and (raw := canonical_b64(text[:-1])) is not None and len(raw) == length)
+
+
+def cov_trailing_newline(corpus, cases, verdicts, model):
+    def key_case(ident):
+        return _matching(cases, verdicts, lambda c, v: not c["retained"] and v.get("stage") == "form"
+                         and v.get("defects") == ["signing_keys:noncanonical"]
+                         and _newline_after_canonical(c["config_signature"].get("signing_keys", {}).get(ident),
+                                                      model["key_lengths"][ident]))
+
+    def component_case(ident):
+        def pred(c, v):
+            sigs = c["config_signature"].get("signatures")
+            if v.get("rule") != 3 or not isinstance(sigs, list):
+                return False
+            odd = [s for s in sigs if not (isinstance(s, str) and ":" in s
+                                           and canonical_b64(s.split(":", 1)[1]) is not None)]
+            return (not c["retained"] and v.get("reason") == "malformed_signature_set" and v.get("rule") == 3
+                    and len(odd) == 1 and odd[0].split(":", 1)[0] == ident
+                    and _newline_after_canonical(odd[0].split(":", 1)[1], model["algorithms"][ident]["sig"]))
+        return _matching(cases, verdicts, pred)
+    return all(key_case(i) and component_case(i) for i in ("ed25519", "ml-dsa-65"))
+
+
+def cov_selection(corpus, cases, verdicts, model):
+    def anchor_key(c, slot, ident):
+        return corpus["anchor_configurations"][c["anchors"]][slot]["keys"].get(ident)
+    mixed = _matching(cases, verdicts, lambda c, v: v.get("reason") == "mixed_key_set"
+                      and c["config_signature"]["signing_keys"].get("ed25519") == anchor_key(c, "provisioning_current", "ed25519")
+                      and c["config_signature"]["signing_keys"].get("ml-dsa-65") == anchor_key(c, "provisioning_previous", "ml-dsa-65"))
+
+    def held_by_none(c):
+        held = {k for slot in corpus["anchor_configurations"][c["anchors"]].values() for k in slot["keys"].values()}
+        return not set(c["config_signature"]["signing_keys"].values()) & held
+    nobody = _matching(cases, verdicts, lambda c, v: v.get("reason") == "unknown_signer" and held_by_none(c))
+    keyless = _matching(cases, verdicts, lambda c, v: v.get("why") == "component without key")
+    return bool(mixed and nobody and keyless)
+
+
+def cov_signature(corpus, cases, verdicts, model):
+    def has(w):
+        return bool(_matching(cases, verdicts, lambda c, v: v.get("reason") == "bad_signature" and not c["legacy"]
+                              and w(c, v, corpus, model)))
+    return (has(witness_stripped) and has(witness_other_document) and has(witness_keys_changed)
+            and has(witness_invalid_beside_valid))
+
+
+def cov_legacy(corpus, cases, verdicts, model):
+    return bool(_matching(cases, verdicts, lambda c, v: c["legacy"] and not c["retained"] and c["step"] == "S3"
+                          and v.get("reason") == "missing_required_component"
+                          and legacy_valid_under_v1(c, corpus, model)))
+
+
+def cov_retained(corpus, cases, verdicts, model):
+    def slot_holding(c, ident_keys):
+        for slot, held in corpus["anchor_configurations"][c["anchors"]].items():
+            if held["keys"] == ident_keys:
+                return slot
+        return None
+
+    def twin_superseded(c):
+        return any(not o["retained"] and o["step"] == c["step"] and o["config"] == c["config"]
+                   and o["config_signature"] == c["config_signature"]
+                   and strip(verdicts.get(o["name"], {})) == o["expected"]
+                   and o["expected"].get("reason") == "superseded_signer"
+                   for o in cases.values())
+    previous = _matching(cases, verdicts, lambda c, v: c["retained"] and not c["legacy"] and c["step"] == "S3"
+                         and v["result"] == "accepted"
+                         and slot_holding(c, c["config_signature"]["signing_keys"]) == "provisioning_previous"
+                         and not retained_once_accepted(c, corpus, model) and twin_superseded(c))
+    def unconfigured(c):
+        held = {k for slot in corpus["anchor_configurations"][c["anchors"]].values() for k in slot["keys"].values()}
+        return not set(c["config_signature"]["signing_keys"].values()) & held
+    former = _matching(cases, verdicts, lambda c, v: c["retained"] and not c["legacy"] and c["step"] == "S3"
+                       and v["result"] == "accepted" and unconfigured(c)
+                       and not retained_once_accepted(c, corpus, model))
+    ed_only = _matching(cases, verdicts, lambda c, v: c["retained"] and not c["legacy"] and c["step"] == "S3"
+                        and v.get("reason") == "missing_required_component"
+                        and [i for i, _ in components(c)] == ["ed25519"]
+                        and not retained_once_accepted(c, corpus, model))
+    return bool(previous and former and ed_only)
+
+
+def cov_largest(corpus, cases, verdicts, model):
+    largest = corpus["largest_envelope"]
+    return largest["case"] in cases and largest["size"] == cases[largest["case"]]["envelope_size"]
+
+
+COVERAGE = (cov_accepted_each_step, cov_authority, cov_form, cov_trailing_newline, cov_suite,
+            cov_selection, cov_signature, cov_legacy, cov_retained, cov_largest)
+
+
+# --- mutations --------------------------------------------------------------------
+
+def mutations(corpus_bytes: bytes, texts: dict[str, str], known: list[str]) -> int:
+    base = json.loads(corpus_bytes)
+
+    def corpus_mutant(edit):
+        def go():
+            c = copy.deepcopy(base)
+            edit(c)
+            return run(json.dumps(c, ensure_ascii=False).encode(), contract_model(texts))
+        return go
+
+    def checker_mutant(reader=None, judge=None):
+        # A wrong checker: a wrong base64 reader, or a wrong judge, on the true corpus.
+        def go():
+            saved = READER["b64"]
+            if reader is not None:
+                READER["b64"] = reader
+            try:
+                return run(corpus_bytes, contract_model(texts), judge=judge)
+            finally:
+                READER["b64"] = saved
+        return go
+
+    def text_mutant(key, old, new):
+        def go():
+            t = dict(texts)
+            if old not in t[key]:
+                raise ValueError(f"mutant text {old!r} not in {key}")
+            t[key] = t[key].replace(old, new, 1)
+            return run(corpus_bytes, contract_model(t))
+        return go
+
+    def case(c, name):
+        return next(x for x in c["cases"] if x["name"] == name)
+
+    def expect(name, **kw):
+        return lambda c: case(c, name)["expected"].update(kw)
+
+    def drop(*names):
+        return lambda c: c.update(cases=[x for x in c["cases"] if x["name"] not in names])
+
+    def drop_where(pred):
+        return lambda c: c.update(cases=[x for x in c["cases"] if not pred(x)])
+
+    def flip_sig(name, index):
+        def edit(c):
+            sigs = case(c, name)["config_signature"]["signatures"]
+            ident, text = sigs[index].split(":", 1)
+            raw = bytearray(base64.b64decode(text))
+            raw[len(raw) // 2] ^= 0x01
+            sigs[index] = ident + ":" + base64.b64encode(bytes(raw)).decode()
+        return edit
+
+    def setp(name, step):
+        return lambda c: case(c, name).update(policy=copy.deepcopy(c["steps"][step]))
+
+    def anchor_slot(config, slot, keyset):
+        def edit(c):
+            held = c["anchor_configurations"][config][slot]
+            held["key_set"] = keyset
+            held["keys"] = {i: c["key_sets"][keyset][i]["public_b64"] for i in held["keys"]}
+        return edit
+
+    def resign(c, name, edit):
+        # Edit a case's config, then re-sign it with the named key set's seeds and
+        # recompute its derived bytes, so that only the edit is left to refuse.
+        x = case(c, name)
+        edit(x["config"])
+        model = contract_model(texts)
+        env = x["config_signature"]
+        if x["legacy"]:
+            seed = bytes.fromhex(c["key_sets"][c["anchor_configurations"][x["anchors"]][
+                "provisioning_current"]["key_set"]]["ed25519"]["seed_hex"])
+            msg = message_of(x, model)
+            env["signature"] = "ed25519:" + base64.b64encode(
+                Ed25519PrivateKey.from_private_bytes(seed).sign(msg)).decode()
+            x["message_b64"] = base64.b64encode(msg).decode()
+            return
+        keyset = next(k for k in c["key_sets"].values()
+                      if {i: v["public_b64"] for i, v in k.items() if i in env["signing_keys"]}
+                      == env["signing_keys"])
+        msg = message_of(x, model)
+        idents = [s.split(":", 1)[0] for s in env["signatures"]]
+        data = signing_input(",".join(idents), msg, model)
+        signed = []
+        for ident in idents:
+            seed = bytes.fromhex(keyset[ident]["seed_hex"])
+            key = (Ed25519PrivateKey.from_private_bytes(seed) if ident == "ed25519"
+                   else MLDSA65PrivateKey.from_seed_bytes(seed))
+            signed.append(ident + ":" + base64.b64encode(key.sign(data)).decode())
+        env["signatures"] = signed
+        x["message_b64"] = base64.b64encode(msg).decode()
+        x["signing_input_b64"] = base64.b64encode(data).decode()
+
+    def two_form_defects(c):
+        # A second form defect outside the signed bytes, with the size kept true,
+        # so that only the one-defect rule can refuse it.
+        x = case(c, "form_v1_schema")
+        x["config_signature"]["comment"] = "x"
+        x["envelope_size"] = len(canonical_json(x["config_signature"]))
+
+    dollar = re.compile(B64.pattern + "$")
+
+    def reader_dollar_unguarded(text):
+        # 2ac1d3c's reader: `$` admits a terminal newline, and strict decoding then raises.
+        if not isinstance(text, str) or not dollar.match(text):
+            return None
+        raw = base64.b64decode(text, validate=True)
+        return raw if base64.b64encode(raw).decode() == text else None
+
+    def reader_dollar_span(text):
+        # `$` admits a terminal newline, and the matched span, without it, is decoded.
+        m = dollar.match(text) if isinstance(text, str) else None
+        if not m:
+            return None
+        raw = base64.b64decode(m.group(0), validate=True)
+        return raw if base64.b64encode(raw).decode() == m.group(0) else None
+
+    def judge_authority_on_retained(c, anchor_config, model):
+        return decide({**c, "retained": False}, anchor_config, model)
+
+    def judge_retained_by_form_alone(c, anchor_config, model):
+        if not c["retained"]:
+            return decide(c, anchor_config, model)
+        verdict = decide({**c, "retained": False}, anchor_config, model)
+        return verdict if verdict.get("stage") == "form" else {"result": "accepted"}
+
+    def judge_key_selection_on_retained(c, anchor_config, model):
+        # Steps 1 and 2, then key selection's refusals, on a retained document.
+        verdict = decide({**c, "retained": False}, anchor_config, model)
+        if not c["retained"] or verdict.get("stage") in ("form", "signature_set", "key_selection"):
+            return verdict
+        return {"result": "accepted"}
+
+    def judge_retained_through(stage):
+        def judge(c, anchor_config, model):
+            return decide(c, anchor_config, {**model, "retained_through": stage})
+        return judge
+
+    cases = [
+        # wrong base64 readers
+        ("reader: $ admits a newline, strict decode unguarded", checker_mutant(reader=reader_dollar_unguarded)),
+        ("reader: $ admits a newline, matched span decoded", checker_mutant(reader=reader_dollar_span)),
+        # wrong judges of a retained document
+        ("judge: authority applied to retained documents", checker_mutant(judge=judge_authority_on_retained)),
+        ("judge: retained documents decided by form alone", checker_mutant(judge=judge_retained_by_form_alone)),
+        ("judge: key selection run on retained documents", checker_mutant(judge=judge_key_selection_on_retained)),
+        ("judge: retained documents decided through key selection", checker_mutant(judge=judge_retained_through(3))),
+        ("judge: retained documents decided through signature", checker_mutant(judge=judge_retained_through(4))),
+        # retained cases
+        ("retained: flag dropped from the accepted one", corpus_mutant(lambda c: case(
+            c, "retained_previous_slot_accepted_at_load").update(retained=False))),
+        ("retained: flag set on the arriving twin", corpus_mutant(lambda c: case(
+            c, "previous_slot_superseded_s3").update(retained=True))),
+        ("retained: accepted one's ML-DSA byte flipped", corpus_mutant(flip_sig(
+            "retained_previous_slot_accepted_at_load", 1))),
+        ("retained: Ed25519-only one's byte flipped", corpus_mutant(flip_sig("retained_s3_ed25519_only", 0))),
+        ("retained: flag not a boolean", corpus_mutant(lambda c: case(c, "retained_s3_ed25519_only").update(
+            retained="yes"))),
+        ("retained: fields no longer describes it", corpus_mutant(lambda c: c["fields"].pop("retained"))),
+        ("coverage: retained accepted at load dropped", corpus_mutant(drop("retained_previous_slot_accepted_at_load"))),
+        ("coverage: arriving twin of the retained one dropped", corpus_mutant(drop("previous_slot_superseded_s3"))),
+        ("coverage: retained under an unconfigured anchor dropped", corpus_mutant(drop(
+            "retained_former_anchor_unconfigured_accepted_at_load"))),
+        ("accepted_under: nulled on a retained case", corpus_mutant(lambda c: case(
+            c, "retained_former_anchor_unconfigured_accepted_at_load").update(accepted_under=None))),
+        ("accepted_under: set on an arriving case", corpus_mutant(lambda c: case(c, "s3_accepted_dual_signed").update(
+            accepted_under=copy.deepcopy(case(c, "retained_s3_ed25519_only")["accepted_under"])))),
+        ("accepted_under: records the rogue key set", corpus_mutant(lambda c: case(
+            c, "retained_former_anchor_unconfigured_accepted_at_load").update(accepted_under={
+                "key_set": "rogue", "keys": {i: k["public_b64"] for i, k in c["key_sets"]["rogue"].items()}}))),
+        ("accepted_under: records the commissioning key set", corpus_mutant(lambda c: case(
+            c, "retained_s3_ed25519_only").update(accepted_under={
+                "key_set": "commissioning_current",
+                "keys": {i: k["public_b64"] for i, k in c["key_sets"]["commissioning_current"].items()}}))),
+        ("accepted_under: one key swapped", corpus_mutant(lambda c: case(
+            c, "retained_former_anchor_unconfigured_accepted_at_load")["accepted_under"]["keys"].update(
+                ed25519=c["key_sets"]["provisioning_current"]["ed25519"]["public_b64"]))),
+        ("retained: unconfigured one's Ed25519 byte flipped", corpus_mutant(flip_sig(
+            "retained_former_anchor_unconfigured_accepted_at_load", 0))),
+        ("anchors: the retired key set configured as previous", corpus_mutant(
+            anchor_slot("full", "provisioning_previous", "provisioning_retired"))),
+        ("coverage: retained Ed25519-only dropped", corpus_mutant(drop("retained_s3_ed25519_only"))),
+        # trailing newlines
+        ("coverage: Ed25519 key trailing newline dropped", corpus_mutant(drop("form_ed25519_key_trailing_newline"))),
+        ("coverage: ML-DSA-65 key trailing newline dropped", corpus_mutant(drop("form_ml_dsa_65_key_trailing_newline"))),
+        ("coverage: Ed25519 component trailing newline dropped", corpus_mutant(drop(
+            "set_ed25519_component_trailing_newline"))),
+        ("coverage: ML-DSA-65 component trailing newline dropped", corpus_mutant(drop(
+            "set_ml_dsa_65_component_trailing_newline"))),
+        # the signed configuration
+        ("payload: device.id removed, re-signed", corpus_mutant(lambda c: resign(
+            c, "s3_accepted_dual_signed", lambda cfg: cfg["device"].pop("id")))),
+        ("payload: schema marker removed, re-signed", corpus_mutant(lambda c: resign(
+            c, "set_s3_ed25519_only", lambda cfg: cfg.pop("schema")))),
+        ("payload: undeclared key added, re-signed", corpus_mutant(lambda c: resign(
+            c, "unknown_signer_key_set_no_anchor_holds", lambda cfg: cfg["device"].update(colour="red")))),
+        ("payload: integer as string, re-signed", corpus_mutant(lambda c: resign(
+            c, "commissioning_key_set_wrong_authority",
+            lambda cfg: cfg["device"].update(inventory_generation="3")))),
+        ("payload: legacy device.id removed, re-signed", corpus_mutant(lambda c: resign(
+            c, "legacy_document_at_s3", lambda cfg: cfg["device"].pop("id")))),
+        ("payload: legacy carries the marker, re-signed", corpus_mutant(lambda c: resign(
+            c, "legacy_document_at_s3", lambda cfg: cfg.update(schema="ori.runtime-config.v2")))),
+        # flipped reasons
+        ("reason: bad_signature as unknown_signer", corpus_mutant(expect(
+            "signature_signing_keys_changed_after_signing", stage="key_selection", reason="unknown_signer"))),
+        ("reason: mixed_key_set as unknown_signer", corpus_mutant(expect(
+            "mixed_key_set_current_and_previous", reason="unknown_signer"))),
+        ("reason: unknown_signer as mixed_key_set", corpus_mutant(expect(
+            "unknown_signer_one_key_matches_no_anchor", reason="mixed_key_set"))),
+        ("reason: superseded_signer as wrong_authority", corpus_mutant(expect(
+            "previous_slot_superseded", reason="wrong_authority"))),
+        ("reason: unknown_algorithm as malformed_signature_set", corpus_mutant(expect(
+            "set_component_without_colon", reason="malformed_signature_set"))),
+        ("reason: algorithm_not_accepted as missing_required_component", corpus_mutant(expect(
+            "set_s3_ml_dsa_87_in_place_of_65", reason="missing_required_component"))),
+        ("reason: legacy at S3 as bad_signature", corpus_mutant(expect(
+            "legacy_document_at_s3", stage="signature", reason="bad_signature"))),
+        ("result: a refusal accepted", corpus_mutant(lambda c: case(c, "signature_stripped_set").update(
+            expected={"result": "accepted"}))),
+        ("result: an acceptance refused", corpus_mutant(lambda c: case(c, "s2_accepted_dual_signed").update(
+            expected={"result": "refused", "stage": "authority", "reason": "superseded_signer"}))),
+        # swapped stages
+        ("stage: key_selection swapped for signature", corpus_mutant(expect(
+            "unknown_signer_key_set_no_anchor_holds", stage="signature"))),
+        ("stage: form swapped for signature_set", corpus_mutant(expect(
+            "form_signatures_not_array", stage="signature_set", reason="malformed_signature_set"))),
+        ("stage: wrong_authority at key_selection", corpus_mutant(expect(
+            "commissioning_key_set_wrong_authority", stage="key_selection"))),
+        # corrupted signatures in accepted cases
+        ("signature: S2 Ed25519 byte flipped", corpus_mutant(flip_sig("s2_accepted_dual_signed", 0))),
+        ("signature: S3 ML-DSA byte flipped", corpus_mutant(flip_sig("s3_accepted_dual_signed", 1))),
+        ("signature: S1 Ed25519-only byte flipped", corpus_mutant(flip_sig("s1_accepted_slot_holds_ed25519_alone", 0))),
+        ("signature: largest ML-DSA byte flipped", corpus_mutant(flip_sig("largest_envelope", 1))),
+        ("signature: previous slot byte flipped", corpus_mutant(flip_sig("previous_slot_superseded", 1))),
+        # changed policies
+        ("policy: S2 case under S3's policy", corpus_mutant(setp("s2_accepted_dual_signed", "S3"))),
+        ("policy: S3 Ed25519-only under S1's", corpus_mutant(setp("set_s3_ed25519_only", "S1"))),
+        ("policy: legacy at S3 under S2's", corpus_mutant(setp("legacy_document_at_s3", "S2"))),
+        ("policy: corpus S3 requires Ed25519 alone", corpus_mutant(
+            lambda c: c["steps"]["S3"].update(required=["ed25519"]))),
+        ("policy: ml-dsa-87 accepted", corpus_mutant(lambda c: case(c, "set_ml_dsa_87_not_accepted")["policy"].update(
+            accepted=["ed25519", "ml-dsa-65", "ml-dsa-87"]))),
+        ("policy: step relabelled", corpus_mutant(lambda c: case(c, "s1_accepted_current_names_both_signs_ed25519").update(step="S3"))),
+        # changed anchor configurations
+        ("anchors: case on the Ed25519-only configuration", corpus_mutant(
+            lambda c: case(c, "s2_accepted_dual_signed").update(anchors="s1_provisioning_ed25519_only"))),
+        ("anchors: case on the full configuration", corpus_mutant(
+            lambda c: case(c, "unknown_signer_component_without_key").update(anchors="full"))),
+        ("anchors: previous slot holds the rogue set", corpus_mutant(anchor_slot("full", "provisioning_previous", "rogue"))),
+        ("anchors: commissioning slot holds the previous set", corpus_mutant(
+            anchor_slot("full", "commissioning_current", "provisioning_previous"))),
+        ("anchors: current slot's ML-DSA key removed", corpus_mutant(
+            lambda c: c["anchor_configurations"]["full"]["provisioning_current"]["keys"].pop("ml-dsa-65"))),
+        ("anchors: commissioning slot removed", corpus_mutant(
+            lambda c: c["anchor_configurations"]["full"].pop("commissioning_current"))),
+        ("anchors: unknown configuration named", corpus_mutant(
+            lambda c: case(c, "s3_accepted_dual_signed").update(anchors="nowhere"))),
+        # dropped coverage classes
+        ("coverage: S2 acceptances dropped", corpus_mutant(drop_where(
+            lambda x: x["step"] == "S2" and x["expected"]["result"] == "accepted"))),
+        ("coverage: superseded_signer dropped", corpus_mutant(drop("previous_slot_superseded", "previous_slot_superseded_s3"))),
+        ("coverage: commissioning wrong_authority dropped", corpus_mutant(drop("commissioning_key_set_wrong_authority"))),
+        ("coverage: v1 signature beside signatures dropped", corpus_mutant(drop("form_v1_signature_beside_signatures"))),
+        ("coverage: v1 schema dropped", corpus_mutant(drop("form_v1_schema"))),
+        ("coverage: missing signing_keys dropped", corpus_mutant(drop("form_missing_signing_keys"))),
+        ("coverage: unknown signing_keys member dropped", corpus_mutant(drop("form_signing_keys_unknown_member"))),
+        ("coverage: non-canonical key dropped", corpus_mutant(drop("form_ed25519_key_noncanonical"))),
+        ("coverage: wrong-length keys dropped", corpus_mutant(drop(
+            "form_ed25519_key_wrong_length", "form_ml_dsa_65_key_wrong_length"))),
+        ("coverage: malformed_signature_set dropped", corpus_mutant(drop_where(
+            lambda x: x["expected"].get("reason") == "malformed_signature_set"))),
+        ("coverage: unknown_algorithm dropped", corpus_mutant(drop_where(
+            lambda x: x["expected"].get("reason") == "unknown_algorithm"))),
+        ("coverage: algorithm_not_accepted dropped", corpus_mutant(drop_where(
+            lambda x: x["expected"].get("reason") == "algorithm_not_accepted"))),
+        ("coverage: v2 missing_required_component dropped", corpus_mutant(drop(
+            "set_s3_ed25519_only", "set_s1_ml_dsa_65_only"))),
+        ("coverage: mixed_key_set dropped", corpus_mutant(drop("mixed_key_set_current_and_previous"))),
+        ("coverage: key set no anchor holds dropped", corpus_mutant(drop("unknown_signer_key_set_no_anchor_holds"))),
+        ("coverage: component without key dropped", corpus_mutant(drop("unknown_signer_component_without_key"))),
+        ("coverage: stripped set dropped", corpus_mutant(drop("signature_stripped_set"))),
+        ("coverage: component from another document dropped", corpus_mutant(drop("signature_component_from_another_document"))),
+        ("coverage: signing_keys changed after signing dropped", corpus_mutant(drop("signature_signing_keys_changed_after_signing"))),
+        ("coverage: invalid beside valid required dropped", corpus_mutant(drop(
+            "signature_invalid_ml_dsa_beside_valid_ed25519", "signature_invalid_ed25519_beside_valid_ml_dsa",
+            "signature_previous_slot_invalid", "signature_commissioning_invalid"))),
+        ("coverage: legacy at S3 dropped", corpus_mutant(drop("legacy_document_at_s3"))),
+        ("coverage: largest envelope dropped", corpus_mutant(drop("largest_envelope"))),
+        # derived bytes and sizes
+        ("message_b64: one byte changed", corpus_mutant(lambda c: case(c, "s2_accepted_dual_signed").update(
+            message_b64=base64.b64encode(base64.b64decode(case(c, "s2_accepted_dual_signed")["message_b64"])[:-1] + b"]").decode()))),
+        ("signing_input_b64: nulled where derivable", corpus_mutant(lambda c: case(c, "s3_accepted_dual_signed").update(
+            signing_input_b64=None))),
+        ("signing_input_b64: set for a legacy case", corpus_mutant(lambda c: case(c, "legacy_document_at_s3").update(
+            signing_input_b64=case(c, "s3_accepted_dual_signed")["signing_input_b64"]))),
+        ("envelope_size: off by one", corpus_mutant(lambda c: case(c, "set_empty").update(
+            envelope_size=case(c, "set_empty")["envelope_size"] + 1))),
+        ("largest_envelope: size changed", corpus_mutant(lambda c: c["largest_envelope"].update(size=7441))),
+        ("largest_envelope: names a smaller case", corpus_mutant(lambda c: c["largest_envelope"].update(
+            case="s2_accepted_dual_signed", size=7337))),
+        ("keys: seed_hex changed", corpus_mutant(lambda c: c["key_sets"]["rogue"]["ed25519"].update(seed_hex="00" * 32))),
+        ("keys: public_b64 swapped", corpus_mutant(lambda c: c["key_sets"]["commercial"]["ed25519"].update(
+            public_b64=c["key_sets"]["rogue"]["ed25519"]["public_b64"]))),
+        ("config: a signed value changed", corpus_mutant(lambda c: case(c, "s3_accepted_dual_signed")["config"]["sensors"][0].update(
+            noise_floor_kw=2e-05))),
+        ("config: float spelled as int", corpus_mutant(lambda c: case(c, "s2_accepted_dual_signed")["config"]["sensors"][0].update(
+            ct_ratio=100))),
+        ("legacy: flag dropped", corpus_mutant(lambda c: case(c, "legacy_document_at_s3").update(legacy=False))),
+        ("domain: corpus domain changed", corpus_mutant(lambda c: c.update(domain="ori.config_signature.v1"))),
+        ("verification_order: two stages swapped", corpus_mutant(lambda c: c.update(
+            verification_order=["form", "signature_set", "signature", "key_selection", "authority"]))),
+        ("second defect: a form case's signature broken", corpus_mutant(flip_sig("form_v1_schema", 0))),
+        ("second defect: a mixed case's ML-DSA broken", corpus_mutant(flip_sig("mixed_key_set_current_and_previous", 1))),
+        ("second defect: a form case with two defects", corpus_mutant(two_form_defects)),
+        ("second defect: the legacy signature broken", corpus_mutant(lambda c: case(c, "legacy_document_at_s3")[
+            "config_signature"].update(signature=case(c, "s2_accepted_dual_signed")["config_signature"]["signatures"][0]))),
+        ("duplicate case name", corpus_mutant(lambda c: c["cases"].append(copy.deepcopy(c["cases"][0])))),
+        # text mutants
+        ("text: a coverage bullet edited", text_mutant("v2", "a legacy document refused at S3",
+                                                       "a legacy document refused at S2")),
+        ("text: a coverage bullet added", text_mutant("v2", "- the largest accepted envelope, recorded with its size.",
+                                                      "- the largest accepted envelope, recorded with its size.\n- a revoked slot.")),
+        ("text: S3 required relaxed", text_mutant("v2", "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | 2 |",
+                                                  "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519` | 2 |")),
+        ("text: domain changed", text_mutant("v2", "| `ori.config_signature.v2`, one NUL byte",
+                                             "| `ori.config_signature.v3`, one NUL byte")),
+        ("text: recorded size changed", text_mutant("v2", "7,440 bytes as canonical JSON", "7,441 bytes as canonical JSON")),
+        ("text: mixed_key_set no longer first", text_mutant("orchestration", "`mixed_key_set`. This is decided first.",
+                                                            "`mixed_key_set`. This is decided second.")),
+        ("text: previous slot may author", text_mutant("orchestration",
+                                                       "| `provisioning_previous` | provisioning | verify-only |",
+                                                       "| `provisioning_previous` | provisioning | may author |")),
+        ("text: retained documents decided through authority", text_mutant(
+            "v2", "it is decided by steps 1 and\n2 alone", "it is decided by steps 1 and\n5 alone")),
+        ("text: the previous key set held by no anchor", text_mutant(
+            "v2", "`rogue` and `provisioning_retired` are held by no anchor",
+            "`rogue`, `provisioning_previous` and `provisioning_retired` are held by no anchor")),
+        ("text: accepted artifacts re-verified", text_mutant(
+            "orchestration", "not re-verified against their anchor", "re-verified against their anchor")),
+        ("text: a legacy document's marker", text_mutant(
+            "runtime_config", "A document without it is a **legacy document**",
+            "A document without it is **malformed**")),
+        ("text: Ed25519 signature length changed", text_mutant("suite", "| 32 bytes | 64 bytes |", "| 32 bytes | 65 bytes |")),
+    ]
+    survived = 0
+    for label, mutant in cases:
+        try:
+            found = mutant()
+        except (Failure, KeyError, StopIteration, ValueError, IndexError, TypeError) as error:
+            print(f"refused  {label}: raised {error!r}")
+            continue
+        new = [f for f in found if f not in known]
+        if new:
+            print(f"refused  {label}: {new[0]}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    if survived:
+        print(f"{NAME} --mutations: {survived} of {len(cases)} mutants survived")
+    else:
+        print(f"{NAME} --mutations: all {len(cases)} mutants refused")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    texts = contract_texts()
+    try:
+        model = contract_model(texts)
+    except (Failure, ValueError, AttributeError) as failure:
+        print(f"{NAME}: contracts: {failure}")
+        return 1
+    corpus_bytes = CORPUS.read_bytes()
+    findings = run(corpus_bytes, model)
+    corpus = json.loads(corpus_bytes)
+    for finding in findings:
+        print(f"{NAME}: {finding}")
+    if findings:
+        print(f"{NAME}: {len(findings)} finding(s) in {len(corpus['cases'])} cases")
+    else:
+        refused_n = sum(1 for c in corpus["cases"] if c["expected"]["result"] == "refused")
+        print(f"{NAME}: {len(corpus['cases'])} cases decided as the text decides them, "
+              f"{len(corpus['cases']) - refused_n} accepted and {refused_n} refused, each at its declared stage")
+    status = 1 if findings else 0
+    if argv == ["--mutations"]:
+        if findings:
+            print(f"{NAME} --mutations: the unmutated corpus has findings; a mutant counts as "
+                  f"refused only by a finding outside them")
+        if mutations(corpus_bytes, texts, findings):
+            status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
