@@ -18,8 +18,8 @@ whole contract.
 
 | Contract | File | Maturity | Adoption | Compatibility |
 | --- | --- | --- | --- | --- |
-| Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | none recorded | `amendable` |
-| Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | none recorded | `amendable` |
+| Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Capability grant | [capability-grant/v1.md](capability-grant/v1.md) | `draft` | none recorded | `amendable` |
 | Capability grant issuance | [capability-grant-issuance/v1.md](capability-grant-issuance/v1.md) | `draft` | none recorded | `amendable` |
 | CLI commands | [cli-commands/v1.md](cli-commands/v1.md) | `draft` | runtime `shipped` in v0.9.0-beta.1, `partial` at assessed implementation snapshot `eee40d3` (7 missing requirements); current `d2aba48` unassessed, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-08), audit `complete` |
@@ -70,6 +70,7 @@ whole contract.
 | LAN application API | [lan-app-api/v1.md](lan-app-api/v1.md) | `draft` | none recorded | `amendable` |
 | Offline Tier C tokens | [offline-tokens/v1.md](offline-tokens/v1.md) | `draft` | verifier (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Offline Tier C tokens | [offline-tokens/v2.md](offline-tokens/v2.md) | `draft` | verifier (runtime) `shipped` in v2.5.0-rc.12, claimed, `unassessed` | `frozen` (2026-09-26), audit `complete` |
+| Reasoning authority | [reasoning-authority/v1.md](reasoning-authority/v1.md) | `draft` | none recorded | `amendable` |
 | Runtime config surface | [runtime-config/v1.md](runtime-config/v1.md) | `draft` | consumer (runtime) `shipped` in v0.9.0-beta.2, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Runtime config surface (closed) | [runtime-config/v2.md](runtime-config/v2.md) | `draft` | none recorded | `amendable` |
 | Runtime configuration orchestration | [runtime-config-orchestration/v1.md](runtime-config-orchestration/v1.md) | `draft` | none recorded | `amendable` |
@@ -83,7 +84,7 @@ whole contract.
 | Runtime health socket RPC (next) | [runtime-health/v4.md](runtime-health/v4.md) | `draft` | producer (runtime) `implemented-unreleased`, `unassessed` | `amendable` |
 | Android runtime mobile payload | [runtime-mobile/v1.md](runtime-mobile/v1.md) | `draft` | producer (runtime) `shipped` in v2.0.0, `unassessed` | `frozen` (2026-07-10), audit `complete` |
 | Android runtime payload publication | [runtime-mobile/v2.md](runtime-mobile/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.10, claimed, `unassessed`, verifier (runtime) `shipped` in v2.5.0-rc.10, claimed, `unassessed` | `frozen` (2026-09-16), audit `complete` |
-| Runtime posture record | [runtime-posture/v1.md](runtime-posture/v1.md) | `draft` | none recorded | `amendable` |
+| Runtime posture record | [runtime-posture/v1.md](runtime-posture/v1.md) | `draft` | producer (runtime) `shipped` in v2.5.1, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `complete` |
 | Runtime release bundle/install | [runtime-release-bundle/v1.md](runtime-release-bundle/v1.md) | `draft` | producer (runtime) `shipped` in v2.3.0, `unassessed`, consumer (runtime) `shipped` in v2.3.0, `unassessed` | `frozen` (2026-08-13), audit `complete` |
 | Runtime release bundle/install (next) | [runtime-release-bundle/v2.md](runtime-release-bundle/v2.md) | `draft` | none recorded | `amendable` |
 | Runtime release bundle/install (signature suite) | [runtime-release-bundle/v3.md](runtime-release-bundle/v3.md) | `draft` | none recorded | `amendable` |
