@@ -1,0 +1,1089 @@
+#!/usr/bin/env python3
+"""Check the commissioned-safety-binding/v3 proof corpus against the contract.
+
+`proof-vectors-v3.json` is the corpus for the circuit-leg response rule of
+v3.md's *The proof is checked, not merely carried*. Every case in it is a case
+of `binding-vectors-v2.json`, named by `derived_from`, with only its proof
+changed. This script was written from the contract text and the two corpora;
+it shares no code with the generator, and holds the corpus to the contract
+rather than to the generator's output:
+
+- every case's `verifier_context` is its v2 case's, and its binding differs
+  from its v2 case's binding only in observations' `sensor_before` and
+  `sensor_after`, which are paired: both present or both absent;
+- the response rule is recomputed for every observation from the document.
+  A circuit-leg observation under `actuate_and_observe` or `pre_energisation`
+  must carry both readings, and their change must exceed the zone's
+  `noise_floor` in the direction the load-presence change implies. A
+  control-path observation is judged only where it carries both readings;
+- an accept case passes the rule everywhere and carries its v2 case's
+  `expected_state`; a `proof_contradiction` case fails it in exactly one
+  observation, is derived from a v2 accepted case, and changes nothing else
+  except supplying readings an observation lacked in v2; a `stale_proof` case
+  passes the rule everywhere, is derived from a v2 `stale_proof` case, and only
+  supplies missing readings. Every refusal is at `proof_consistency` with
+  `signature_valid: true`;
+- the corpus holds each item the proof-corpus section lists, and v2's corpus
+  agrees with what v3.md says of it: the three cases not carried each have a
+  circuit-leg `pre_energisation` observation with no readings, and every other
+  v2 accepted case passes the rule, and every other v2 refusal decided at or
+  after `proof_consistency` that is not `proof_contradiction` records both
+  readings on every circuit leg.
+
+The direction the load-presence change implies is computed only for
+`positive_is_load_draw`: the load leaving makes the reading fall, the load
+arriving makes it rise. The contract defines no other `direction` value's
+meaning, so this script refuses to judge any other value in the proof corpus.
+In v2's sweep it checks the readings' presence for such zones and counts them
+as unjudged.
+
+It pins the contract sentences it evaluates, by exact match after collapsing
+whitespace; a reworded sentence fails the check. A pin cannot detect a
+contradicting sentence elsewhere in the document, so read any edit near one.
+
+Run from the repository root:
+
+    python3 scripts/check-commissioned-binding-proof-vectors-v3 [--mutations]
+
+Standard library only. Exits non-zero on the first unmet requirement.
+`--mutations` also checks that each of a set of broken corpora and contract
+texts is refused, and exits non-zero if any survives.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import pathlib
+import re
+import sys
+from typing import Any, Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+V3 = ROOT / "commissioned-safety-binding" / "v3.md"
+CORPUS = ROOT / "commissioned-safety-binding" / "proof-vectors-v3.json"
+V2_CORPUS = ROOT / "commissioned-safety-binding" / "binding-vectors-v2.json"
+
+CIRCUIT_METHODS = ("actuate_and_observe", "pre_energisation")
+CONTROL_METHODS = ("commanded_and_observed",)
+UNDEMONSTRATED = "undemonstrated"
+READINGS = ("sensor_before", "sensor_after")
+
+ACCEPT_KEYS = {"name", "note", "derived_from", "binding", "expected_state", "verifier_context"}
+REJECT_KEYS = {
+    "name",
+    "note",
+    "derived_from",
+    "binding",
+    "verifier_context",
+    "reason",
+    "stage",
+    "signature_valid",
+}
+TOP_KEYS = {"contract", "version", "comment", "acceptance_order", "cases", "reject_cases"}
+
+# The sentences this checker evaluates, as v3.md states them.
+PINS = (
+    # The new circuit-leg rule.
+    "- For every circuit-leg observation under `actuate_and_observe` or "
+    "`pre_energisation`, `sensor_before` and `sensor_after` MUST both be present "
+    "and record the bound sensor's readings associated with that observation. "
+    "Their change MUST exceed the declared `noise_floor` in the direction implied "
+    "by the independently determined load-presence change; otherwise the consumer "
+    "refuses with `proof_contradiction`. This requirement does not make sensor "
+    "readings the classifier of load presence and does not apply to control-path "
+    "observations. A change the sensor cannot resolve is not a measurement, "
+    "whatever the instrument reports. Under `pre_energisation` the readings are "
+    "those of the controlled test load.",
+    # The control-path rule, v2's conditional rule.
+    "- In a control-path observation, where both `sensor_before` and "
+    "`sensor_after` are recorded, their change MUST exceed `noise_floor` in the "
+    "same direction, or the consumer refuses with `proof_contradiction`.",
+    "- The direction a load-presence change implies is defined for "
+    "`positive_is_load_draw` alone: a load leaving lowers the reading, and a load "
+    "arriving raises it.",
+    "For a sensor of any other `direction`, the two rules above judge only that "
+    "the size of the change exceeds `noise_floor`, never its sign.",
+    # The load-presence classifier the direction is taken from.
+    "- `load_present_before` and `load_present_after` MUST be `true, false` for "
+    "`open_protected_circuit` and `false, true` for `close_protected_circuit`.",
+    "`noise_floor` is a required sensor field, in the sensor's own unit, and MUST be "
+    "greater than zero.",
+    # The grammar: paired, and both absent well formed.
+    "`sensor_before` and `sensor_after` are paired: one without the other cannot "
+    "show a change, and admitting it would let a proof skip the noise-floor rule "
+    "by omitting a field. Both absent is well formed, since a control-path "
+    "observation need not carry them. A circuit-leg observation that carries "
+    "neither is refused at `proof_consistency`, as `proof_contradiction`.",
+    "| `sensor_before`, `sensor_after` | number | present together or not at all |",
+    # Error semantics.
+    "| `proof_contradiction` | proof_consistency | Observations disagree with the "
+    "mapping they claim to establish, or a circuit-leg observation records no "
+    "sensor response above `noise_floor` in the direction of the load-presence "
+    "change |",
+    # v2's corpus: the three cases not carried, and the claim about the rest.
+    "**Three of its cases are not carried.** Each has a circuit-leg observation "
+    "under `pre_energisation` that records no sensor reading, which this version "
+    "refuses as `proof_contradiction`: - `pre_energisation_proof_accepted`, which "
+    "v2 accepts, is refused here; - "
+    "`control_leg_carried_behind_a_fresh_pre_energisation_leg` and "
+    "`pre_energisation_leg_carried_without_fresh_proof`, which v2 refuses as "
+    "`stale_proof`, carry two defects here at one stage, so neither proves which "
+    "rule refused it.",
+    "Every other case of v2's corpus keeps its verdict here: each circuit-leg "
+    "observation of an accepted case records both readings, and each other case "
+    "without them is refused at an earlier stage, or by `proof_contradiction` for "
+    "another defect as well.",
+    # The proof corpus section.
+    "It is driven like v2's corpus, through the stages after `authority`, from the "
+    "parsed document, so its documents are unsigned and every reject case is "
+    "refused after the signature. Its bindings are v2 corpus bindings with only "
+    "their proofs changed, but for one: readings are added to observations that "
+    "recorded none in v2, and a case besides removes or alters one observation's "
+    "readings, or leaves one observation without them.",
+    "`other_direction_judged_by_size_accepted` alone changes something else, its "
+    "sensor's `direction`, and nothing more.",
+    "- the three v2 cases not carried, restated with readings that exceed the "
+    "noise floor, under their v2 verdicts: accepted, `stale_proof` and "
+    "`stale_proof`;",
+    "- an `actuate_and_observe` circuit leg, and a `pre_energisation` one, each "
+    "with one observation that records neither reading, refused as "
+    "`proof_contradiction`;",
+    "- a circuit-leg change exactly equal to `noise_floor`, and one above it in the "
+    "direction opposite to the load-presence change, each refused as "
+    "`proof_contradiction`;",
+    "- a control-path observation that records neither reading, behind a circuit "
+    "leg that records both, accepted;",
+    "- a circuit leg on a sensor whose `direction` is `negative_is_load_draw`, with "
+    "readings that fall as the load leaves and rise as it returns, by more than the "
+    "floor, accepted, since only the size of its change is judged.",
+    "Each reject case has exactly one defect.",
+)
+
+# The three v2 cases v3.md names as not carried, with the v2 verdict it states
+# for each. The pin above holds the text to these names and verdicts.
+NOT_CARRIED = {
+    "pre_energisation_proof_accepted": None,
+    "control_leg_carried_behind_a_fresh_pre_energisation_leg": "stale_proof",
+    "pre_energisation_leg_carried_without_fresh_proof": "stale_proof",
+}
+
+
+class Failure(Exception):
+    pass
+
+
+# --- contract model -----------------------------------------------------------
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    rest = text[start + len(heading) :]
+    level = len(heading) - len(heading.lstrip("#"))
+    end = re.search(r"\n#{1,%d} " % level, rest)
+    return rest if end is None else rest[: end.start()]
+
+
+def contract_model(text: str) -> dict:
+    flat = _flat(text)
+    for pin in PINS:
+        if pin not in flat:
+            raise Failure(
+                f"v3.md no longer says, verbatim: {pin!r}. This checker evaluates "
+                "that rule with its own predicate; read the edit and update both."
+            )
+    try:
+        order = _section(text, "### Verification Order")
+    except ValueError:
+        raise Failure("v3.md has no Verification Order section") from None
+    rows = []
+    for m in re.finditer(r"^\| (\d+) \| `([a-z_]+)` \|([^\n]*)\|\s*$", order, re.M):
+        n = int(m.group(1))
+        if n == 1 and rows:
+            break  # the firmware profile's table follows the binding's
+        if n != len(rows) + 1:
+            raise Failure(f"binding verification-order row {n} is out of sequence")
+        rows.append((m.group(2), re.findall(r"`([a-z_]+)`", m.group(3))))
+    stages = [s for s, _ in rows]
+    if "authority" not in stages or "proof_consistency" not in stages:
+        raise Failure("v3.md's binding verification order lacks authority or proof_consistency")
+    reasons = dict(rows)
+    for reason in ("proof_contradiction", "stale_proof"):
+        if reason not in reasons["proof_consistency"]:
+            raise Failure(f"v3.md no longer decides {reason} at proof_consistency")
+    return {"stages": stages, "after_authority": stages[stages.index("authority") + 1 :]}
+
+
+# --- the response rule --------------------------------------------------------
+
+
+def _number(v: object) -> bool:
+    return isinstance(v, float) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def readings(obs: dict) -> str:
+    present = [k in obs for k in READINGS]
+    if all(present):
+        return "both"
+    if not any(present):
+        return "neither"
+    return "unpaired"
+
+
+def judge(
+    obs: object, sensor: dict, leg: str, where: str, *, judge_direction: bool = True
+) -> str | None:
+    """Return None when the observation satisfies the response rule, else its defect.
+
+    Defects: `missing` (a circuit-leg observation with neither reading),
+    `at_floor` (the change in the load's direction equals the floor exactly),
+    `unresolved` (any other change within the floor), `against` (a change above
+    the floor opposite to the load-presence change). Grammar faults, a load
+    flag pair that is not a change, and an unknown direction raise Failure.
+    """
+    if not isinstance(obs, dict):
+        raise Failure(f"{where}: an observation is not an object")
+    form = readings(obs)
+    if form == "unpaired":
+        raise Failure(
+            f"{where}: carries one of sensor_before/sensor_after without the "
+            "other, which is malformed at parses, not this corpus's stage"
+        )
+    if form == "neither":
+        return "missing" if leg == "circuit" else None
+    before, after = obs["sensor_before"], obs["sensor_after"]
+    if not (_number(before) and _number(after)):
+        raise Failure(f"{where}: a reading is not a finite JSON number with a fractional part")
+    floor = sensor.get("noise_floor")
+    if not _number(floor) or floor <= 0:
+        raise Failure(f"{where}: noise_floor is not a number greater than zero")
+    flags = (obs.get("load_present_before"), obs.get("load_present_after"))
+    if flags == (True, False):
+        arriving = False
+    elif flags == (False, True):
+        arriving = True
+    else:
+        raise Failure(
+            f"{where}: load_present_before/after {flags} is not a load-presence "
+            "change, so no direction is implied"
+        )
+    if sensor.get("direction") != "positive_is_load_draw":
+        # v3.md: for any other direction only the size of the change is judged.
+        size = abs(after - before)
+        if size > floor:
+            return None
+        return "at_floor" if size == floor else "unresolved"
+    toward = (after - before) if arriving else (before - after)
+    if toward > floor:
+        return None
+    if -toward > floor:
+        return "against"
+    if toward == floor:
+        return "at_floor"
+    return "unresolved"
+
+
+def observations(binding: object, where: str):
+    """Yield (zone index, leg, method, observation index, observation, sensor)."""
+    if not isinstance(binding, dict) or not isinstance(binding.get("zones"), list):
+        raise Failure(f"{where}: binding has no zones list")
+    for zi, zone in enumerate(binding["zones"]):
+        if (
+            not isinstance(zone, dict)
+            or not isinstance(zone.get("proof"), dict)
+            or not isinstance(zone.get("sensor"), dict)
+        ):
+            raise Failure(f"{where}: zone {zi} has no proof or sensor object")
+        proof, sensor = zone["proof"], zone["sensor"]
+        legs = [("circuit", proof, CIRCUIT_METHODS)]
+        if "control_path" in proof:
+            if not isinstance(proof["control_path"], dict):
+                raise Failure(f"{where}: zone {zi} control_path is not an object")
+            legs.append(("control", proof["control_path"], CONTROL_METHODS))
+        for leg, record, methods in legs:
+            method = record.get("method")
+            obs = record.get("observations")
+            if method == UNDEMONSTRATED:
+                if obs not in (None, []):
+                    raise Failure(
+                        f"{where}: zone {zi} {leg} leg is undemonstrated with observations"
+                    )
+                continue
+            if method not in methods:
+                raise Failure(
+                    f"{where}: zone {zi} {leg} leg method {method!r} is not one this checker knows"
+                )
+            if not isinstance(obs, list) or not obs:
+                raise Failure(f"{where}: zone {zi} {leg} leg has no observations")
+            for oi, o in enumerate(obs):
+                yield zi, leg, method, oi, o, sensor
+
+
+def defects(binding: object, where: str, *, judge_direction: bool = True) -> list[tuple]:
+    out = []
+    for zi, leg, method, oi, obs, sensor in observations(binding, where):
+        d = judge(
+            obs,
+            sensor,
+            leg,
+            f"{where} zone {zi} {leg} observation {oi}",
+            judge_direction=judge_direction,
+        )
+        if d is not None:
+            out.append((zi, leg, method, oi, d))
+    return out
+
+
+OTHER_DIRECTION = "other_direction_judged_by_size_accepted"
+
+
+# --- derivation ---------------------------------------------------------------
+
+
+def _strip(binding: Any) -> Any:
+    b = copy.deepcopy(binding)
+    for _zi, _leg, _m, _oi, obs, _s in observations(b, "strip"):
+        for k in READINGS:
+            obs.pop(k, None)
+    return b
+
+
+def _typed(v: Any) -> Any:
+    return json.dumps(v, sort_keys=True)
+
+
+def changes(source: dict, case: dict, where: str) -> dict[tuple, str]:
+    """Map (zone, leg, observation) to how its readings changed from v2.
+
+    `supplied`: v2 had neither reading, the case both. `removed`: the reverse.
+    `altered`: both present in each, with a different value. Anything outside
+    the readings that differs is a failure.
+    """
+    if _typed(_strip(source)) != _typed(_strip(case)):
+        raise Failure(
+            f"{where}: binding differs from its v2 case outside observations' "
+            "sensor_before/sensor_after"
+        )
+    src = {(zi, leg, oi): o for zi, leg, _m, oi, o, _s in observations(source, where)}
+    out = {}
+    for zi, leg, _m, oi, o, _s in observations(case, where):
+        a, b = src[(zi, leg, oi)], o
+        fa, fb = readings(a), readings(b)
+        if "unpaired" in (fa, fb):
+            raise Failure(f"{where}: zone {zi} {leg} observation {oi} has unpaired readings")
+        if fa == fb == "neither":
+            continue
+        if fa == "neither":
+            out[(zi, leg, oi)] = "supplied"
+        elif fb == "neither":
+            out[(zi, leg, oi)] = "removed"
+        elif any(_typed(a[k]) != _typed(b[k]) for k in READINGS):
+            out[(zi, leg, oi)] = "altered"
+    return out
+
+
+# --- the corpus ---------------------------------------------------------------
+
+
+def check(corpus: dict, v2: dict, model: dict) -> dict:
+    if not isinstance(corpus, dict) or set(corpus) != TOP_KEYS:
+        raise Failure(f"top-level keys are not exactly {sorted(TOP_KEYS)}")
+    if corpus["contract"] != "commissioned-safety-binding/v3" or corpus["version"] != "v3":
+        raise Failure("contract/version is not commissioned-safety-binding/v3")
+    if corpus["acceptance_order"] != model["after_authority"]:
+        raise Failure(
+            f"acceptance_order {corpus['acceptance_order']} is not v3's stages after "
+            f"authority {model['after_authority']}"
+        )
+    v2_accept = {c["name"]: c for c in v2["cases"]}
+    v2_reject = {c["name"]: c for c in v2["reject_cases"]}
+    if set(v2_accept) & set(v2_reject):
+        raise Failure("binding-vectors-v2.json repeats a case name")
+    v2_all = {**v2_accept, **v2_reject}
+
+    names: set[str] = set()
+    covered: dict[str, list[str]] = {}
+
+    def cover(item: str, name: str) -> None:
+        covered.setdefault(item, []).append(name)
+
+    for coll, accepted in (("cases", True), ("reject_cases", False)):
+        if not isinstance(corpus[coll], list):
+            raise Failure(f"{coll} is not a list")
+        for case in corpus[coll]:
+            keys = ACCEPT_KEYS if accepted else REJECT_KEYS
+            if not isinstance(case, dict) or set(case) != keys:
+                raise Failure(f"a {coll} entry's keys are not exactly {sorted(keys)}")
+            name = case["name"]
+            if not isinstance(name, str) or not name or name in names:
+                raise Failure(f"case name {name!r} is empty or repeated")
+            names.add(name)
+            where = f"{coll}/{name}"
+            src = v2_all.get(case["derived_from"])
+            if src is None:
+                raise Failure(
+                    f"{where}: derived_from {case['derived_from']!r} is not a v2 binding case"
+                )
+            if _typed(case["verifier_context"]) != _typed(src["verifier_context"]):
+                raise Failure(f"{where}: verifier_context differs from its v2 case's")
+            compared = case["binding"]
+            if name == OTHER_DIRECTION:
+                compared = copy.deepcopy(case["binding"])
+                moved = [
+                    zi
+                    for zi, (a, b) in enumerate(
+                        zip(src["binding"]["zones"], compared["zones"], strict=True)
+                    )
+                    if a["sensor"].get("direction") != b["sensor"].get("direction")
+                ]
+                if len(moved) != 1 or not accepted:
+                    raise Failure(f"{where}: must be accepted and change exactly one zone's direction")
+                zone = compared["zones"][moved[0]]
+                if src["binding"]["zones"][moved[0]]["sensor"]["direction"] != (
+                    "positive_is_load_draw"
+                ) or zone["sensor"]["direction"] == "positive_is_load_draw":
+                    raise Failure(f"{where}: must move a positive_is_load_draw sensor elsewhere")
+                zone["sensor"]["direction"] = "positive_is_load_draw"
+                cover("other_direction_accepted", name)
+            delta = changes(src["binding"], compared, where)
+            if not delta and name != OTHER_DIRECTION:
+                raise Failure(f"{where}: binding is its v2 case's unchanged, so proves nothing new")
+            found = defects(case["binding"], where)
+            if case["derived_from"] in NOT_CARRIED:
+                cover("restated:" + case["derived_from"], name)
+
+            if accepted:
+                if src["name"] not in v2_accept:
+                    raise Failure(f"{where}: accepted, but its v2 case is a refusal")
+                if case["expected_state"] != src["expected_state"]:
+                    raise Failure(
+                        f"{where}: expected_state {case['expected_state']!r} is not its "
+                        f"v2 case's {src['expected_state']!r}"
+                    )
+                if found:
+                    raise Failure(f"{where}: accepted, but the response rule refuses {found}")
+                for (zi, leg, _oi), how in delta.items():
+                    if how == "removed" and leg != "control":
+                        raise Failure(f"{where}: removes a circuit-leg reading")
+                    if how == "removed" and leg == "control":
+                        circuit = [
+                            o
+                            for z, lg, _m, _i, o, _s in observations(case["binding"], where)
+                            if z == zi and lg == "circuit"
+                        ]
+                        if all(readings(o) == "both" for o in circuit):
+                            cover("control_neither_accepted", name)
+                continue
+
+            if case["stage"] != "proof_consistency":
+                raise Failure(f"{where}: stage {case['stage']!r} is not proof_consistency")
+            if case["signature_valid"] is not True:
+                raise Failure(f"{where}: signature_valid is not true")
+            reason = case["reason"]
+            if reason == "proof_contradiction":
+                if src["name"] not in v2_accept:
+                    raise Failure(
+                        f"{where}: its v2 case is not accepted, so it carries the v2 "
+                        "case's defect besides its own"
+                    )
+                if len(found) != 1:
+                    raise Failure(
+                        f"{where}: refused as proof_contradiction, but the response rule "
+                        f"finds {len(found)} defects {found}, not exactly one"
+                    )
+                zi, leg, method, oi, d = found[0]
+                for key, how in delta.items():
+                    if key != (zi, leg, oi) and how != "supplied":
+                        raise Failure(
+                            f"{where}: changes observation {key} ({how}) besides its "
+                            "defect; only supplying readings v2 lacked is allowed"
+                        )
+                if d == "missing":
+                    cover(f"missing:{method}", name)
+                elif d == "at_floor":
+                    cover("at_floor", name)
+                elif d == "against":
+                    cover("against", name)
+            elif reason == "stale_proof":
+                if src.get("reason") != "stale_proof" or src.get("stage") != "proof_consistency":
+                    raise Failure(
+                        f"{where}: stale_proof, but its v2 case is not a stale_proof "
+                        "refusal at proof_consistency"
+                    )
+                if found:
+                    raise Failure(
+                        f"{where}: stale_proof, but the response rule also refuses "
+                        f"{found}: two defects at one stage"
+                    )
+                if any(how != "supplied" for how in delta.values()):
+                    raise Failure(
+                        f"{where}: changes readings v2 recorded; only supplying "
+                        "missing readings is allowed"
+                    )
+            else:
+                raise Failure(f"{where}: reason {reason!r} is not one this corpus proves")
+
+    # The three not carried, restated under their v2 verdicts.
+    for v2name, verdict in NOT_CARRIED.items():
+        restated = covered.get("restated:" + v2name, [])
+        mine = [
+            c
+            for c in corpus["cases"] + corpus["reject_cases"]
+            if c["derived_from"] == v2name
+            and c["name"] in restated
+            and (
+                (verdict is None and c in corpus["cases"])
+                or (verdict is not None and c.get("reason") == verdict)
+            )
+        ]
+        if not mine:
+            raise Failure(f"no case restates {v2name} under its v2 verdict {verdict or 'accepted'}")
+    for item, label in (
+        ("missing:actuate_and_observe", "an actuate_and_observe observation with neither reading"),
+        ("missing:pre_energisation", "a pre_energisation observation with neither reading"),
+        ("at_floor", "a circuit-leg change exactly equal to noise_floor"),
+        ("against", "a circuit-leg change above the floor against the load change"),
+        ("control_neither_accepted", "an accepted control-path observation with neither reading"),
+        ("other_direction_accepted", "an accepted circuit leg on another direction"),
+    ):
+        if not covered.get(item):
+            raise Failure(f"the corpus does not hold {label}")
+
+    sweep = check_v2(v2, model)
+    return {"cases": len(corpus["cases"]), "rejects": len(corpus["reject_cases"]), **sweep}
+
+
+def check_v2(v2: dict, model: dict) -> dict:
+    """Hold v2's corpus to what v3.md says of it."""
+    accept = {c["name"]: c for c in v2["cases"]}
+    reject = {c["name"]: c for c in v2["reject_cases"]}
+    for name, verdict in NOT_CARRIED.items():
+        case = accept.get(name) if verdict is None else reject.get(name)
+        if case is None or (
+            verdict is not None
+            and (case.get("reason"), case.get("stage")) != (verdict, "proof_consistency")
+        ):
+            raise Failure(f"v2: {name} is not a v2 case with the verdict v3.md states")
+        if not any(
+            leg == "circuit" and m == "pre_energisation" and readings(o) == "neither"
+            for _z, leg, m, _i, o, _s in observations(case["binding"], f"v2/{name}")
+        ):
+            raise Failure(
+                f"v2: {name} has no circuit-leg pre_energisation observation without "
+                "readings, so v3.md's reason for not carrying it is false"
+            )
+    for name, case in accept.items():
+        if name in NOT_CARRIED:
+            continue
+        found = defects(case["binding"], f"v2/cases/{name}")
+        if found:
+            raise Failure(
+                f"v2: accepted case {name} fails v3's response rule {found}, but v3.md "
+                "says every other case keeps its verdict"
+            )
+    order = v2["acceptance_order"]
+    if (
+        "authority" not in order
+        or order[order.index("authority") + 1 :] != model["after_authority"]
+    ):
+        raise Failure(
+            "v2's stages after authority are not v3's, so its verdicts there do not carry"
+        )
+    at = order.index("proof_consistency")
+    unjudged = 0
+    for name, case in reject.items():
+        if name in NOT_CARRIED:
+            continue
+        stage = case.get("stage")
+        if stage not in order:
+            raise Failure(f"v2: reject case {name} names no binding stage")
+        if order.index(stage) < at or case.get("reason") == "proof_contradiction":
+            continue
+        where = f"v2/reject_cases/{name}"
+        found = defects(case["binding"], where, judge_direction=False)
+        if found:
+            raise Failure(
+                f"v2: {name} ({case['reason']} at {stage}) fails v3's response rule "
+                f"{found}, so v3 would refuse it earlier or with two defects"
+            )
+        unjudged += sum(
+            1
+            for *_x, s in observations(case["binding"], where)
+            if s.get("direction") != "positive_is_load_draw" and readings(_x[4]) == "both"
+        )  # judged by size alone, never by sign
+    for coll in ("envelope_reject_cases", "raw_reject_cases"):
+        for case in v2[coll]:
+            if case.get("stage") not in order or order.index(case["stage"]) >= at:
+                raise Failure(
+                    f"v2: {coll}/{case.get('name')} is not decided before proof_consistency"
+                )
+    return {"v2_unjudged": unjudged}
+
+
+def run(corpus: dict, v2: dict, text: str) -> dict:
+    return check(corpus, v2, contract_model(text))
+
+
+# --- mutations ----------------------------------------------------------------
+
+
+def mutations(corpus: dict, v2: dict, text: str) -> int:
+    def find(c: dict, name: str) -> dict:
+        return next(x for x in c["cases"] + c["reject_cases"] if x["name"] == name)
+
+    def circuit(c: dict, name: str, zi: int = 0, oi: int = 0) -> dict:
+        return find(c, name)["binding"]["zones"][zi]["proof"]["observations"][oi]
+
+    def control(c: dict, name: str, zi: int = 0, oi: int = 0) -> dict:
+        return find(c, name)["binding"]["zones"][zi]["proof"]["control_path"]["observations"][oi]
+
+    def corpus_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            m = copy.deepcopy(corpus)
+            edit(m)
+            run(m, v2, text)
+
+        return go
+
+    def v2_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        # Judged by the v2 sweep alone, so the corpus's derivation checks do
+        # not refuse it first.
+        def go() -> None:
+            m = copy.deepcopy(v2)
+            edit(m)
+            check_v2(m, contract_model(text))
+
+        return go
+
+    def both_mutant(name: str, edit: Callable[[dict], None]) -> Callable[[], None]:
+        # The same edit to a v2 case and every case derived from it, so
+        # derivation still holds.
+        def go() -> None:
+            c, m = copy.deepcopy(corpus), copy.deepcopy(v2)
+            source = find(c, name)["derived_from"]
+            for case in c["cases"] + c["reject_cases"]:
+                if case["derived_from"] == source:
+                    edit(case["binding"])
+            edit(next(x for x in m["cases"] + m["reject_cases"] if x["name"] == source)["binding"])
+            run(c, m, text)
+
+        return go
+
+    def text_mutant(old: str, new: str) -> Callable[[], None]:
+        def go() -> None:
+            pattern = r"\s+".join(re.escape(w) for w in old.split(" "))
+            if re.search(pattern, text) is None:
+                raise AssertionError(f"mutant target missing from v3.md: {old!r}")
+            run(corpus, v2, re.sub(pattern, lambda _m: new, text, count=1))
+
+        return go
+
+    def drop(name: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            for coll in ("cases", "reject_cases"):
+                c[coll] = [x for x in c[coll] if x["name"] != name]
+
+        return go
+
+    def setf(name: str, /, **fields: object) -> Callable[[dict], None]:
+        return lambda c: find(c, name).update(fields)
+
+    def pop(get: Callable[[dict], dict], *keys: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            o = get(c)
+            for k in keys:
+                o.pop(k)
+
+        return go
+
+    def put(get: Callable[[dict], dict], **fields: object) -> Callable[[dict], None]:
+        return lambda c: get(c).update(fields)
+
+    def move_to_cases(name: str, state: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            x = find(c, name)
+            c["reject_cases"].remove(x)
+            for k in ("reason", "stage", "signature_valid"):
+                x.pop(k)
+            x["expected_state"] = state
+            c["cases"].append(x)
+
+        return go
+
+    def move_to_rejects(name: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            x = find(c, name)
+            c["cases"].remove(x)
+            x.pop("expected_state")
+            x.update(reason="proof_contradiction", stage="proof_consistency", signature_valid=True)
+            c["reject_cases"].append(x)
+
+        return go
+
+    def two_defects(c: dict) -> None:
+        find(c, "circuit_change_equal_to_noise_floor")["binding"]["zones"][0]["proof"][
+            "observations"
+        ][1].update(sensor_before=6.4, sensor_after=0.02)
+
+    ACC = "pre_energisation_with_readings_accepted"
+    CTL = "control_path_observation_without_readings_accepted"
+    STALE = "control_leg_carried_behind_a_fresh_pre_energisation_leg_with_readings"
+    AAO = "actuate_and_observe_observation_without_readings"
+    PRE = "pre_energisation_observation_without_readings"
+    EQ = "circuit_change_equal_to_noise_floor"
+    AG = "circuit_change_against_the_load_change"
+
+    def strip_readings(o: dict) -> None:
+        for k in READINGS:
+            o.pop(k)
+
+    def v2_accept(name: str) -> Callable[[dict], dict]:
+        return lambda c: next(x for x in c["cases"] if x["name"] == name)
+
+    # A v2 accepted case no proof-corpus case derives from, with a circuit leg.
+    sources = {x["derived_from"] for x in corpus["cases"] + corpus["reject_cases"]}
+    UNUSED = next(
+        x["name"]
+        for x in v2["cases"]
+        if x["name"] not in sources
+        and x["name"] not in NOT_CARRIED
+        and x["binding"]["zones"][0]["proof"].get("method") in CIRCUIT_METHODS
+    )
+
+    OD = "other_direction_judged_by_size_accepted"
+
+    def od_zone(c: dict) -> dict:
+        return find(c, OD)["binding"]["zones"][0]
+
+    cases: list[tuple[str, Callable[[], None]]] = [
+        # The other-direction case.
+        (
+            "other-direction case keeps positive_is_load_draw",
+            corpus_mutant(lambda c: od_zone(c)["sensor"].update(direction="positive_is_load_draw")),
+        ),
+        (
+            "other-direction case's change within the floor",
+            corpus_mutant(
+                lambda c: od_zone(c)["proof"]["observations"][0].update(
+                    sensor_before=0.06, sensor_after=0.02
+                )
+            ),
+        ),
+        (
+            "other-direction case also edits a non-direction sensor field",
+            corpus_mutant(lambda c: od_zone(c)["sensor"].update(unit="volt")),
+        ),
+        ("other-direction case dropped", corpus_mutant(drop(OD))),
+        # Readings.
+        (
+            "drop one reading on an accept case",
+            corpus_mutant(pop(lambda c: circuit(c, ACC), "sensor_after")),
+        ),
+        (
+            "drop both readings on an accept case's circuit leg",
+            corpus_mutant(pop(lambda c: circuit(c, ACC, 1, 1), "sensor_before", "sensor_after")),
+        ),
+        (
+            "drop one reading on a stale_proof case",
+            corpus_mutant(pop(lambda c: circuit(c, STALE), "sensor_before")),
+        ),
+        (
+            "drop both readings on a stale_proof case (two defects)",
+            corpus_mutant(pop(lambda c: circuit(c, STALE), "sensor_before", "sensor_after")),
+        ),
+        (
+            "accept change exactly at floor",
+            corpus_mutant(put(lambda c: circuit(c, ACC), sensor_before=0.07, sensor_after=0.02)),
+        ),
+        (
+            "accept change within floor",
+            corpus_mutant(put(lambda c: circuit(c, ACC), sensor_before=0.06, sensor_after=0.02)),
+        ),
+        (
+            "accept reading against load change",
+            corpus_mutant(
+                put(lambda c: circuit(c, ACC, 0, 1), sensor_before=6.4, sensor_after=0.02)
+            ),
+        ),
+        (
+            "control-path reading against load change",
+            corpus_mutant(put(lambda c: control(c, AAO), sensor_before=0.02, sensor_after=6.4)),
+        ),
+        (
+            "control-path one reading",
+            corpus_mutant(put(lambda c: control(c, CTL), sensor_before=6.4)),
+        ),
+        (
+            "equal-floor case now exceeds floor",
+            corpus_mutant(put(lambda c: circuit(c, EQ), sensor_before=0.08)),
+        ),
+        (
+            "against case now in the load direction",
+            corpus_mutant(put(lambda c: circuit(c, AG), sensor_before=6.5, sensor_after=0.02)),
+        ),
+        (
+            "missing-reading case given readings",
+            corpus_mutant(put(lambda c: circuit(c, AAO), sensor_before=6.5, sensor_after=0.02)),
+        ),
+        ("reading as integer", corpus_mutant(put(lambda c: circuit(c, ACC), sensor_after=0))),
+        ("reading as boolean", corpus_mutant(put(lambda c: circuit(c, ACC), sensor_after=False))),
+        ("a second defect in a proof_contradiction case", corpus_mutant(two_defects)),
+        (
+            "a supplied-reading value altered besides the defect",
+            corpus_mutant(put(lambda c: circuit(c, EQ, 0, 1), sensor_after=6.5)),
+        ),
+        (
+            "noise floor lowered (a sensor member, outside the proof)",
+            corpus_mutant(
+                lambda c: find(c, EQ)["binding"]["zones"][0]["sensor"].update(noise_floor=0.04)
+            ),
+        ),
+        (
+            "another direction, in the case and its v2 case: its sign is not judged, so "
+            "the wrong-direction case loses its defect",
+            both_mutant(
+                AG, lambda b: b["zones"][0]["sensor"].update(direction="negative_is_load_draw")
+            ),
+        ),
+        (
+            "noise floor lowered in the case and its v2 case so the equal case passes",
+            both_mutant(EQ, lambda b: b["zones"][0]["sensor"].update(noise_floor=0.04)),
+        ),
+        (
+            "noise floor zero in the case and its v2 case",
+            both_mutant(AG, lambda b: b["zones"][0]["sensor"].update(noise_floor=0.0)),
+        ),
+        (
+            "load flags not a change, in the case and its v2 case",
+            both_mutant(
+                AG,
+                lambda b: b["zones"][0]["proof"]["observations"][0].update(load_present_after=True),
+            ),
+        ),
+        # Verdicts.
+        ("flip reason to stale_proof", corpus_mutant(setf(AAO, reason="stale_proof"))),
+        (
+            "flip reason to proof_contradiction on stale case",
+            corpus_mutant(setf(STALE, reason="proof_contradiction")),
+        ),
+        ("unknown reason", corpus_mutant(setf(EQ, reason="out_of_bounds"))),
+        ("wrong stage", corpus_mutant(setf(EQ, stage="bounds"))),
+        ("signature_valid false", corpus_mutant(setf(AG, signature_valid=False))),
+        ("signature_valid as 1", corpus_mutant(setf(AG, signature_valid=1))),
+        ("reject case moved to accepted", corpus_mutant(move_to_cases(AG, "in_force"))),
+        ("accept case moved to rejects", corpus_mutant(move_to_rejects(CTL))),
+        ("accept expected_state changed", corpus_mutant(setf(ACC, expected_state="in_force"))),
+        # Derivation.
+        (
+            "non-proof member edited",
+            corpus_mutant(lambda c: find(c, ACC)["binding"].update(binding_seq=7)),
+        ),
+        (
+            "proof member besides readings edited",
+            corpus_mutant(put(lambda c: circuit(c, EQ), instrument="lamp")),
+        ),
+        (
+            "verifier_context changed",
+            corpus_mutant(
+                lambda c: find(c, AG)["verifier_context"].update(deployment_posture="development")
+            ),
+        ),
+        ("derived_from unknown", corpus_mutant(setf(AG, derived_from="no_such_case"))),
+        (
+            "derived_from a v2 refusal",
+            corpus_mutant(
+                setf(AG, derived_from="pre_energisation_leg_carried_without_fresh_proof")
+            ),
+        ),
+        (
+            "stale_proof derived from a v2 accept",
+            corpus_mutant(setf(STALE, derived_from="pre_energisation_proof_accepted")),
+        ),
+        (
+            "case identical to its v2 case",
+            corpus_mutant(
+                lambda c: find(c, AG).update(
+                    binding=copy.deepcopy(
+                        next(
+                            x
+                            for x in v2["cases"]
+                            if x["name"] == "local_gpio_control_path_proven_is_in_force"
+                        )["binding"]
+                    )
+                )
+            ),
+        ),
+        ("duplicate case name", corpus_mutant(setf(AG, name=EQ))),
+        ("extra case key", corpus_mutant(setf(AG, expected_state="provisional"))),
+        ("acceptance_order edited", corpus_mutant(lambda c: c["acceptance_order"].pop())),
+        (
+            "contract name edited",
+            corpus_mutant(lambda c: c.update(contract="commissioned-safety-binding/v2")),
+        ),
+        # Coverage.
+        ("drop restated accepted case", corpus_mutant(drop(ACC))),
+        ("drop a restated stale_proof case", corpus_mutant(drop(STALE))),
+        ("drop actuate_and_observe missing case", corpus_mutant(drop(AAO))),
+        ("drop pre_energisation missing case", corpus_mutant(drop(PRE))),
+        ("drop equal-floor case", corpus_mutant(drop(EQ))),
+        ("drop against case", corpus_mutant(drop(AG))),
+        ("drop control-path accepted case", corpus_mutant(drop(CTL))),
+        # v2's corpus as v3.md describes it.
+        (
+            "v2 accept case loses a circuit leg's readings",
+            v2_mutant(
+                lambda c: strip_readings(
+                    v2_accept(UNUSED)(c)["binding"]["zones"][0]["proof"]["observations"][0]
+                )
+            ),
+        ),
+        (
+            "v2 accept case reading within the floor",
+            v2_mutant(
+                lambda c: v2_accept(UNUSED)(c)["binding"]["zones"][0]["proof"]["observations"][
+                    0
+                ].update(sensor_before=0.06)
+            ),
+        ),
+        (
+            "v2 not-carried case named but absent",
+            v2_mutant(lambda c: c["cases"].remove(v2_accept("pre_energisation_proof_accepted")(c))),
+        ),
+        (
+            "v2 not-carried case given readings",
+            v2_mutant(
+                lambda c: [
+                    o.update(sensor_before=6.4, sensor_after=0.02)
+                    if o["load_present_before"]
+                    else o.update(sensor_before=0.02, sensor_after=6.4)
+                    for z in v2_accept("pre_energisation_proof_accepted")(c)["binding"]["zones"]
+                    for o in z["proof"]["observations"]
+                ]
+            ),
+        ),
+        (
+            "v2 later-stage refusal loses a circuit leg's readings",
+            v2_mutant(
+                lambda c: [
+                    strip_readings(x["binding"]["zones"][0]["proof"]["observations"][0])
+                    for x in c["reject_cases"]
+                    if x["stage"] == "bounds"
+                ]
+            ),
+        ),
+        # The contract text.
+        (
+            "pin: new rule reworded",
+            text_mutant(
+                "Their change MUST exceed the declared `noise_floor`",
+                "Their change MUST reach the declared `noise_floor`",
+            ),
+        ),
+        (
+            "pin: rule applies to control path",
+            text_mutant(
+                "and does not apply to control-path observations.",
+                "and applies to control-path observations too.",
+            ),
+        ),
+        (
+            "pin: control-path bullet",
+            text_mutant(
+                "where both `sensor_before` and `sensor_after` are recorded, their change MUST exceed",
+                "where either is recorded, their change MUST exceed",
+            ),
+        ),
+        (
+            "pin: both absent",
+            text_mutant("Both absent is well formed,", "Both absent is malformed,"),
+        ),
+        (
+            "pin: field types row",
+            text_mutant("| number | present together or not at all |", "| number | optional |"),
+        ),
+        (
+            "pin: not-carried list",
+            text_mutant(
+                "`pre_energisation_leg_carried_without_fresh_proof`, which v2 refuses",
+                "`some_other_case`, which v2 refuses",
+            ),
+        ),
+        (
+            "pin: corpus list item",
+            text_mutant(
+                "a circuit-leg change exactly equal to `noise_floor`",
+                "a circuit-leg change just above `noise_floor`",
+            ),
+        ),
+        (
+            "pin: single defect",
+            text_mutant(
+                "Each reject case has exactly one defect.",
+                "Each reject case has one or more defects.",
+            ),
+        ),
+        (
+            "stage table: proof_consistency loses stale_proof",
+            text_mutant(
+                "| `proof_consistency` | `proof_contradiction`, `stale_proof` |",
+                "| `proof_consistency` | `proof_contradiction` |",
+            ),
+        ),
+        (
+            "stage table: a stage after authority renamed",
+            text_mutant("| 10 | `bounds` |", "| 10 | `limits` |"),
+        ),
+    ]
+    survived = 0
+    for label, mutant in cases:
+        try:
+            mutant()
+        except (Failure, KeyError, StopIteration, ValueError, IndexError, TypeError) as refused:
+            print(f"refused  {label}: {type(refused).__name__}: {refused}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    print(f"{len(cases)} mutants")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    for path in (V3, CORPUS, V2_CORPUS):
+        if not path.exists():
+            print(
+                f"commissioned-safety-binding/v3 proof corpus: {path.relative_to(ROOT)} does not exist"
+            )
+            return 1
+    text = V3.read_text()
+    corpus = json.loads(CORPUS.read_text())
+    v2 = json.loads(V2_CORPUS.read_text())
+    try:
+        summary = run(corpus, v2, text)
+    except Failure as failure:
+        print(f"commissioned-safety-binding/v3 proof corpus: {failure}")
+        return 1
+    print(
+        f"commissioned-safety-binding/v3 proof corpus: {summary['cases']} cases accepted and "
+        f"{summary['rejects']} refusals, each held to its v2 case and to the circuit-leg "
+        f"response rule; v2's corpus agrees with v3.md ({summary['v2_unjudged']} v2 observations "
+        "on a direction other than positive_is_load_draw judged by size alone)"
+    )
+    if argv == ["--mutations"]:
+        survived = mutations(corpus, v2, text)
+        if survived:
+            print(f"{survived} mutant(s) survived")
+            return 1
+        print("every mutant refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
