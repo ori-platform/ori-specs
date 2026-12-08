@@ -1,0 +1,668 @@
+#!/usr/bin/env python3
+"""Generate runtime-config-signing/signature-set-vectors-v2.json.
+
+The corpus for runtime-config-signing/v2: runtime-config/v2 documents whose
+`config_signature` envelope carries a signature set under signature-suite/v1,
+decided against the configured anchor key sets at each migration step S1 to
+S3, with the stage and reason a consumer refuses each with.
+
+Ed25519 is signed here by this script's own RFC 8032 code; ML-DSA by
+dilithium-py. The independent checker verifies with pyca/cryptography, so two
+implementations stand on either side of every vector.
+
+    python3 scripts/generate-runtime-config-signing-vectors-v2          # write
+    python3 scripts/generate-runtime-config-signing-vectors-v2 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "runtime-config-signing" / "signature-set-vectors-v2.json"
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+DOMAIN = b"ori.config_signature.v2"
+SCHEMA = "ori.config_signature.v2"
+SCHEMA_V1 = "ori.config_signature.v1"
+REGISTRY = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SIGNATURE_LENGTH = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+STEPS = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S2": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S3": {"generation": 2, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519", "ml-dsa-65"]},
+}
+VERIFICATION_ORDER = ["form", "signature_set", "key_selection", "signature", "authority"]
+SIGNER_ID = "product-provisioning-prod"
+SIGNED_AT_MS = 1800000000000
+
+# --- Ed25519, RFC 8032 section 5.1, signing only ------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_GY = 4 * pow(5, _P - 2, _P) % _P
+
+
+def _sha512(data: bytes) -> bytes:
+    return hashlib.sha512(data).digest()
+
+
+def _recover_x(y: int, sign: int) -> int:
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * pow(2, (_P - 1) // 4, _P) % _P
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_G = (_recover_x(_GY, 0), _GY, 1, _recover_x(_GY, 0) * _GY % _P)
+
+
+def _add(a, b):
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s, point):
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _encode(point) -> bytes:
+    x, y, z, _ = point
+    zi = pow(z, _P - 2, _P)
+    x, y = x * zi % _P, y * zi % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(seed: bytes):
+    h = _sha512(seed)
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    return _encode(_mul(_expand(seed)[0], _G))
+
+
+def ed25519_sign(seed: bytes, message: bytes) -> bytes:
+    a, prefix = _expand(seed)
+    public = _encode(_mul(a, _G))
+    r = int.from_bytes(_sha512(prefix + message), "little") % _L
+    big_r = _encode(_mul(r, _G))
+    k = int.from_bytes(_sha512(big_r + public + message), "little") % _L
+    return big_r + int.to_bytes((r + k * a) % _L, 32, "little")
+
+
+# --- Keys and signing ---------------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.runtime_config_signing.v2.vectors\x00" + label.encode()).digest()
+
+
+class KeySet:
+    def __init__(self, label: str, algorithms: tuple[str, ...]):
+        self.label = label
+        self.seeds: dict[str, bytes] = {}
+        self.keys: dict[str, tuple[bytes, object]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            self.seeds[alg] = s
+            if alg == "ed25519":
+                self.keys[alg] = (ed25519_public(s), s)
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+                self.keys[alg] = (public, private)
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.keys[alg][0])
+
+    def sign(self, alg: str, data: bytes) -> bytes:
+        private = self.keys[alg][1]
+        if alg == "ed25519":
+            return ed25519_sign(private, data)  # type: ignore[arg-type]
+        return MLDSA[alg].sign(private, data, deterministic=True)  # type: ignore[arg-type]
+
+    def signing_keys(self, algs: tuple[str, ...] = ("ed25519", "ml-dsa-65")) -> dict[str, str]:
+        return {a: self.public_b64(a) for a in algs if a in self.keys}
+
+    def entry(self) -> dict[str, dict[str, str]]:
+        return {alg: {"label": f"{self.label}/{alg}", "seed_hex": self.seeds[alg].hex(),
+                      "public_b64": self.public_b64(alg)} for alg in self.keys}
+
+
+CURRENT = KeySet("provisioning_current", ("ed25519", "ml-dsa-65"))
+PREVIOUS = KeySet("provisioning_previous", ("ed25519", "ml-dsa-65"))
+COMMISSIONING = KeySet("commissioning_current", ("ed25519", "ml-dsa-65"))
+COMMERCIAL = KeySet("commercial", ("ed25519",))
+ROGUE = KeySet("rogue", ("ed25519", "ml-dsa-65", "ml-dsa-87"))
+# A provisioning key set rotated out of both slots: no anchor holds it any more.
+RETIRED = KeySet("provisioning_retired", ("ed25519", "ml-dsa-65"))
+SETS = {ks.label: ks for ks in (CURRENT, PREVIOUS, COMMISSIONING, COMMERCIAL, ROGUE, RETIRED)}
+
+BOTH = ("ed25519", "ml-dsa-65")
+ED = ("ed25519",)
+
+# Each anchor configuration maps an anchor slot to the key set it holds and the
+# members of that set the slot is configured with.
+ANCHOR_CONFIGS = {
+    "full": {"provisioning_current": (CURRENT, BOTH), "provisioning_previous": (PREVIOUS, BOTH),
+             "commissioning_current": (COMMISSIONING, BOTH), "commercial": (COMMERCIAL, ED)},
+    "s1_provisioning_ed25519_only": {
+        "provisioning_current": (CURRENT, ED), "provisioning_previous": (PREVIOUS, ED),
+        "commissioning_current": (COMMISSIONING, BOTH), "commercial": (COMMERCIAL, ED)},
+}
+
+
+def anchors_json() -> dict:
+    return {name: {slot: {"key_set": ks.label, "keys": ks.signing_keys(algs)}
+                   for slot, (ks, algs) in cfg.items()}
+            for name, cfg in ANCHOR_CONFIGS.items()}
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def suite_of(algorithms) -> str:
+    return ",".join(a for a in REGISTRY if a in algorithms)
+
+
+PAYLOAD_FIELDS = ("schema", "signed_at_ms", "signer_id", "signing_keys")
+
+
+def message_of(config: dict, envelope: dict) -> bytes | None:
+    """The v2 message a verifier derives from the document as carried."""
+    if any(f not in envelope for f in PAYLOAD_FIELDS):
+        return None
+    payload = {"config": config}
+    payload.update({f: envelope[f] for f in PAYLOAD_FIELDS})
+    return DOMAIN + b"\x00" + canonical(payload)
+
+
+def v1_message_of(config: dict, envelope: dict) -> bytes:
+    payload = {"config": config, "schema": envelope["schema"], "signed_at_ms": envelope["signed_at_ms"],
+               "signer_id": envelope["signer_id"]}
+    return canonical(payload)
+
+
+def signing_input(message: bytes, algs) -> bytes:
+    return SUITE_DOMAIN + b"\x00" + suite_of(algs).encode() + b"\x00" + message
+
+
+def sign_set(signers: dict, message: bytes, algs) -> list[str]:
+    """Each component, in registry order, signs the signing input of the whole set.
+
+    `signers` maps an identifier to the KeySet that signs that component.
+    """
+    ordered = [a for a in REGISTRY if a in algs]
+    data = signing_input(message, ordered)
+    return [f"{alg}:{b64(signers[alg].sign(alg, data))}" for alg in ordered]
+
+
+def by(ks: KeySet) -> dict:
+    return {a: ks for a in REGISTRY}
+
+
+def flip(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 1
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def noncanonical_text(text: str) -> str:
+    """Set a pad bit in the last character before the padding."""
+    body = text.rstrip("=")
+    pad = text[len(body):]
+    last = body[-1]
+    return body[:-1] + ALPHABET[ALPHABET.index(last) ^ 1] + pad
+
+
+def noncanonical(component: str) -> str:
+    alg, text = component.split(":", 1)
+    return f"{alg}:{noncanonical_text(text)}"
+
+
+# --- Documents ----------------------------------------------------------------
+
+# A valid runtime-config/v2 document: every key is declared by its schema
+# (runtime-config/vectors/schema.json), except the sensor's protocol keys, which
+# it delegates to sensor-configuration/v2. The name carries a non-ASCII
+# character and min_confidence_to_store a float v1 spells in exponent form.
+CONFIG = {
+    "schema": "ori.runtime-config.v2",
+    "device": {"id": "ori-edge-ikeja-01", "name": "Ikéja substation, bay 2", "location": "Lagos, Nigeria",
+               "inventory_generation": 3, "deployment_type": "edge_node"},
+    "sensors": [{"id": "pzem-main", "type": "active_power", "protocol": "serial",
+                 "port": "/dev/ttyUSB0", "baudrate": 9600, "poll_interval_ms": 2500}],
+    "reasoning": {"causal_memory": {"min_confidence_to_store": 1e-05}},
+    "telemetry_export": {"endpoint": "https://telemetry.example.invalid/v1/ingest",
+                         "api_key_env": "ORI_DEVICE_API_KEY"},
+    "security": {"config_signature": {"require_signed": True}},
+}
+# Another document from the same signer: the next inventory generation.
+OTHER_CONFIG = copy.deepcopy(CONFIG)
+OTHER_CONFIG["device"]["inventory_generation"] = 4
+# A legacy single-document configuration carries no document marker.
+# A legacy document predates runtime-config/v2: no schema marker, and no
+# device.inventory_generation, which v2's Migration step 2 adds as 1.
+LEGACY_CONFIG = {k: v for k, v in CONFIG.items() if k != "schema"}
+LEGACY_CONFIG["device"] = {k: v for k, v in CONFIG["device"].items() if k != "inventory_generation"}
+
+
+def envelope(signing_keys: dict, signer_id: str = SIGNER_ID, **override) -> dict:
+    env = {"schema": SCHEMA, "signer_id": signer_id, "signed_at_ms": SIGNED_AT_MS,
+           "signing_keys": signing_keys}
+    env.update(override)
+    return env
+
+
+def signed(env: dict, signers: dict, algs, config: dict = CONFIG) -> dict:
+    """Sign the envelope's own payload over `config` and attach the set."""
+    env = dict(env)
+    env["signatures"] = sign_set(signers, message_of(config, env), algs)
+    return env
+
+
+def valid(ks: KeySet = CURRENT, algs=BOTH, named=BOTH, config: dict = CONFIG, **override) -> dict:
+    return signed(envelope(ks.signing_keys(named), **override), by(ks), algs, config)
+
+
+# --- Cases ---------------------------------------------------------------------
+
+CASES: list[dict] = []
+
+
+def accepted() -> dict:
+    return {"result": "accepted"}
+
+
+def refused(stage: str, reason: str) -> dict:
+    assert stage in VERIFICATION_ORDER
+    return {"result": "refused", "stage": stage, "reason": reason}
+
+
+def well_formed_suite(sigs) -> str | None:
+    """The suite of the set, when it is a well-formed signature set; else None."""
+    if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+        return None
+    ids = []
+    for s in sigs:
+        if ":" not in s:
+            return None
+        alg, text = s.split(":", 1)
+        if alg not in REGISTRY:
+            return None
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError:
+            return None
+        if b64(raw) != text:
+            return None
+        if len(raw) != SIGNATURE_LENGTH[alg]:
+            return None
+        ids.append(alg)
+    if len(set(ids)) != len(ids) or ids != [a for a in REGISTRY if a in ids]:
+        return None
+    return ",".join(ids)
+
+
+def case(name: str, step: str, env: dict, expected: dict, note: str, *,
+         anchors: str = "full", config: dict = CONFIG, legacy: bool = False,
+         retained: bool = False, accepted_under: KeySet | None = None) -> None:
+    assert retained == (accepted_under is not None), "a retained case records the key set it was accepted under"
+    if legacy:
+        message = v1_message_of(config, env)
+        sig_input = None
+    else:
+        message = message_of(config, env) if isinstance(env, dict) else None
+        suite = well_formed_suite(env.get("signatures")) if message is not None else None
+        sig_input = (SUITE_DOMAIN + b"\x00" + suite.encode() + b"\x00" + message
+                     if suite is not None else None)
+    CASES.append({
+        "name": name,
+        "note": note,
+        "step": step,
+        "policy": STEPS[step],
+        "anchors": anchors,
+        "legacy": legacy,
+        "retained": retained,
+        "accepted_under": ({"key_set": accepted_under.label, "keys": accepted_under.signing_keys()}
+                           if accepted_under is not None else None),
+        "config": config,
+        "config_signature": env,
+        "envelope_size": len(canonical(env)),
+        "message_b64": b64(message) if message is not None else None,
+        "signing_input_b64": b64(sig_input) if sig_input is not None else None,
+        "expected": expected,
+    })
+
+
+def build() -> dict:
+    CASES.clear()
+    good = valid()  # current slot, both keys named, both components
+    ed_c, ml_c = good["signatures"]
+
+    # --- accepted, one per step -----------------------------------------------
+    case("s1_accepted_current_names_both_signs_ed25519", "S1", valid(algs=ED), accepted(),
+         "S1: the slot holds both keys, the backend names both and signs with Ed25519 alone")
+    case("s1_accepted_slot_holds_ed25519_alone", "S1", valid(algs=ED, named=ED), accepted(),
+         "S1: the provisioning slots hold Ed25519 alone, and signing_keys names Ed25519 alone",
+         anchors="s1_provisioning_ed25519_only")
+    case("s2_accepted_dual_signed", "S2", good, accepted(),
+         "S2: signed with both keys of the current slot")
+    case("s3_accepted_dual_signed", "S3", good, accepted(),
+         "S3: signed with both keys of the current slot")
+    largest = valid(signer_id="product-provisioning-" + "x" * (128 - len("product-provisioning-")))
+    assert len(largest["signer_id"]) == 128
+    case("largest_envelope", "S3", largest, accepted(),
+         "both keys, both signatures and a 128-character signer_id: the size v2's Size section records")
+
+    # --- authority -------------------------------------------------------------
+    case("previous_slot_superseded", "S2", valid(PREVIOUS), refused("authority", "superseded_signer"),
+         "signed by the previous provisioning slot's key set, which it names: verifies, then superseded")
+    case("commissioning_key_set_wrong_authority", "S2", valid(COMMISSIONING),
+         refused("authority", "wrong_authority"),
+         "signing_keys names the commissioning anchor's key set, which signed it")
+    case("commercial_key_set_wrong_authority", "S1", valid(COMMERCIAL, algs=ED, named=ED),
+         refused("authority", "wrong_authority"),
+         "signing_keys names the commercial anchor's Ed25519-only key set, which signed it")
+
+    # --- retained: the provisioning document the runtime holds, decided at load --
+    # Only Verification steps 1 and 2 apply; no key is selected and no authority
+    # decided again, so superseded_signer refuses only a document that arrives.
+    case("previous_slot_superseded_s3", "S3", valid(PREVIOUS), refused("authority", "superseded_signer"),
+         "arriving at S3, signed by the previous provisioning slot's key set: the arriving twin of "
+         "retained_previous_slot_accepted_at_load")
+    case("retained_previous_slot_accepted_at_load", "S3", valid(PREVIOUS), accepted(),
+         "the retained document, accepted when the slot that signed it was current, held at load after "
+         "that slot became previous: steps 1 and 2 pass and no authority is decided again",
+         retained=True, accepted_under=PREVIOUS)
+    case("retained_former_anchor_unconfigured_accepted_at_load", "S3", valid(RETIRED), accepted(),
+         "the retained document, dual-signed by a provisioning key set it was accepted under as current, held "
+         "at load after that set left both slots: no anchor holds it, and steps 1 and 2 pass, so no key is "
+         "selected and no component verified again", retained=True, accepted_under=RETIRED)
+    case("retained_s3_ed25519_only", "S3", valid(algs=ED), refused("signature_set", "missing_required_component"),
+         "the retained document, signed by the current slot with Ed25519 alone, held at load under the S3 "
+         "policy: it lacks the required ml-dsa-65", retained=True, accepted_under=CURRENT)
+
+    # --- form ------------------------------------------------------------------
+    case("form_v1_signature_beside_signatures", "S2", dict(good, signature=ed_c),
+         refused("form", "malformed"), "v1's signature field beside signatures")
+    case("form_v1_schema", "S2", valid(schema=SCHEMA_V1), refused("form", "malformed"),
+         "schema ori.config_signature.v1, otherwise a v2 envelope, signed over its own payload")
+    no_keys = {k: v for k, v in good.items() if k not in ("signing_keys", "signatures")}
+    no_keys["signatures"] = sign_set(by(CURRENT), DOMAIN + b"\x00" + canonical(
+        {"config": CONFIG, **{f: no_keys[f] for f in ("schema", "signed_at_ms", "signer_id")}}), BOTH)
+    case("form_missing_signing_keys", "S2", no_keys, refused("form", "malformed"),
+         "no signing_keys; signed over the payload without it")
+    case("form_signing_keys_unknown_member", "S2",
+         signed(envelope(dict(CURRENT.signing_keys(), **{"ml-dsa-87": ROGUE.public_b64("ml-dsa-87")})),
+                by(CURRENT), BOTH),
+         refused("form", "malformed"), "signing_keys holds an ml-dsa-87 member")
+    case("form_signing_keys_without_ed25519", "S2",
+         signed(envelope({"ml-dsa-65": CURRENT.public_b64("ml-dsa-65")}), by(CURRENT), BOTH),
+         refused("form", "malformed"), "signing_keys lacks its required ed25519 member")
+    case("form_ed25519_key_noncanonical", "S2",
+         signed(envelope(dict(CURRENT.signing_keys(),
+                              ed25519=noncanonical_text(CURRENT.public_b64("ed25519")))),
+                by(CURRENT), BOTH),
+         refused("form", "malformed"),
+         "the ed25519 key's base64 sets a pad bit, so it does not re-encode to the same text")
+    case("form_ed25519_key_wrong_length", "S2",
+         signed(envelope(dict(CURRENT.signing_keys(),
+                              ed25519=b64(CURRENT.keys["ed25519"][0][:31]))), by(CURRENT), BOTH),
+         refused("form", "malformed"), "an ed25519 key of 31 bytes")
+    case("form_ed25519_key_trailing_newline", "S2",
+         signed(envelope(dict(CURRENT.signing_keys(), ed25519=CURRENT.public_b64("ed25519") + "\n")),
+                by(CURRENT), BOTH),
+         refused("form", "malformed"),
+         "the ed25519 key's canonical base64 followed by a newline: the whole text must match, not a line")
+    case("form_ml_dsa_65_key_trailing_newline", "S2",
+         signed(envelope(dict(CURRENT.signing_keys(),
+                              **{"ml-dsa-65": CURRENT.public_b64("ml-dsa-65") + "\n"})), by(CURRENT), BOTH),
+         refused("form", "malformed"),
+         "the ml-dsa-65 key's canonical base64 followed by a newline: the whole text must match, not a line")
+    case("form_ml_dsa_65_key_wrong_length", "S2",
+         signed(envelope(dict(CURRENT.signing_keys(),
+                              **{"ml-dsa-65": b64(CURRENT.keys["ml-dsa-65"][0][:-1])})), by(CURRENT), BOTH),
+         refused("form", "malformed"), "an ml-dsa-65 key of 1,951 bytes")
+    case("form_empty_signer_id", "S2", valid(signer_id=""), refused("form", "malformed"),
+         "signer_id is empty")
+    case("form_signed_at_ms_zero", "S2", valid(signed_at_ms=0), refused("form", "malformed"),
+         "signed_at_ms is zero")
+    case("form_missing_signatures", "S2", {k: v for k, v in good.items() if k != "signatures"},
+         refused("form", "malformed"), "no signatures field")
+    case("form_signatures_not_array", "S2", dict(good, signatures=ed_c), refused("form", "malformed"),
+         "signatures is a string: the envelope's type for the field is array, checked at form")
+
+    # --- signature_set -----------------------------------------------------------
+    case("set_empty", "S2", dict(good, signatures=[]),
+         refused("signature_set", "malformed_signature_set"), "an empty set (suite rule 1)")
+    case("set_member_not_string", "S2", dict(good, signatures=[ed_c, 7]),
+         refused("signature_set", "malformed_signature_set"),
+         "a member that is not a string (suite rule 1); the envelope's form checks only that the field is an array")
+    case("set_unknown_algorithm", "S2",
+         dict(good, signatures=[ed_c, "ml-dsa-44:" + ml_c.split(":", 1)[1]]),
+         refused("signature_set", "unknown_algorithm"), "an identifier the suite does not define")
+    case("set_component_without_colon", "S2", dict(good, signatures=[ed_c.replace(":", "", 1), ml_c]),
+         refused("signature_set", "unknown_algorithm"), "a component with no colon (suite rule 2)")
+    case("set_noncanonical_base64", "S2", dict(good, signatures=[noncanonical(ed_c), ml_c]),
+         refused("signature_set", "malformed_signature_set"),
+         "an Ed25519 component with a nonzero pad bit (suite rule 3)")
+    case("set_ed25519_component_trailing_newline", "S2", dict(good, signatures=[ed_c + "\n", ml_c]),
+         refused("signature_set", "malformed_signature_set"),
+         "the Ed25519 component's base64 followed by a newline, which is not canonical base64 (suite rule 3)")
+    case("set_ml_dsa_65_component_trailing_newline", "S2", dict(good, signatures=[ed_c, ml_c + "\n"]),
+         refused("signature_set", "malformed_signature_set"),
+         "the ML-DSA-65 component's base64 followed by a newline, which is not canonical base64 (suite rule 3)")
+    case("set_wrong_signature_length", "S2",
+         dict(good, signatures=["ed25519:" + b64(base64.b64decode(ed_c.split(":", 1)[1])[:63]), ml_c]),
+         refused("signature_set", "malformed_signature_set"), "an Ed25519 component of 63 bytes (suite rule 4)")
+    case("set_duplicate_identifier", "S2", dict(good, signatures=[ed_c, ed_c, ml_c]),
+         refused("signature_set", "malformed_signature_set"), "ed25519 twice (suite rule 5)")
+    case("set_out_of_registry_order", "S2", dict(good, signatures=[ml_c, ed_c]),
+         refused("signature_set", "malformed_signature_set"), "components out of registry order (suite rule 6)")
+    case("set_ml_dsa_87_not_accepted", "S2",
+         signed(envelope(CURRENT.signing_keys()), {"ed25519": CURRENT, "ml-dsa-87": ROGUE},
+                ("ed25519", "ml-dsa-87")),
+         refused("signature_set", "algorithm_not_accepted"),
+         "an ml-dsa-87 component, outside the policy's accepted set")
+    case("set_s3_ml_dsa_87_in_place_of_65", "S3",
+         signed(envelope(CURRENT.signing_keys()), {"ed25519": CURRENT, "ml-dsa-87": ROGUE},
+                ("ed25519", "ml-dsa-87")),
+         refused("signature_set", "algorithm_not_accepted"),
+         "at S3 an ml-dsa-87 component where ml-dsa-65 is required: algorithm_not_accepted is decided first")
+    case("set_s3_ed25519_only", "S3", valid(algs=ED), refused("signature_set", "missing_required_component"),
+         "at S3 a set signed with Ed25519 alone lacks the required ml-dsa-65")
+    case("set_s1_ml_dsa_65_only", "S1", valid(algs=("ml-dsa-65",)),
+         refused("signature_set", "missing_required_component"),
+         "a set of ml-dsa-65 alone lacks the required ed25519")
+
+    # The legacy document: v1's envelope, an Ed25519 signature over v1's
+    # canonical payload with no domain and no signing input.
+    legacy_env = {"schema": SCHEMA_V1, "signer_id": SIGNER_ID, "signed_at_ms": SIGNED_AT_MS}
+    legacy_env["signature"] = "ed25519:" + b64(CURRENT.sign("ed25519", v1_message_of(LEGACY_CONFIG, legacy_env)))
+    case("legacy_document_at_s3", "S3", legacy_env,
+         refused("signature_set", "missing_required_component"),
+         "a legacy single-document configuration under v1's envelope, valid under v1 against the current "
+         "slot's Ed25519 key; at S3 its one Ed25519 signature lacks the required ml-dsa-65",
+         config=LEGACY_CONFIG, legacy=True)
+
+    # --- key_selection -------------------------------------------------------------
+    case("mixed_key_set_current_and_previous", "S2",
+         signed(envelope({"ed25519": CURRENT.public_b64("ed25519"),
+                          "ml-dsa-65": PREVIOUS.public_b64("ml-dsa-65")}),
+                {"ed25519": CURRENT, "ml-dsa-65": PREVIOUS}, BOTH),
+         refused("key_selection", "mixed_key_set"),
+         "Ed25519 from the current slot and ML-DSA from the previous, each signing its component")
+    case("unknown_signer_key_set_no_anchor_holds", "S2", valid(ROGUE),
+         refused("key_selection", "unknown_signer"), "a key set no anchor holds, which signed it")
+    case("unknown_signer_one_key_matches_no_anchor", "S2",
+         signed(envelope({"ed25519": CURRENT.public_b64("ed25519"),
+                          "ml-dsa-65": ROGUE.public_b64("ml-dsa-65")}),
+                {"ed25519": CURRENT, "ml-dsa-65": ROGUE}, BOTH),
+         refused("key_selection", "unknown_signer"),
+         "the current Ed25519 key beside an ML-DSA key no anchor holds: unknown_signer, not mixed_key_set")
+    case("unknown_signer_part_of_a_slot", "S1", valid(algs=ED, named=ED),
+         refused("key_selection", "unknown_signer"),
+         "signing_keys names the current slot's Ed25519 key alone while the slot holds both: "
+         "it equals no anchor's whole key set")
+    case("unknown_signer_component_without_key", "S1",
+         signed(envelope(CURRENT.signing_keys(ED)), {"ed25519": CURRENT, "ml-dsa-65": ROGUE}, BOTH),
+         refused("key_selection", "unknown_signer"),
+         "an ml-dsa-65 component, while signing_keys names Ed25519 alone and selects the Ed25519-only slot",
+         anchors="s1_provisioning_ed25519_only")
+
+    # --- signature -----------------------------------------------------------------
+    case("signature_stripped_set", "S2", dict(good, signatures=[ed_c]),
+         refused("signature", "bad_signature"),
+         "the ml-dsa-65 component removed: the Ed25519 component signed suite ed25519,ml-dsa-65")
+    other = valid(config=OTHER_CONFIG)
+    case("signature_component_from_another_document", "S2", dict(good, signatures=[other["signatures"][0], ml_c]),
+         refused("signature", "bad_signature"),
+         "the Ed25519 component from the same signer's document at inventory generation 4")
+    case("signature_signing_keys_changed_after_signing", "S2",
+         dict(good, signing_keys=PREVIOUS.signing_keys()), refused("signature", "bad_signature"),
+         "signed by the current slot, then signing_keys replaced by the previous slot's: selected, "
+         "fails, and never reaches superseded_signer")
+    case("signature_invalid_ml_dsa_beside_valid_ed25519", "S2", dict(good, signatures=[ed_c, flip(ml_c)]),
+         refused("signature", "bad_signature"), "a valid required Ed25519 component does not compensate")
+    case("signature_invalid_ed25519_beside_valid_ml_dsa", "S2", dict(good, signatures=[flip(ed_c), ml_c]),
+         refused("signature", "bad_signature"), "an invalid Ed25519 component")
+    bare = envelope(CURRENT.signing_keys())
+    bare["signatures"] = ["ed25519:" + b64(CURRENT.sign("ed25519", message_of(CONFIG, bare)))]
+    case("signature_over_message_not_signing_input", "S1", bare, refused("signature", "bad_signature"),
+         "the Ed25519 component signs the message itself, not the suite's signing input")
+    nodomain = envelope(CURRENT.signing_keys())
+    payload_only = message_of(CONFIG, nodomain)[len(DOMAIN) + 1:]
+    nodomain["signatures"] = sign_set(by(CURRENT), payload_only, BOTH)
+    case("signature_message_without_domain", "S2", nodomain, refused("signature", "bad_signature"),
+         "both components sign a signing input whose message omits ori.config_signature.v2 and its NUL")
+    respelled = envelope(CURRENT.signing_keys())
+    msg = message_of(CONFIG, respelled)
+    assert msg.count(b"1e-05") == 1
+    respelled["signatures"] = sign_set(by(CURRENT), msg.replace(b"1e-05", b"0.00001"), BOTH)
+    case("signature_float_not_v1_spelling", "S2", respelled, refused("signature", "bad_signature"),
+         "signed over a payload spelling 1e-05 as 0.00001, not v1's float spelling")
+    case("signature_by_key_set_not_named", "S2",
+         signed(envelope(CURRENT.signing_keys()), by(ROGUE), BOTH), refused("signature", "bad_signature"),
+         "signing_keys names the current slot, but a key set no anchor holds signed it")
+    prev = valid(PREVIOUS)
+    case("signature_previous_slot_invalid", "S2",
+         dict(prev, signatures=[prev["signatures"][0], flip(prev["signatures"][1])]),
+         refused("signature", "bad_signature"),
+         "the previous slot with an invalid ML-DSA component: the signature before superseded_signer")
+    comm = valid(COMMISSIONING)
+    case("signature_commissioning_invalid", "S2",
+         dict(comm, signatures=[flip(comm["signatures"][0]), comm["signatures"][1]]),
+         refused("signature", "bad_signature"),
+         "the commissioning key set with an invalid Ed25519 component: the signature before wrong_authority")
+
+    names = [c["name"] for c in CASES]
+    assert len(names) == len(set(names)), "duplicate case name"
+    largest_case = next(c for c in CASES if c["name"] == "largest_envelope")
+    return {
+        "contract": "runtime-config-signing/v2",
+        "version": "v2",
+        "comment": "runtime-config/v2 documents whose config_signature envelope carries a signature set "
+                   "under signature-suite/v1, decided against the named anchor configuration under the "
+                   "named step's policy, in runtime-config-signing/v2's verification order. Every key is "
+                   "derived from a disclosed seed label and is a test key only.",
+        "seed_derivation": "sha256(\"ori.runtime_config_signing.v2.vectors\\0\" + label), label "
+                           "<key set>/<identifier>; Ed25519 keys take it as the RFC 8032 private key, "
+                           "ML-DSA keys as the FIPS 204 seed of ML-DSA.KeyGen_internal",
+        "signing": "Ed25519 by RFC 8032; ML-DSA by FIPS 204 deterministic signing with the empty context "
+                   "string. Each component signs ori.signature_suite.v1 NUL <suite> NUL <message>, the "
+                   "message being ori.config_signature.v2 NUL and the canonical signed payload.",
+        "domain": DOMAIN.decode(),
+        "suite_domain": SUITE_DOMAIN.decode(),
+        "verification_order": VERIFICATION_ORDER,
+        "steps": STEPS,
+        "key_sets": {label: ks.entry() for label, ks in SETS.items()},
+        "anchor_configurations": anchors_json(),
+        "fields": {
+            "config": "the document's top-level keys other than config_signature, as parsed",
+            "config_signature": "the envelope exactly as carried; for a legacy case, v1's envelope",
+            "legacy": "true when the document is a legacy single-document configuration under v1's envelope",
+            "retained": "true when the document is the runtime's retained provisioning document, decided at "
+                        "load: Verification steps 1 and 2 only, with no key selected and no authority decided "
+                        "again; false when the document arrives",
+            "accepted_under": "for a retained case, the provisioning key set the document was accepted under "
+                              "when it arrived, as {key_set, keys} with keys its public keys by identifier, so "
+                              "a checker can confirm it was acceptable then; it is not an anchor at load and "
+                              "the consumer does not read it; null when the document arrives",
+            "anchors": "the name of the anchor configuration in anchor_configurations the case is decided on",
+            "policy": "the kept policy for runtime_config, the step's",
+            "envelope_size": "byte length of the canonical JSON of config_signature alone",
+            "message_b64": "the message a verifier derives from the document as carried: for a v2 case "
+                           "ori.config_signature.v2 NUL canonical({config, schema, signed_at_ms, signer_id, "
+                           "signing_keys}), null when any of those envelope fields is absent; for a legacy "
+                           "case v1's canonical payload, with no domain",
+            "signing_input_b64": "ori.signature_suite.v1 NUL <suite> NUL <message>, the suite being that of "
+                                 "the carried set; null when the set is not well formed, the message is null, "
+                                 "or the case is legacy",
+            "expected": "{result: accepted} or {result: refused, stage, reason}",
+        },
+        "largest_envelope": {"case": largest_case["name"], "size": largest_case["envelope_size"]},
+        "cases": CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

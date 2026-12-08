@@ -75,6 +75,7 @@ whole contract.
 | Runtime config surface (closed) | [runtime-config/v2.md](runtime-config/v2.md) | `draft` | none recorded | `amendable` |
 | Runtime configuration orchestration | [runtime-config-orchestration/v1.md](runtime-config-orchestration/v1.md) | `draft` | none recorded | `amendable` |
 | Runtime config signing/install | [runtime-config-signing/v1.md](runtime-config-signing/v1.md) | `draft` | consumer (runtime) `shipped` in v2.0.0, `unassessed` | `frozen` (2026-07-10), audit `complete` |
+| Runtime config signing/install (signature suite) | [runtime-config-signing/v2.md](runtime-config-signing/v2.md) | `draft` | none recorded | `amendable` |
 | Runtime evidence anchor | [runtime-evidence-anchor/v1.md](runtime-evidence-anchor/v1.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.3, claimed, `unassessed`, verifier (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-08-23), audit `complete` |
 | Runtime evidence anchor | [runtime-evidence-anchor/v2.md](runtime-evidence-anchor/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.12, claimed, `unassessed` | `frozen` (2026-09-26), audit `complete` |
 | Runtime health socket RPC (previous) | [runtime-health/v1.md](runtime-health/v1.md) | `draft` | producer (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, consumer (sdk-python) `implemented-unreleased`, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
