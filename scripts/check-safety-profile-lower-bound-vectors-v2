@@ -1,0 +1,1353 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Hold safety-profile/vectors/lower-bound-v2.json to safety-profile/v2.
+
+    python3 scripts/check-safety-profile-lower-bound-vectors-v2              # check the corpus
+    python3 scripts/check-safety-profile-lower-bound-vectors-v2 --mutations  # and prove it refuses each mutant
+
+The corpus carries the lower-bound kind, the operating condition, the clear band and reset by zone. This checker
+recomputes every expectation in it from the contract text: each profile-load verdict under the closed grammar and
+the D-011 number rules; each activation verdict, trip point, clear point and startup decision; each evaluation
+verdict, rejection reason, operating state and clear-point test; and every lifecycle event's verdicts, outcome,
+startup command, trip states and arm or reset refusal.
+
+Read from the text: the activation table (its order, its refusals and which kind each check applies to), the
+condition-kind table (each kind's fields, trip point and comparison), the clear-point formula, the dwell bounds and
+the multiplier bounds of the field table, the rejection-reason order, the postures and refusals that block hardened
+startup, the reset refusal order and the arming refusal order. The sentences that make the rest of the model binding
+are pinned: each must appear verbatim once whitespace is collapsed, so a reworded rule fails the check.
+
+The model is this checker's own and shares no code with scripts/generate-safety-profile-lower-bound-vectors-v2. A
+malformed profile must break exactly one rule, and the corpus must cover every item the *Golden Vectors* list names
+for this file. Exit status is non-zero on the first unmet requirement. `--mutations` applies broken corpora, broken
+models and broken contract texts in memory and fails if any of them is accepted. The few mutants the corpus cannot
+yet refuse, and the cases another case already covers, are listed by name with the reason (UNCOVERED_MODEL,
+UNCOVERED_TEXT, REDUNDANT_CASES); `--mutations` also fails once the corpus covers one of them, so the lists shrink.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+import re
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "safety-profile" / "v2.md"
+CORPUS = ROOT / "safety-profile" / "vectors" / "lower-bound-v2.json"
+
+# Sentences that make binding what this checker's model evaluates. Each guards only its own sentence.
+PINS = (
+    # Profile shape and numbers.
+    "| `condition.threshold` | number | `upper_bound` and `lower_bound` only; finite |",
+    "| `condition.clear_band` | number | optional, on every kind; greater than zero; in `observes.unit` |",
+    ("`condition` admits exactly `kind` plus the fields its kind names, and optionally `clear_band` and "
+     "`clear_dwell_ms` together."),
+    ("An unrecognised key, an unrecognised kind, a missing field, or a value outside its constraint is a "
+     "`malformed_profile`."),
+    ("integers within ±(2^53 − 1), non-integers finite and either exactly zero or of magnitude in `[1e-4, 1e16)`. "
+     "`multiplier`, `threshold` and `clear_band` are numbers and MUST NOT be booleans; `v` and `clear_dwell_ms` are "
+     "integers, and `1.0` is not `1`."),
+    "Comparisons are strict.",
+    # Activation.
+    "Checks 8 to 10 read nothing for an upper-bound kind, which passes them.",
+    "`pending_ratification` is not a refusal of the zone and does not block startup;",
+    "In `development` posture the consumer starts with a consolidated WARNING, the refused zones' profiles inactive",
+    # Credibility and the operating condition.
+    "`value` is a finite number and not a boolean;",
+    "`unit` equals `profile.observes.unit`;",
+    "`quality` is greater than zero.",
+    "Under `always_energised` it always holds, and the operating state is always `running`.",
+    ("| `running` | The latest input reading is credible as an input, equals `running_value`, and is at most "
+     "`max_age_ms` old |"),
+    ("| `stopped` | The latest input reading is credible as an input, equals `stopped_value`, and is at most "
+     "`max_age_ms` old |"),
+    ("| `unknown` | Otherwise: no input reading since the last start, a latest reading older than `max_age_ms`, or "
+     "one not credible as an input |"),
+    ("An input reading is **credible as an input** when its `value` is a finite number and not a boolean, equal to "
+     "`running_value` or `stopped_value`, and its `quality` is greater than zero. The input's unit is not judged. "
+     "Age is measured on the consumer's monotonic clock, from when the consumer received the input reading to when "
+     "it evaluates."),
+    "An input reading is never evaluated against a profile, never trips, and is never a reading of the zone.",
+    # Verdicts.
+    ("| `no_trip` | The reading is credible, the condition does not hold, and the value lies within "
+     "`[range_min, range_max]` |"),
+    ("For a `lower_bound` pair, the operating state is decided after the reading's credibility and before the "
+     "comparison. A reading that is not credible is `rejected_input` under any operating state, for its first "
+     "reason other than `out_of_range`. A credible reading under a `stopped` or `unknown` state is never compared "
+     "and never range-tested. Under `running` the pair is decided as an upper-bound pair is, with the comparison "
+     "reversed: a reading below the trip point trips, a reading below `range_min` included, and a reading above "
+     "`range_max` is `rejected_input` with `out_of_range`."),
+    "and MUST hold any existing trip.",
+    "Neither verdict moves the trip state, and neither advances a [clear band](#clear-band)'s dwell. Each ends one.",
+    ("A reading that a pair gives either verdict was not evaluated by that pair. It is neither a credible reading "
+     "that satisfies no condition nor one that satisfies the pair's condition: a reading satisfies a `lower_bound` "
+     "pair's condition only when the pair gives it `trip`."),
+    ("Three acts close a zone's protected circuit: the deferred startup command of a zone whose "
+     "`de_energised_terminal_state` is `closed`, arming, and a reset. Each is licensed only when, for every "
+     "`lower_bound` pair on the zone, tripped or not and whichever pair the act names, the most recent reading "
+     "since the last start that is credible for that pair exists and the pair gave it a verdict other than "
+     "`operating_state_stopped` or `operating_state_unknown`. For a reset, that is the most recent such reading "
+     "applicable to the binding the pair is held under. Otherwise the deferred command is not given, and arming and "
+     "a reset are refused with `no_credible_reading`. An earlier reading the pair did evaluate does not stand in for "
+     "a later one it did not."),
+    "Only a reading that does not satisfy the condition is then tested against the range",
+    # Trip state.
+    ("`trip`: a credible reading satisfies the condition, from `inactive` or from `armed`. The outcome is commanded "
+     "immediately"),
+    "| `armed` | `close_protected_circuit` decided | `arm`, or a successful reset |",
+    "Startup with no durable trip and no unresolved intent; restart from `armed`;",
+    ("A zone whose `de_energised_terminal_state` is `closed` MUST NOT have its coil commanded at startup"),
+    ("only a credible reading that satisfies none licenses commanding `de_energised`, **and never once any pair on "
+     "the zone has tripped**"),
+    "**Arming commands the circuit closed and is refused unless three things hold**, tested in this order:",
+    "| `tripped` | The zone is `tripped`. Only a reset leaves that state |",
+    ("| `no_credible_reading` | No credible reading has been seen for the zone since the last start, or a "
+     "`lower_bound` pair on the zone has not evaluated the most recent one credible for it "
+     "([above](#operating-condition)) |"),
+    ("`no_credible_reading` when for a tripped pair no credible reading applicable to the binding the pair is held "
+     "under has been seen since the last start, or when a `lower_bound` pair on the zone has not evaluated the most "
+     "recent one credible for it,"),
+    "A restart reloads `tripped` from durable state and does not close the circuit.",
+    "`armed` is not durable: a restart from `armed` returns to `inactive`",
+    ("**A reset addresses a zone**, and moves every pair on the zone that is `tripped` together, because the close "
+     "it executes is one actuation of the zone's protected circuit."),
+    ("A successful reset arms every tripped pair on the zone and executes `close_protected_circuit` once. A pair on "
+     "the zone that is not tripped is not moved by it."),
+    # Clear band.
+    "It is computed in IEEE 754 double precision at activation, retained with the trip point, and recomputed with it.",
+    "Activation check 6 refuses a pair whose clear point lies outside the sensor's declared range.",
+    ("**A reading is beyond the clear point** when its verdict is `no_trip` and its value is strictly below the "
+     "clear point for an upper-bound kind, or strictly above it for `lower_bound`."),
+    "The readings counted are the zone's readings applicable to the binding the pair is held under, in the order",
+    "A pair's dwell starts at a reading beyond the clear point, when no dwell is running.",
+    "It runs while each later reading is beyond the clear point.",
+    ("Its length is the time from the reading that started it to the latest reading, on the consumer's monotonic "
+     "clock."),
+    ("a reading that is not beyond the clear point. That covers rejected input, `operating_state_stopped`, "
+     "`operating_state_unknown`, and a reading on the hazard side of the clear point or at it;"),
+    ("a missing or stale reading: two consecutive readings of the zone, whatever their verdicts, further apart "
+     "than the [measurement-loss](#measurement-loss) bound, or a reset attempted more than that bound after the latest "
+     "reading;"),
+    "a restart. This version defines no durable representation of dwell progress, so a dwell never survives one;",
+    ("A `lower_bound` pair's operating state is the one in force when each reading is evaluated, and only readings "
+     "end a dwell. An operating input that reports `stopped`, or goes stale, between two readings and recovers "
+     "before the next is not seen, just as a value between two readings is not."),
+    ("A pair whose profile declares a clear band is clear when its dwell is running and has lasted at least "
+     "`clear_dwell_ms`. A pair whose profile declares none is clear when the most recent applicable credible "
+     "reading does not satisfy its condition, as in v1. A `lower_bound` pair is in either case clear only when, in "
+     "addition, its operating state is `running` when the reset is attempted."),
+    "A reset is refused with `not_clear` while any one of them is not.",
+    "A pair becoming clear moves no state and commands no coil.",
+)
+
+EVENTS = {"input", "reading", "reset_attempt", "restart", "arm_attempt", "safety_path_confirmed"}
+UNEVALUATED = ("operating_state_stopped", "operating_state_unknown")
+D011_INT = 2 ** 53 - 1
+
+MUTANTS: dict[str, bool] = {}
+
+
+def mut(name: str) -> bool:
+    return MUTANTS.get(name, False)
+
+
+class Refused(Exception):
+    pass
+
+
+def refuse(message: str) -> None:
+    raise Refused(message)
+
+
+def collapse(text: str) -> str:
+    return " ".join(text.split())
+
+
+def ticks(span: str) -> list[str]:
+    return re.findall(r"`([a-z_]+)`", span)
+
+
+# --------------------------------------------------------------------------------------------------- the text
+
+
+ACTIVATION_FACTS = (  # first keyword found in a check's text names the fact it reads
+    ("observed_independent_of_outcome", "independent"),
+    ("`source`", "source"),
+    ("carries `operating_condition`", "operating_condition"),
+    ("proof method", "proof"),
+    ("trip point within", "range"),
+    ("capacity_parameter", "parameter"),
+    ("direction", "direction"),
+    ("unit", "unit"),
+    ("status", "status"),
+    ("quantity", "quantity"),
+)
+
+
+def read_text(raw: str) -> dict:
+    text = collapse(raw)
+    missing = [p for p in PINS if collapse(p) not in text]
+    if missing:
+        refuse(f"safety-profile/v2.md no longer says: {missing[0]!r}")
+
+    table = re.search(r"\| # \| Check \| Refuses with \| \| ---: \| --- \| --- \| (.+?) `pending_ratification` is "
+                      r"decided", text)
+    if not table:
+        refuse("safety-profile/v2.md no longer carries the activation table")
+    activation = []
+    for number, check, verdict in re.findall(r"\| (\d+) \| (.+?) \| (.+?) \|", table.group(1)):
+        fact = next((f for k, f in ACTIVATION_FACTS if k in check), None)
+        if fact is None:
+            refuse(f"the activation table has a check this checker does not model: {check!r}")
+        scope = re.match(r"`([a-z_]+)`(?: under `([a-z_]+)`)?:", check)
+        names = ticks(verdict)
+        activation.append({
+            "number": int(number), "fact": fact, "verdict": names[0] if names else "not_eligible",
+            "kind": scope.group(1) if scope else None, "under": scope.group(2) if scope and scope.group(2) else None,
+            "clear_point": "clear point" in check,
+        })
+    if [a["number"] for a in activation] != list(range(1, len(activation) + 1)):
+        refuse("the activation table's checks are not numbered in order")
+
+    kinds_table = re.search(r"\| `kind` \| Fields \| Trip point \| Condition \| \| --- \| --- \| --- \| --- \| (.+?) "
+                            r"Comparisons are strict", text)
+    if not kinds_table:
+        refuse("safety-profile/v2.md no longer carries the condition-kind table")
+    kinds = {}
+    for kind, fields, trip, condition in re.findall(r"\| `([a-z_]+)` \| (.+?) \| (.+?) \| (.+?) \|",
+                                                     kinds_table.group(1)):
+        comparison = re.match(r"`reading ([<>]) trip point`", condition)
+        if not comparison:
+            refuse(f"the condition of {kind} is not a strict comparison against the trip point")
+        if "×" in trip:
+            product = re.fullmatch(r"`zone\.rated_capacity\.value × multiplier`", trip)
+            if not product:
+                refuse(f"the trip point of {kind} is not the capacity product")
+            source = "product"
+        elif trip == "`threshold`":
+            source = "threshold"
+        else:
+            refuse(f"the trip point of {kind} is neither a product nor a threshold")
+        kinds[kind] = {"fields": ticks(fields), "op": comparison.group(1), "trip": source,
+                       "while_operating": "operating condition" in condition}
+
+    dwell = re.search(r"\| `condition\.clear_dwell_ms` \| integer \| present exactly when `clear_band` is; "
+                      r"`(\d+)` to `(\d+)` \|", text)
+    multiplier = re.search(r"\| `condition\.multiplier` \| number \| `upper_capacity_multiplier` only; greater than "
+                           r"`([0-9.]+)`, at most `([0-9.]+)` \|", text)
+    clear = re.search(r"\*\*The clear point\*\* is `trip point (.) clear_band` for an upper-bound kind and "
+                      r"`trip point (.) clear_band` for `lower_bound`\.", text)
+    reasons = re.search(r"the first that applies in this order: (.+?)\. A boolean is tested", text)
+    hardened = re.search(r"Under `staging`, `production`, or `development` with "
+                         r"`security\.enforce_production_posture: true`, a consumer MUST refuse to start when:", text)
+    blocking = re.search(r"any eligible zone is refused \((.+?)\) —", text)
+    reset = re.search(r"It is refused, in this order, with (.+?) A reading is applicable to a binding", text)
+    arming = re.search(r"tested in this order: \| Refusal \| When \| \| --- \| --- \| (.+?) There is no "
+                       r"`condition_active` refusal for arming", text)
+    if not all((dwell, multiplier, clear, reasons, hardened, blocking, reset, arming)):
+        refuse("safety-profile/v2.md no longer states the dwell or multiplier bounds, the clear point, the rejection "
+               "order, hardened startup, the reset order or the arming order")
+    signs = {"−": -1.0, "-": -1.0, "+": 1.0}
+    if clear.group(1) not in signs or clear.group(2) not in signs:
+        refuse("the clear point is not the trip point plus or minus the band")
+    return {
+        "activation": activation,
+        "kinds": kinds,
+        "dwell": (int(dwell.group(1)), int(dwell.group(2))),
+        "multiplier": (float(multiplier.group(1)), float(multiplier.group(2))),
+        "clear_sign": {"upper": signs[clear.group(1)], "lower_bound": signs[clear.group(2)]},
+        "reasons": ticks(reasons.group(1)),
+        "hardened": {"staging", "production"},
+        "blocking": set(ticks(blocking.group(1))),
+        "reset_order": re.findall(r"`([a-z_]+)` when", reset.group(1)),
+        "arm_order": [row for row in re.findall(r"\| `([a-z_]+)` \|", arming.group(1))],
+    }
+
+
+# ------------------------------------------------------------------------------------------------ profile load
+
+
+def number(x: object) -> bool:
+    return isinstance(x, (int, float)) and not isinstance(x, bool)
+
+
+def d011(x: object) -> bool:
+    if isinstance(x, bool):
+        return False
+    if isinstance(x, int):
+        return abs(x) <= D011_INT
+    if isinstance(x, float):
+        return math.isfinite(x) and (x == 0 or 1e-4 <= abs(x) < 1e16)
+    return False
+
+
+def violations(rules: dict, p: object) -> list[str]:
+    """Every rule of the closed grammar the profile breaks."""
+    if not isinstance(p, dict):
+        return ["profile.not_object"]
+    out = []
+    shape = {"v", "id", "status", "observes", "condition", "outcome"}
+    out += [f"profile.unknown.{k}" for k in sorted(set(p) - shape)]
+    out += [f"profile.missing.{k}" for k in sorted(shape - set(p))]
+    if "v" in p and (type(p["v"]) is not int or p["v"] != 1):
+        out.append("v")
+    if "id" in p and not (isinstance(p["id"], str) and re.fullmatch(
+            r"[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+\.v[1-9][0-9]*", p["id"])):
+        out.append("id")
+    if "status" in p and p["status"] not in ("ratified", "candidate"):
+        out.append("status")
+    if "outcome" in p and p["outcome"] != "open_protected_circuit":
+        out.append("outcome")
+    obs = p.get("observes")
+    if "observes" in p and not (isinstance(obs, dict) and set(obs) == {"quantity", "unit"}
+                                and all(isinstance(v, str) for v in obs.values())):
+        out.append("observes")
+    cond = p.get("condition")
+    if "condition" not in p:
+        return out
+    if not isinstance(cond, dict) or cond.get("kind") not in rules["kinds"]:
+        return out + ["condition.kind"]
+    kind = cond["kind"]
+    fields = set(rules["kinds"][kind]["fields"])
+    optional = {"clear_band", "clear_dwell_ms"}
+    if mut("lower_bound admits any kind's fields") and kind == "lower_bound":
+        fields_allowed = {f for k in rules["kinds"].values() for f in k["fields"]}
+    else:
+        fields_allowed = fields
+    out += [f"{kind}.unknown.{k}" for k in sorted(set(cond) - fields_allowed - optional - {"kind"})]
+    out += [f"{kind}.missing.{k}" for k in sorted(fields - set(cond)) if not mut("threshold optional")]
+    if "capacity_parameter" in cond and not isinstance(cond["capacity_parameter"], str):
+        out.append("capacity_parameter")
+    if "multiplier" in cond:
+        m = cond["multiplier"]
+        low, high = rules["multiplier"]
+        if not (number(m) and d011(m) and low < m <= high):
+            out.append("multiplier")
+    if "threshold" in cond:
+        t = cond["threshold"]
+        if isinstance(t, bool) and not mut("boolean threshold accepted"):
+            out.append("threshold.boolean")
+        elif not isinstance(t, bool) and not (number(t) and d011(t)):
+            out.append("threshold")
+    band, dwell = cond.get("clear_band"), cond.get("clear_dwell_ms")
+    if "clear_band" in cond:
+        if isinstance(band, bool):
+            if not mut("boolean band accepted"):
+                out.append("clear_band.boolean")
+        elif not number(band):
+            out.append("clear_band.not_number")
+        elif band == 0:
+            if not mut("zero band accepted"):
+                out.append("clear_band.zero")
+        elif band < 0:
+            if not mut("negative band accepted"):
+                out.append("clear_band.negative")
+        elif not d011(band):
+            out.append("clear_band.d011")
+    if "clear_dwell_ms" in cond:
+        low, high = rules["dwell"]
+        if isinstance(dwell, bool):
+            if not mut("boolean dwell accepted"):
+                out.append("clear_dwell_ms.boolean")
+        elif isinstance(dwell, float):
+            if not mut("float dwell accepted"):
+                out.append("clear_dwell_ms.float")
+        elif not isinstance(dwell, int):
+            out.append("clear_dwell_ms.not_integer")
+        elif dwell < low + (1 if mut("dwell floor exclusive") else 0):
+            out.append("clear_dwell_ms.below_min")
+        elif dwell > high - (1 if mut("dwell ceiling exclusive") else 0):
+            out.append("clear_dwell_ms.above_max")
+    if not mut("band and dwell independent"):
+        if "clear_band" in cond and "clear_dwell_ms" not in cond:
+            out.append("clear_band.without_dwell")
+        if "clear_dwell_ms" in cond and "clear_band" not in cond:
+            out.append("clear_dwell_ms.without_band")
+    return out
+
+
+def load(rules: dict, profiles: list) -> tuple[str, list[str]]:
+    broken = [v for p in profiles for v in violations(rules, p)]
+    ids = [p.get("id") for p in profiles if isinstance(p, dict)]
+    if len(ids) != len(set(ids)):
+        broken.append("duplicate_id")
+    return ("malformed_profile" if broken else "loaded"), broken
+
+
+# -------------------------------------------------------------------------------------------------- activation
+
+
+def direction(kind: str) -> str:
+    return "lower_bound" if kind == "lower_bound" else "upper"
+
+
+def points(rules: dict, profile: dict, zone: dict) -> tuple[float, float | None]:
+    cond = profile["condition"]
+    if rules["kinds"][cond["kind"]]["trip"] == "product":
+        trip = zone["rated_capacity"]["value"] * cond["multiplier"]
+    else:
+        trip = cond["threshold"]
+    if "clear_band" not in cond:
+        return trip, None
+    sign = rules["clear_sign"][direction(cond["kind"])]
+    if mut("clear point on the hazard side") and cond["kind"] == "lower_bound":
+        sign = -sign
+    return trip, trip + sign * cond["clear_band"]
+
+
+def failing_checks(rules: dict, profile: dict, zone: dict) -> list[dict]:
+    """Every activation check the pair fails, in the text's order."""
+    sensor = zone["sensor"]
+    kind = profile["condition"]["kind"]
+    trip, clear = points(rules, profile, zone)
+    oc = zone.get("operating_condition")
+    lo, hi = sensor["range_min"], sensor["range_max"]
+
+    def within(x: float) -> bool:
+        if mut("check 6 range exclusive"):
+            return lo < x < hi
+        return lo <= x <= hi
+
+    failed = []
+    for row in rules["activation"]:
+        if row["kind"] is not None and row["kind"] != kind and not (
+                mut("checks 8 to 10 read upper kinds") and row["kind"] == "lower_bound"):
+            continue
+        if row["under"] is not None and (oc or {}).get("kind") != row["under"]:
+            continue
+        fact = row["fact"]
+        ok = {
+            "quantity": lambda: sensor["quantity"] == profile["observes"]["quantity"],
+            "status": lambda: profile["status"] == "ratified",
+            "unit": lambda: sensor["unit"] == profile["observes"]["unit"],
+            "direction": lambda: sensor["direction"] == "positive_is_load_draw",
+            "parameter": lambda: zone["rated_capacity"]["parameter"] == profile["condition"]["capacity_parameter"],
+            "range": lambda r=row: within(trip) and (clear is None or not r["clear_point"]
+                                                     or mut("check 6 ignores clear") or within(clear)),
+            "proof": lambda: zone["proof_method"] != "undemonstrated",
+            "operating_condition": lambda: oc is not None,
+            "source": lambda: (oc or {}).get("source") == "demand",
+            "independent": lambda: zone.get("observed_independent_of_outcome") is True or (
+                mut("independence absent passes") and "observed_independent_of_outcome" not in zone),
+        }[fact]
+        if not ok():
+            failed.append(row)
+    if mut("check 10 before check 8"):
+        failed.sort(key=lambda r: {8: 10, 10: 8}.get(r["number"], r["number"]))
+    if mut("check 10 before check 9"):
+        failed.sort(key=lambda r: {9: 10, 10: 9}.get(r["number"], r["number"]))
+    if mut("check 8 before check 7"):
+        failed.sort(key=lambda r: {7: 8, 8: 7}.get(r["number"], r["number"]))
+    return failed
+
+
+def activate(rules: dict, profile: dict, zone: dict) -> str | None:
+    """None when the pair activates, `not_eligible`, or the first refusal."""
+    failed = failing_checks(rules, profile, zone)
+    return failed[0]["verdict"] if failed else None
+
+
+# -------------------------------------------------------------------------------------------------- evaluation
+
+
+def reading_reason(rules: dict, profile: dict, reading: dict) -> str | None:
+    """The first rejection reason other than out_of_range, or None for a credible reading."""
+    value, quality = reading.get("value"), reading.get("quality")
+    applies = {
+        "boolean": isinstance(value, bool),
+        "non_numeric": not number(value),
+        "non_finite": number(value) and not math.isfinite(value),
+        "unit_mismatch": reading.get("unit") != profile["observes"]["unit"],
+        "zero_quality": not number(quality) or not quality > 0,
+        "out_of_range": False,
+    }
+    for reason in rules["reasons"]:
+        if reason not in applies:
+            refuse(f"the rejection order names a reason this checker does not model: {reason}")
+        if applies[reason]:
+            return reason
+    return None
+
+
+def operating_state(oc: dict | None, latest: dict | None, now: int) -> str:
+    if oc is None:
+        refuse("a lower_bound pair is evaluated on a zone with no operating condition")
+    if oc["kind"] == "always_energised":
+        return "unknown" if mut("always_energised unknown") else "running"
+    if oc["kind"] != "operating_input":
+        refuse(f"unknown operating condition kind {oc['kind']!r}")
+    if latest is None:
+        return "unknown"
+    value, quality = latest.get("value"), latest.get("quality")
+    accepted = (oc["running_value"], oc["stopped_value"])
+    credible = (number(value) or (mut("boolean input accepted") and isinstance(value, bool))) and (
+        isinstance(value, bool) or math.isfinite(value)) and (value in accepted or mut("any input value credible")) \
+        and (mut("input quality ignored") or (number(quality) and quality > 0))
+    age = now - latest["received_at_ms"]
+    fresh = age < oc["max_age_ms"] if mut("max_age exclusive") else age <= oc["max_age_ms"]
+    if mut("input age ignored"):
+        fresh = True
+    if not credible or not fresh:
+        return "unknown"
+    return "running" if value == oc["running_value"] else "stopped"
+
+
+def evaluate(rules: dict, profile: dict, zone: dict, reading: dict, latest: dict | None,
+             now: int) -> tuple[str, str | None, str | None]:
+    """The verdict, its rejection reason, and a lower_bound pair's operating state."""
+    kind = profile["condition"]["kind"]
+    spec = rules["kinds"][kind]
+    state = None
+    if spec["while_operating"]:
+        state = operating_state(zone.get("operating_condition"), latest, now)
+    reason = reading_reason(rules, profile, reading)
+    if mut("operating state before credibility") and state in ("stopped", "unknown"):
+        return "operating_state_" + state, None, state
+    if reason:
+        return "rejected_input", reason, state
+    if state in ("stopped", "unknown") and not mut("operating state ignored"):
+        return "operating_state_" + state, None, state
+    value = reading["value"]
+    trip, _ = points(rules, profile, zone)
+    op = spec["op"]
+    if mut("comparison inclusive"):
+        hit = value <= trip if op == "<" else value >= trip
+    else:
+        hit = value < trip if op == "<" else value > trip
+    lo, hi = zone["sensor"]["range_min"], zone["sensor"]["range_max"]
+    if mut("range before comparison") and not lo <= value <= hi:
+        return "rejected_input", "out_of_range", state
+    if hit:
+        return "trip", None, state
+    if not lo <= value <= hi:
+        return "rejected_input", "out_of_range", state
+    return "no_trip", None, state
+
+
+def beyond(rules: dict, profile: dict, zone: dict, verdict: str, value: object) -> bool:
+    _, clear = points(rules, profile, zone)
+    if clear is None or (verdict != "no_trip" and not mut("beyond ignores the verdict")) or not number(value):
+        return False
+    if direction(profile["condition"]["kind"]) == "lower_bound":
+        return value >= clear if mut("beyond inclusive") else value > clear
+    return value <= clear if mut("beyond inclusive") else value < clear
+
+
+def credible(verdict: str, reason: str | None) -> bool:
+    return verdict != "rejected_input" or reason == "out_of_range"
+
+
+# --------------------------------------------------------------------------------------------------- lifecycle
+
+
+class Zone:
+    def __init__(self, rules: dict, fixtures: dict, case: dict, defaults: dict, seen: set) -> None:
+        self.rules, self.case, self.defaults, self.seen = rules, case, defaults, seen
+        self.zone = case["zone"]
+        self.loss = case["loss_bound_ms"]
+        self.profiles = {pid: fixtures[pid] for pid in case["profiles"]}
+        self.state = {pid: "inactive" for pid in self.profiles}
+        self.closed_terminal = self.zone.get("de_energised_terminal_state") == "closed"
+        self.ever_tripped = False
+        self.start()
+
+    def start(self) -> None:
+        self.dwell: dict[str, int | None] = {pid: None for pid in self.profiles}
+        self.last: dict[str, tuple[str, str | None, float] | None] = {pid: None for pid in self.profiles}
+        self.evaluated = {pid: False for pid in self.profiles}  # any credible reading given another verdict
+        self.unseen: set[str] = set()  # lower pairs whose input reported a non-running state since the last reading
+        self.any_credible = False
+        self.last_reading_at: int | None = None
+        self.input: dict | None = None
+        self.confirmed = False
+        self.command_given = False
+        self.ever_tripped = any(s == "tripped" for s in self.state.values())
+
+    def end(self, pid: str, cause: str) -> None:
+        if self.dwell[pid] is not None:
+            if self.state[pid] == "tripped":  # a dwell that decides a reset
+                self.seen.add(f"C.end.{cause}")
+            self.dwell[pid] = None
+
+    def length(self, pid: str) -> int | None:
+        start = self.dwell[pid]
+        return None if start is None or self.last_reading_at is None else self.last_reading_at - start
+
+    def kind(self, pid: str) -> str:
+        return self.profiles[pid]["condition"]["kind"]
+
+    def banded(self, pid: str) -> bool:
+        return "clear_band" in self.profiles[pid]["condition"]
+
+    def lower(self) -> list[str]:
+        return [p for p in self.profiles if self.rules["kinds"][self.kind(p)]["while_operating"]]
+
+    def unevaluated(self, pairs: list[str]) -> bool:
+        """Some pair has no most recent credible reading, or gave it neither verdict but a stopped or unknown one."""
+        return any(self.last[p] is None or self.last[p][0] in UNEVALUATED for p in pairs)
+
+    def clear(self, pid: str, at: int) -> bool:
+        last = self.last[pid]
+        if self.banded(pid) and not mut("dwell ignored"):
+            n = self.length(pid)
+            need = self.profiles[pid]["condition"]["clear_dwell_ms"]
+            ok = n is not None and (n > need if mut("dwell exclusive") else n >= need)
+        else:
+            ok = last is not None and last[0] != "trip"
+        if self.rules["kinds"][self.kind(pid)]["while_operating"]:
+            if not mut("clear ignores the state at reset") and operating_state(
+                    self.zone.get("operating_condition"), self.input, at) != "running":
+                ok = False
+        return ok
+
+    def run(self, e: dict, label: str) -> None:
+        kind = e.get("event")
+        if kind not in EVENTS:
+            refuse(f"{label}: unknown event {kind!r}")
+        at = e["at_ms"]
+        out: dict = {}
+        inputs: dict = {"event": kind, "at_ms": at}
+        if kind == "input":
+            inputs["value"] = e["value"]
+            if "quality" in e:
+                inputs["quality"] = e["quality"]
+            self.input = {"value": e["value"], "quality": e.get("quality", self.defaults["quality"]),
+                          "received_at_ms": at}
+            if operating_state(self.zone.get("operating_condition"), self.input, at) != "running":
+                for pid in self.lower():
+                    if self.dwell[pid] is not None:
+                        self.unseen.add(pid)
+                        if mut("input between readings ends the dwell"):
+                            self.end(pid, "input")
+        elif kind == "safety_path_confirmed":
+            self.confirmed = True
+        elif kind == "restart":
+            if "armed" in self.state.values():
+                self.seen.add("C.restart_from_armed")
+            for pid in self.profiles:
+                if self.state[pid] == "armed" and not mut("restart keeps armed"):
+                    self.state[pid] = "inactive"
+                if not mut("dwell survives restart"):
+                    self.end(pid, "restart")
+            dwell = self.dwell
+            last = self.last
+            self.start()
+            if mut("dwell survives restart"):
+                self.dwell = dwell
+            if mut("readings survive restart"):
+                self.last = last
+        elif kind == "reading":
+            for k in ("value", "quality", "unit"):
+                if k in e:
+                    inputs[k] = e[k]
+            reading = {"value": e["value"], "unit": e.get("unit", self.defaults["unit"]),
+                       "quality": e.get("quality", self.defaults["quality"])}
+            since = None if self.last_reading_at is None else at - self.last_reading_at
+            gap = since is not None and (since >= self.loss if mut("gap inclusive") else since > self.loss)
+            verdicts, newly, results = {}, False, []
+            running_before = dict(self.dwell)
+            for pid, profile in self.profiles.items():
+                verdict, reason, _ = evaluate(self.rules, profile, self.zone, reading, self.input, at)
+                verdicts[pid] = verdict
+                results.append((verdict, reason))
+                if gap and not mut("gap ignored"):
+                    self.end(pid, "gap")
+                if beyond(self.rules, profile, self.zone, verdict, reading["value"]):
+                    if self.dwell[pid] is None:
+                        self.dwell[pid] = at
+                else:
+                    _, clear = points(self.rules, profile, self.zone)
+                    cause = ("rejected" if verdict == "rejected_input" else verdict.replace("operating_state_", "")
+                             if verdict in UNEVALUATED else "at_clear_point" if reading["value"] == clear else "hazard")
+                    if not ((mut("unevaluated keeps the dwell") and verdict in UNEVALUATED)
+                            or (mut("rejected keeps the dwell") and verdict == "rejected_input")):
+                        self.end(pid, cause)
+                if credible(verdict, reason):
+                    self.any_credible = True
+                    self.last[pid] = (verdict, reason, reading["value"])
+                    if verdict not in UNEVALUATED or mut("unevaluated arms"):
+                        self.evaluated[pid] = True
+                if verdict == "trip" and self.state[pid] == "tripped":
+                    self.seen.add("C.latched_trip")
+                if verdict == "trip" and (self.state[pid] != "tripped" or mut("latched trip commands again")):
+                    newly = True
+                    self.state[pid] = "tripped"
+                    self.ever_tripped = True
+            if since == self.loss and any(d is not None and self.dwell[p] == d for p, d in running_before.items()):
+                self.seen.add("C.gap_at_loss_bound_keeps_dwell")
+            if any(running_before[p] is not None and self.dwell[p] == running_before[p] for p in self.unseen):
+                self.seen.add("C.unseen_stop_keeps_dwell")
+            self.unseen.clear()
+            if self.closed_terminal and newly and not self.command_given:
+                self.seen.add("C.startup_cancelled_by_trip")
+            self.last_reading_at = at
+            out["expect_verdicts"] = verdicts
+            command = None
+            if newly:
+                out["expect_outcome"] = "open_protected_circuit"
+            else:
+                out["expect_outcome"] = None
+                if mut("completed dwell closes") and any(
+                        self.state[p] == "tripped" and self.banded(p) and self.clear(p, at) for p in self.profiles):
+                    out["expect_outcome"] = "close_protected_circuit"
+                    for p in self.profiles:
+                        self.state[p] = "armed"
+            if self.closed_terminal:
+                pairs = list(self.profiles)[:1] if mut("startup reads only the first pair") else list(self.profiles)
+                licensed = (all(credible(*results[i]) for i in range(len(pairs)))
+                            and all(verdicts[p] != "trip" for p in pairs)
+                            and (mut("unevaluated licenses startup")
+                                 or not self.unevaluated([p for p in self.lower() if p in pairs]))
+                            and (not self.ever_tripped or mut("trip does not cancel startup"))
+                            and not self.command_given)
+                if licensed:
+                    command = "de_energised"
+                    self.command_given = True
+                out["expect_startup_command"] = command
+        elif kind == "arm_attempt":
+            inputs["profile"] = pid = e["profile"]
+            if pid not in self.profiles:
+                refuse(f"{label}: arms a profile the case does not activate")
+            lower = [p for p in self.lower() if p == pid or not mut("arming ignores sibling lower pairs")]
+            if mut("arming accepts an earlier evaluated reading"):
+                unevaluated = any(not self.evaluated[p] for p in lower)
+            elif mut("unevaluated arms"):
+                unevaluated = any(self.last[p] is None for p in lower)
+            else:
+                unevaluated = self.unevaluated(lower)
+            checks = {
+                "tripped": (self.state[pid] == "tripped" if mut("arming tripped by the named pair only")
+                            else any(s == "tripped" for s in self.state.values())),
+                "safety_path_unconfirmed": not self.confirmed,
+                "no_credible_reading": not self.any_credible or unevaluated,
+            }
+            order = list(self.rules["arm_order"])
+            if any(r not in checks for r in order):
+                refuse(f"the arming order names a refusal this checker does not model: {order}")
+            refusal = next((r for r in order if checks[r]), None)
+            if refusal:
+                out["expect_refusal"] = refusal
+                out["expect_outcome"] = None
+                self.seen.add(f"C.arm_refused.{refusal}")
+            else:
+                self.state[pid] = "armed"
+                out["expect_outcome"] = "close_protected_circuit"
+        elif kind == "reset_attempt":
+            stale = self.last_reading_at is not None and (
+                at - self.last_reading_at >= self.loss if mut("reset staleness inclusive")
+                else at - self.last_reading_at > self.loss)
+            if stale and not mut("reset staleness ignored"):
+                for pid in self.profiles:
+                    self.end(pid, "reset_stale")
+            elif self.last_reading_at is not None and at - self.last_reading_at == self.loss and any(
+                    d is not None for d in self.dwell.values()):
+                self.seen.add("C.reset_at_loss_bound")
+            tripped = [p for p in self.profiles if self.state[p] == "tripped"]
+            checks = {
+                "not_tripped": not tripped,
+                "orphaned": False,  # this corpus holds every pair under the one binding in force
+                "no_credible_reading": any(self.last[p] is None for p in tripped) or (
+                    not mut("reset ignores the lower pairs' latest verdict") and self.unevaluated(
+                        [p for p in self.lower() if p in tripped or not mut("reset ignores untripped lower pairs")])),
+                "condition_active": any(self.last[p] is not None and self.last[p][0] == "trip" for p in tripped),
+                "not_clear": any(not self.clear(p, at) for p in tripped),
+            }
+            order = list(self.rules["reset_order"])
+            if any(r not in checks for r in order):
+                refuse(f"the reset order names a refusal this checker does not model: {order}")
+            if mut("not_clear before condition_active"):
+                order.remove("not_clear")
+                order.insert(order.index("condition_active"), "not_clear")
+            refusal = next((r for r in order if checks[r]), None)
+            clear_pairs = [p for p in tripped if self.clear(p, at)]
+            if refusal:
+                out["expect_refusal"] = refusal
+                out["expect_outcome"] = None
+                self.tag_refusal(refusal, tripped, clear_pairs, at)
+            else:
+                movers = tripped[:1] if mut("reset arms one pair") else tripped
+                for p in movers:
+                    self.state[p] = "armed"
+                out["expect_outcome"] = "close_protected_circuit"
+                self.tag_reset(tripped)
+        out["expect_states"] = dict(self.state)
+        want = dict(inputs, **out)
+        if want != e:
+            refuse(f"{label}: the corpus says {json.dumps(e, sort_keys=True)}; the contract gives "
+                   f"{json.dumps(want, sort_keys=True)}")
+        self.tag_event(e, at)
+
+    def tag_refusal(self, refusal: str, tripped: list, clear_pairs: list, at: int) -> None:
+        self.seen.add(f"C.reset_refused.{refusal}")
+        if refusal == "not_clear" and len(tripped) >= 2 and len(clear_pairs) == 1:
+            self.seen.add("C.two_tripped_one_clear")
+        if refusal == "no_credible_reading" and not self.unevaluated(tripped):
+            self.seen.add("C.sibling_reset_refused.no_credible_reading")
+        for p in tripped:
+            if not self.banded(p) and self.kind(p) == "lower_bound":
+                self.seen.add(f"C.unbanded_lower.{refusal}")
+                last = self.last[p]
+                if refusal == "no_credible_reading" and last is not None and last[0] == "operating_state_stopped":
+                    self.seen.add("C.unbanded_lower.no_credible_reading_by_latest_verdict")
+                if refusal == "not_clear" and last is not None and last[0] == "no_trip" and operating_state(
+                        self.zone.get("operating_condition"), self.input, at) == "unknown":
+                    self.seen.add("C.unbanded_lower.not_clear_by_state_at_reset")
+            n = self.length(p)
+            if refusal == "not_clear" and self.banded(p) and n is not None and \
+                    n == self.profiles[p]["condition"]["clear_dwell_ms"] - 1:
+                self.seen.add("C.dwell_one_short")
+
+    def tag_reset(self, tripped: list) -> None:
+        if len(tripped) >= 2:
+            self.seen.add("C.reset_arms_several")
+        for p in tripped:
+            n = self.length(p)
+            if self.banded(p) and n == self.profiles[p]["condition"]["clear_dwell_ms"]:
+                self.seen.add("C.dwell_exact")
+            oc = self.zone.get("operating_condition") or {}
+            if self.kind(p) == "lower_bound":
+                self.seen.add(f"C.reset_lower.{oc.get('kind')}.{oc.get('source', '')}")
+
+    def tag_event(self, e: dict, at: int) -> None:
+        if e["event"] == "reading":
+            for pid, verdict in e["expect_verdicts"].items():
+                if verdict == "operating_state_unknown" and self.state[pid] == "tripped":
+                    self.seen.add("C.unknown_holds")
+                if verdict == "operating_state_stopped" and self.state[pid] == "inactive" and number(e["value"]) \
+                        and e["value"] < points(self.rules, self.profiles[pid], self.zone)[0]:
+                    self.seen.add("C.stopped_never_trips")
+                n = self.length(pid)
+                if self.state[pid] == "tripped" and self.banded(pid) and n is not None and \
+                        n >= self.profiles[pid]["condition"]["clear_dwell_ms"] and e["expect_outcome"] is None:
+                    self.seen.add("C.completed_dwell_no_close")
+            if self.closed_terminal:
+                values = set(e["expect_verdicts"].values())
+                if e["expect_startup_command"] is None:
+                    for v in values & set(UNEVALUATED):
+                        self.seen.add(f"C.startup_not_licensed.{v}")
+                    if "no_trip" in values and values & set(UNEVALUATED):
+                        self.seen.add("C.sibling_startup_not_licensed")
+                elif values == {"no_trip"}:
+                    self.seen.add("C.startup_licensed_by_no_trip")
+        if e["event"] == "arm_attempt":
+            pid = e["profile"]
+            last = self.last[pid]
+            refusal = e.get("expect_refusal")
+            if refusal == "no_credible_reading" and last is not None and last[0] in UNEVALUATED:
+                self.seen.add(f"C.arm_refused_after.{last[0]}")
+                if self.evaluated[pid]:
+                    self.seen.add(f"C.arm_refused_after_later.{last[0]}")
+            if refusal == "no_credible_reading" and pid not in self.lower() and self.any_credible:
+                self.seen.add("C.sibling_arm_refused.no_credible_reading")
+            if refusal == "tripped" and self.state[pid] != "tripped":
+                self.seen.add("C.sibling_arm_refused.tripped")
+            if "expect_refusal" not in e:
+                self.seen.add("C.armed_after_evaluated")
+
+
+# ---------------------------------------------------------------------------------------------------- the check
+
+
+def fixtures_of(rules: dict, corpus: dict) -> dict:
+    status, broken = load(rules, corpus["fixtures"])
+    if status != "loaded":
+        refuse(f"the fixture profiles do not load: {broken}")
+    out = {p["id"]: p for p in corpus["fixtures"]}
+    for p in out.values():
+        if p["status"] != "ratified":
+            refuse(f"fixture {p['id']} is a candidate, and a case may not evaluate or arm it")
+    return out
+
+
+def check_load(rules: dict, corpus: dict, seen: set) -> None:
+    for case in corpus["profile_load_cases"]:
+        if set(case) != {"name", "note", "profiles", "expect"}:
+            refuse(f"{case.get('name')}: unexpected keys {sorted(case)}")
+        status, broken = load(rules, case["profiles"])
+        if status != case["expect"]:
+            refuse(f"{case['name']}: the corpus says {case['expect']}; the contract gives {status} {broken}")
+        if status == "malformed_profile":
+            if len(broken) != 1:
+                refuse(f"{case['name']}: the profile set breaks {broken}, not exactly one rule")
+            seen.add(f"L.malformed.{broken[0]}")
+            continue
+        for p in case["profiles"]:
+            cond = p["condition"]
+            seen.add(f"L.loaded.{cond['kind']}.{'banded' if 'clear_band' in cond else 'unbanded'}")
+            if cond.get("clear_dwell_ms") in rules["dwell"]:
+                seen.add(f"L.loaded.dwell_at_{'floor' if cond['clear_dwell_ms'] == rules['dwell'][0] else 'ceiling'}")
+
+
+def check_activation(rules: dict, corpus: dict, fixtures: dict, seen: set) -> None:
+    for case in corpus["activation_cases"]:
+        name = case["name"]
+        if set(case) != {"name", "note", "posture", "profiles", "zones", "expect"}:
+            refuse(f"{name}: unexpected keys {sorted(case)}")
+        if case["posture"] not in ("development", "staging", "production"):
+            refuse(f"{name}: unknown posture {case['posture']!r}")
+        activated, refused, single = [], [], True
+        for zone in case["zones"]:
+            for pid in case["profiles"]:
+                profile = fixtures.get(pid) or refuse(f"{name}: {pid} is not a fixture")
+                failed = failing_checks(rules, profile, zone)
+                verdict = failed[0]["verdict"] if failed else None
+                if verdict == "not_eligible":
+                    continue
+                if verdict:
+                    refused.append({"zone_id": zone["zone_id"], "profile": pid, "verdict": verdict})
+                    numbers = [r["number"] for r in failed]
+                    single = single and len(numbers) == 1
+                    for a in numbers:
+                        for b in numbers:
+                            if a < b and b >= 8:
+                                seen.add(f"A.order.{a}<{b}")
+                    if verdict == "trip_point_unobservable":
+                        tp, cp = points(rules, profile, zone)
+                        s = zone["sensor"]
+                        if s["range_min"] <= tp <= s["range_max"]:
+                            seen.add(f"A.clear_unobservable.{direction(profile['condition']['kind'])}")
+                    if verdict == "observed_not_independent" and len(failed) == 1:
+                        seen.add(f"A.independence_{zone.get('observed_independent_of_outcome', 'absent')}")
+                    continue
+                tp, cp = points(rules, profile, zone)
+                entry = {"zone_id": zone["zone_id"], "profile": pid, "trip_point": tp}
+                if cp is not None:
+                    entry["clear_point"] = cp
+                    if cp in (zone["sensor"]["range_min"], zone["sensor"]["range_max"]):
+                        seen.add("A.clear_point_at_range_edge")
+                activated.append(entry)
+                oc = zone.get("operating_condition")
+                if profile["condition"]["kind"] == "lower_bound":
+                    seen.add(f"A.active.lower.{oc['kind']}.{oc.get('source', '')}")
+                elif oc is None:
+                    seen.add("A.active.upper_without_operating_condition")
+            here = {direction(fixtures[a["profile"]]["condition"]["kind"]) for a in activated
+                    if a["zone_id"] == zone["zone_id"]}
+            if len(here) == 2:
+                seen.add("A.two_directions_on_one_zone")
+        hardened = case["posture"] in rules["hardened"] or mut("development is hardened")
+        blocking = rules["blocking"] - ({"observed_not_independent"} if mut("independence does not block") else set())
+        startup = "refuse" if hardened and any(r["verdict"] in blocking for r in refused) else "start"
+        want = {"activated": activated, "refused": refused, "startup": startup}
+        if case["expect"] != want:
+            refuse(f"{name}: the corpus says {json.dumps(case['expect'])}; the contract gives {json.dumps(want)}")
+        if hardened and startup == "refuse" and len(refused) == 1 and single:
+            seen.add(f"A.hardened_refuses_alone.{refused[0]['verdict']}")
+        if not hardened and refused and startup == "start":
+            seen.add("A.development_starts")
+
+
+def check_evaluation(rules: dict, corpus: dict, fixtures: dict, seen: set) -> None:
+    keys = {"name", "note", "profile", "zone", "input", "evaluated_at_ms", "reading", "trip_point", "clear_point",
+            "expect"}
+    for case in corpus["evaluation_cases"]:
+        name = case["name"]
+        if set(case) != keys:
+            refuse(f"{name}: unexpected keys {sorted(case)}")
+        profile = fixtures.get(case["profile"]) or refuse(f"{name}: not a fixture")
+        zone = case["zone"]
+        if activate(rules, profile, zone) is not None:
+            refuse(f"{name}: the profile does not activate on the case's zone")
+        tp, cp = points(rules, profile, zone)
+        if (case["trip_point"], case["clear_point"]) != (tp, cp):
+            refuse(f"{name}: the corpus says trip point {case['trip_point']} and clear point {case['clear_point']}; "
+                   f"the contract gives {tp} and {cp}")
+        now = case["evaluated_at_ms"]
+        verdict, reason, state = evaluate(rules, profile, zone, case["reading"], case["input"], now)
+        want: dict = {"verdict": verdict}
+        if reason:
+            want["reason"] = reason
+        if state is not None:
+            want["operating_state"] = state
+        want["beyond_clear_point"] = beyond(rules, profile, zone, verdict, case["reading"]["value"])
+        if case["expect"] != want:
+            refuse(f"{name}: the corpus says {json.dumps(case['expect'])}; the contract gives {json.dumps(want)}")
+        # Coverage tags.
+        d = direction(profile["condition"]["kind"])
+        v = case["reading"]["value"]
+        sensor = zone["sensor"]
+        if not number(v):
+            continue
+        if state == "running" and reason in (None, "out_of_range"):
+            for label, point in (("trip", tp), ("clear", cp)):
+                if point is None or (label == "trip" and d != "lower_bound"):
+                    continue
+                if v == point:
+                    seen.add(f"E.{d}.{label}.at")
+                elif v == math.nextafter(point, -math.inf):
+                    seen.add(f"E.{d}.{label}.below")
+                elif v == math.nextafter(point, math.inf):
+                    seen.add(f"E.{d}.{label}.above")
+            if v < sensor["range_min"] and verdict == "trip":
+                seen.add(f"E.{d}.below_range_min_trips")
+            if v > sensor["range_max"] and reason == "out_of_range":
+                seen.add(f"E.{d}.above_range_max_out_of_range")
+        if d == "upper" and reason is None:
+            for label, point in (("clear", cp),):
+                if v == point:
+                    seen.add(f"E.upper.{label}.at")
+                elif v == math.nextafter(point, -math.inf):
+                    seen.add(f"E.upper.{label}.below")
+                elif v == math.nextafter(point, math.inf):
+                    seen.add(f"E.upper.{label}.above")
+        oc = zone.get("operating_condition") or {}
+        inp = case["input"]
+        if verdict == "operating_state_stopped":
+            seen.add("E.stopped_would_trip" if v < tp else "E.stopped_safe")
+        if verdict == "operating_state_unknown":
+            if inp is None:
+                seen.add("E.unknown.missing")
+            elif now - inp["received_at_ms"] > oc["max_age_ms"]:
+                seen.add("E.unknown.stale")
+            elif isinstance(inp["value"], bool):
+                seen.add("E.unknown.boolean_input")
+            elif inp["value"] not in (oc["running_value"], oc["stopped_value"]):
+                seen.add("E.unknown.value_neither_state")
+            elif not inp["quality"] > 0:
+                seen.add("E.unknown.zero_quality_input")
+        if state == "running" and inp is not None and now - inp["received_at_ms"] == oc.get("max_age_ms"):
+            seen.add("E.running_at_max_age")
+        if verdict == "rejected_input" and state == "stopped" and reason != "out_of_range":
+            seen.add("E.rejected_under_stopped")
+        if oc.get("kind") == "always_energised" and verdict == "trip":
+            seen.add("E.always_energised_trips")
+
+
+def check_lifecycle(rules: dict, corpus: dict, fixtures: dict, seen: set) -> None:
+    comment = collapse(corpus["comment"])
+    found = re.search(r"with unit (\w+) and quality ([0-9.]+) unless it says otherwise", comment)
+    if not found or "Lifecycle zones start with no durable trip, every pair inactive." not in comment:
+        refuse("the corpus comment no longer states the reading defaults or the starting state")
+    defaults = {"unit": found.group(1), "quality": float(found.group(2))}
+    for case in corpus["lifecycle_cases"]:
+        name = case["name"]
+        if set(case) != {"name", "note", "profiles", "zone", "loss_bound_ms", "events"}:
+            refuse(f"{name}: unexpected keys {sorted(case)}")
+        for pid in case["profiles"]:
+            profile = fixtures.get(pid) or refuse(f"{name}: {pid} is not a fixture")
+            if activate(rules, profile, case["zone"]) is not None:
+                refuse(f"{name}: {pid} does not activate on the case's zone")
+        if case["zone"].get("de_energised_terminal_state") not in (None, "closed", "open"):
+            refuse(f"{name}: unknown de_energised_terminal_state")
+        zone = Zone(rules, fixtures, case, defaults, seen)
+        previous = None
+        for i, event in enumerate(case["events"]):
+            if previous is not None and event["at_ms"] < previous:
+                refuse(f"{name} event {i}: time runs backwards on a monotonic clock")
+            previous = event["at_ms"]
+            zone.run(event, f"{name} event {i}")
+
+
+def required(rules: dict) -> set:
+    """What the Golden Vectors list for lower-bound-v2.json names, and the boundaries the model's rules turn on."""
+    r = {
+        # Profile load.
+        "L.loaded.lower_bound.banded", "L.loaded.lower_bound.unbanded",
+        *{f"L.loaded.{k}.banded" for k in rules["kinds"]},
+        "L.loaded.dwell_at_floor", "L.loaded.dwell_at_ceiling",
+        "L.malformed.clear_band.without_dwell", "L.malformed.clear_dwell_ms.without_band",
+        "L.malformed.clear_band.zero", "L.malformed.clear_band.negative", "L.malformed.clear_band.boolean",
+        "L.malformed.clear_band.not_number", "L.malformed.clear_dwell_ms.below_min",
+        "L.malformed.clear_dwell_ms.above_max", "L.malformed.clear_dwell_ms.float",
+        "L.malformed.clear_dwell_ms.boolean", "L.malformed.lower_bound.missing.threshold",
+        "L.malformed.lower_bound.unknown.multiplier", "L.malformed.threshold.boolean",
+        # Activation.
+        "A.active.lower.always_energised.", "A.active.lower.operating_input.demand",
+        "A.order.8<10", "A.order.9<10", "A.order.7<8",
+        "A.clear_unobservable.lower_bound", "A.clear_unobservable.upper", "A.clear_point_at_range_edge",
+        "A.active.upper_without_operating_condition", "A.independence_False", "A.independence_absent",
+        "A.development_starts",
+        "A.two_directions_on_one_zone",
+        *{f"A.hardened_refuses_alone.{v}" for v in ("operating_condition_missing", "operating_input_not_independent",
+                                              "observed_not_independent")},
+        # Evaluation.
+        "E.lower_bound.trip.at", "E.lower_bound.trip.below", "E.lower_bound.trip.above",
+        "E.lower_bound.below_range_min_trips", "E.lower_bound.above_range_max_out_of_range",
+        *{f"E.{d}.clear.{s}" for d in ("lower_bound", "upper") for s in ("at", "below", "above")},
+        "E.stopped_would_trip", "E.stopped_safe", "E.unknown.missing", "E.unknown.stale",
+        "E.unknown.boolean_input", "E.unknown.value_neither_state", "E.unknown.zero_quality_input",
+        "E.running_at_max_age", "E.rejected_under_stopped", "E.always_energised_trips",
+        # Lifecycle.
+        "C.reset_lower.operating_input.demand", "C.reset_lower.always_energised.", "C.dwell_exact",
+        "C.dwell_one_short",
+        *{f"C.end.{c}" for c in ("rejected", "stopped", "unknown", "at_clear_point", "gap", "reset_stale",
+                                 "restart")},
+        "C.reset_at_loss_bound", "C.unknown_holds", "C.stopped_never_trips", "C.two_tripped_one_clear",
+        "C.reset_arms_several", "C.completed_dwell_no_close", "C.unbanded_lower.condition_active",
+        "C.unbanded_lower.not_clear", "C.reset_refused.no_credible_reading",
+        "C.startup_not_licensed.operating_state_stopped", "C.startup_not_licensed.operating_state_unknown",
+        "C.startup_licensed_by_no_trip", "C.arm_refused_after.operating_state_stopped", "C.armed_after_evaluated",
+        *{f"C.arm_refused.{r}" for r in rules["arm_order"]}, "C.gap_at_loss_bound_keeps_dwell", "C.latched_trip",
+        "C.restart_from_armed", "C.startup_cancelled_by_trip",
+        "C.unbanded_lower.no_credible_reading", "C.unbanded_lower.no_credible_reading_by_latest_verdict",
+        "C.unbanded_lower.not_clear_by_state_at_reset",
+        *{f"C.arm_refused_after_later.{v}" for v in UNEVALUATED},
+        "C.sibling_arm_refused.no_credible_reading", "C.sibling_arm_refused.tripped",
+        "C.sibling_reset_refused.no_credible_reading", "C.unseen_stop_keeps_dwell",
+        "C.sibling_startup_not_licensed",
+    }
+    return r
+
+
+def check(rules: dict, corpus: dict) -> str:
+    if corpus.get("contract") != "safety-profile/v2" or corpus.get("version") != "v2":
+        refuse("the corpus names another contract")
+    if set(corpus) != {"contract", "version", "comment", "fixtures", "activation_order", "rejection_reason_order",
+                       "profile_load_cases", "activation_cases", "evaluation_cases", "lifecycle_cases"}:
+        refuse(f"unexpected top-level keys {sorted(corpus)}")
+    order = [a["verdict"] for a in rules["activation"] if a["verdict"] != "not_eligible"]
+    if corpus["activation_order"] != order:
+        refuse(f"the corpus activation order {corpus['activation_order']} is not the text's {order}")
+    if corpus["rejection_reason_order"] != rules["reasons"]:
+        refuse(f"the corpus rejection order {corpus['rejection_reason_order']} is not the text's {rules['reasons']}")
+    names = [c["name"] for k in ("profile_load_cases", "activation_cases", "evaluation_cases", "lifecycle_cases")
+             for c in corpus[k]]
+    if len(names) != len(set(names)):
+        refuse("duplicate case names")
+    fixtures = fixtures_of(rules, corpus)
+    seen: set = set()
+    check_load(rules, corpus, seen)
+    check_activation(rules, corpus, fixtures, seen)
+    check_evaluation(rules, corpus, fixtures, seen)
+    check_lifecycle(rules, corpus, fixtures, seen)
+    gaps = sorted(required(rules) - seen)
+    if gaps:
+        refuse(f"the corpus does not cover {gaps}")
+    return (f"{len(corpus['profile_load_cases'])} load, {len(corpus['activation_cases'])} activation, "
+            f"{len(corpus['evaluation_cases'])} evaluation and {len(corpus['lifecycle_cases'])} lifecycle cases")
+
+
+# ---------------------------------------------------------------------------------------------------- mutations
+
+
+def corpus_mutants(corpus: dict) -> list[tuple[str, dict]]:
+    out: list[tuple[str, dict]] = []
+
+    def add(name: str, edit: Callable[[dict], None]) -> None:
+        c = copy.deepcopy(corpus)
+        edit(c)
+        out.append((name, c))
+
+    sections = ("profile_load_cases", "activation_cases", "evaluation_cases", "lifecycle_cases")
+    for section in sections:
+        for i, case in enumerate(corpus[section]):
+            add(f"drop {case['name']}", lambda c, s=section, j=i: c[s].pop(j))
+    for i, case in enumerate(corpus["profile_load_cases"]):
+        flip = "loaded" if case["expect"] == "malformed_profile" else "malformed_profile"
+        add(f"{case['name']} expects {flip}", lambda c, j=i, f=flip: c["profile_load_cases"][j].update(expect=f))
+    for i, case in enumerate(corpus["activation_cases"]):
+        flip = "start" if case["expect"]["startup"] == "refuse" else "refuse"
+        add(f"{case['name']} startup {flip}",
+            lambda c, j=i, f=flip: c["activation_cases"][j]["expect"].update(startup=f))
+        for r in range(len(case["expect"]["refused"])):
+            add(f"{case['name']} refusal renamed", lambda c, j=i, k=r: c["activation_cases"][j]["expect"]["refused"][
+                k].update(verdict="unit_mismatch"))
+        for r in range(len(case["expect"]["activated"])):
+            add(f"{case['name']} clear point moved", lambda c, j=i, k=r: c["activation_cases"][j]["expect"][
+                "activated"][k].update(clear_point=c["activation_cases"][j]["expect"]["activated"][k][
+                    "trip_point"]))
+    for i, case in enumerate(corpus["evaluation_cases"]):
+        other = "no_trip" if case["expect"]["verdict"] != "no_trip" else "trip"
+        add(f"{case['name']} verdict {other}",
+            lambda c, j=i, o=other: c["evaluation_cases"][j]["expect"].update(verdict=o))
+        add(f"{case['name']} beyond flipped", lambda c, j=i: c["evaluation_cases"][j]["expect"].update(
+            beyond_clear_point=not c["evaluation_cases"][j]["expect"]["beyond_clear_point"]))
+        if "operating_state" in case["expect"]:
+            st = "unknown" if case["expect"]["operating_state"] != "unknown" else "running"
+            add(f"{case['name']} operating state {st}",
+                lambda c, j=i, s=st: c["evaluation_cases"][j]["expect"].update(operating_state=s))
+    for i, case in enumerate(corpus["lifecycle_cases"]):
+        for k, e in enumerate(case["events"]):
+            tag = f"{case['name']} event {k}"
+
+            def ev(c: dict, j: int = i, n: int = k) -> dict:
+                return c["lifecycle_cases"][j]["events"][n]
+
+            for pid, s in e["expect_states"].items():
+                o = "tripped" if s != "tripped" else "armed"
+                add(f"{tag} state {o}", lambda c, p=pid, x=o, f=ev: f(c)["expect_states"].update({p: x}))
+            for pid, v in e.get("expect_verdicts", {}).items():
+                o = "no_trip" if v != "no_trip" else "trip"
+                add(f"{tag} verdict {o}", lambda c, p=pid, x=o, f=ev: f(c)["expect_verdicts"].update({p: x}))
+            if "expect_outcome" in e:
+                o = None if e["expect_outcome"] else (
+                    "close_protected_circuit" if e["event"] != "reading" else "open_protected_circuit")
+                add(f"{tag} outcome {o}", lambda c, x=o, f=ev: f(c).update(expect_outcome=x))
+            if "expect_startup_command" in e:
+                o = None if e["expect_startup_command"] else "de_energised"
+                add(f"{tag} startup command {o}", lambda c, x=o, f=ev: f(c).update(expect_startup_command=x))
+            if "expect_refusal" in e:
+                o = "not_clear" if e["expect_refusal"] != "not_clear" else "condition_active"
+                if e["event"] == "arm_attempt":
+                    o = "safety_path_unconfirmed" if e["expect_refusal"] != "safety_path_unconfirmed" else "tripped"
+                add(f"{tag} refusal {o}", lambda c, x=o, f=ev: f(c).update(expect_refusal=x))
+                add(f"{tag} refusal dropped", lambda c, f=ev: f(c).pop("expect_refusal"))
+            elif e["event"] in ("reset_attempt", "arm_attempt"):
+                add(f"{tag} refused not_clear", lambda c, f=ev: f(c).update(expect_refusal="not_clear"))
+    return out
+
+
+MODEL_MUTANTS = (
+    "startup reads only the first pair",
+    "lower_bound admits any kind's fields", "threshold optional", "boolean threshold accepted",
+    "boolean band accepted", "zero band accepted", "negative band accepted", "boolean dwell accepted",
+    "float dwell accepted", "dwell floor exclusive", "dwell ceiling exclusive", "band and dwell independent",
+    "clear point on the hazard side", "check 6 range exclusive", "check 6 ignores clear",
+    "checks 8 to 10 read upper kinds", "independence absent passes", "check 10 before check 8",
+    "check 10 before check 9", "check 8 before check 7", "development is hardened", "independence does not block",
+    "always_energised unknown", "boolean input accepted", "any input value credible", "input quality ignored",
+    "max_age exclusive", "input age ignored", "operating state before credibility", "operating state ignored",
+    "comparison inclusive", "range before comparison", "beyond ignores the verdict", "beyond inclusive",
+    "dwell ignored", "dwell exclusive", "clear ignores the state at reset",
+    "restart keeps armed", "latched trip commands again", "trip does not cancel startup",
+    "dwell survives restart", "readings survive restart", "gap inclusive", "gap ignored",
+    "unevaluated keeps the dwell", "rejected keeps the dwell", "unevaluated arms", "completed dwell closes",
+    "unevaluated licenses startup", "reset staleness inclusive", "reset staleness ignored",
+    "not_clear before condition_active", "reset arms one pair",
+    "arming ignores sibling lower pairs", "arming accepts an earlier evaluated reading",
+    "arming tripped by the named pair only", "reset ignores untripped lower pairs",
+    "reset ignores the lower pairs' latest verdict", "input between readings ends the dwell",
+)
+# Known survivors, none today. An entry names a rule this checker models and the corpus does not exercise;
+# --mutations confirms each still survives, so an entry is removed, and the mutant moved to MODEL_MUTANTS, as soon
+# as the corpus covers it.
+UNCOVERED_MODEL: dict[str, str] = {}
+UNCOVERED_TEXT: dict[str, str] = {}
+# Cases whose every tagged item another case also carries: dropping one alone leaves coverage intact.
+REDUNDANT_CASES = {
+    "lower_bound_with_clear_band_loads": "clear_dwell_at_one_loads and clear_dwell_at_its_ceiling_loads",
+    "demand_input_activates": "lower_clear_point_at_range_max_activates and two_kinds_on_one_zone",
+    "unknown_state_holds_the_trip": "dwell_ended_by_unknown_state",
+    "completed_dwell_commands_nothing": "always_energised_bus_dwell and others",
+    "stopped_never_trips": "sibling_arm_needs_the_lower_pair_evaluated",
+}
+
+
+def text_mutants(text: str) -> list[tuple[str, str]]:
+    out = []
+    flat = collapse(text)
+
+    def swap(name: str, old: str, new: str) -> None:
+        if old not in flat:
+            refuse(f"text mutant {name!r} finds nothing to change")
+        out.append((name, flat.replace(old, new, 1)))
+
+    swap("reset order: not_clear before condition_active",
+         "`condition_active` when the most recent such reading satisfies a tripped pair's condition, and `not_clear`",
+         "`not_clear` when the most recent such reading satisfies a tripped pair's condition, and `condition_active`")
+    swap("reset order: not_clear before no_credible_reading",
+         "`orphaned` when a tripped pair is orphaned (see *Orphans and adoption* below), `no_credible_reading`",
+         "`orphaned` when a tripped pair is orphaned (see *Orphans and adoption* below), `not_clear`")
+    swap("activation: check 10 before check 8",
+         "| 8 | `lower_bound`: the zone carries `operating_condition` | `operating_condition_missing` |",
+         "| 8 | `lower_bound`: the zone's `observed_independent_of_outcome` is `true` | `observed_not_independent` |")
+    swap("activation: check 10 for every kind",
+         "| 10 | `lower_bound`: the zone's `observed_independent_of_outcome`",
+         "| 10 | the zone's `observed_independent_of_outcome`")
+    swap("activation: check 6 without the clear point",
+         "and the [clear point](#clear-band) too where the profile declares `clear_band`", "")
+    swap("clear point on the hazard side", "`trip point + clear_band` for `lower_bound`",
+         "`trip point − clear_band` for `lower_bound`")
+    swap("lower_bound compares upward", "| `reading < trip point`, evaluated only while",
+         "| `reading > trip point`, evaluated only while")
+    swap("dwell ceiling raised", "`1` to `3600000`", "`1` to `3600001`")
+    swap("dwell floor raised", "`1` to `3600000`", "`2` to `3600000`")
+    swap("observed_not_independent does not block startup",
+         "`operating_input_not_independent`, `observed_not_independent`) —", "`operating_input_not_independent`) —")
+    swap("rejection order: zero_quality first", "`boolean`, `non_numeric`, `non_finite`, `unit_mismatch`, "
+         "`zero_quality`", "`zero_quality`, `boolean`, `non_numeric`, `non_finite`, `unit_mismatch`")
+    swap("arming order: no_credible_reading before safety_path_unconfirmed",
+         "| `safety_path_unconfirmed` | Hardened startup has not confirmed, since the last start, that the zone's "
+         "actuator can be driven to the outcome | | `no_credible_reading` |",
+         "| `no_credible_reading` | Hardened startup has not confirmed, since the last start, that the zone's "
+         "actuator can be driven to the outcome | | `safety_path_unconfirmed` |")
+    swap("arming order: no_credible_reading before tripped",
+         "| `tripped` | The zone is `tripped`. Only a reset leaves that state |",
+         "| `no_credible_reading` | The zone is `tripped`. Only a reset leaves that state |")
+    swap("lower_bound loses threshold", "| `lower_bound` | `threshold` | `threshold` |",
+         "| `lower_bound` | `multiplier` | `threshold` |")
+    flat = collapse(text)
+    for pin in PINS:
+        words = collapse(pin).split(" ")
+        broken = " ".join(words[:-1] + ["not", words[-1]]) if len(words) > 1 else pin + " not"
+        out.append((f"pin reworded: {pin[:50]!r}", flat.replace(collapse(pin), broken)))
+    return out
+
+
+def survives(rules: dict, corpus: dict) -> bool:
+    try:
+        check(rules, corpus)
+        return True
+    except Refused:
+        return False
+
+
+def mutations(text: str, rules: dict, corpus: dict) -> int:
+    survivors, stale = [], []
+    count = 0
+    for name, mutated in corpus_mutants(corpus):
+        if name.startswith("drop ") and name[5:] in REDUNDANT_CASES:
+            if survives(rules, mutated):
+                continue
+            stale.append(f"case {name[5:]!r} is now load-bearing")
+        count += 1
+        if survives(rules, mutated):
+            survivors.append(f"corpus mutant {name!r}")
+    for name in (*MODEL_MUTANTS, *UNCOVERED_MODEL):
+        MUTANTS.clear()
+        MUTANTS[name] = True
+        try:
+            alive = survives(rules, corpus)
+        finally:
+            MUTANTS.clear()
+        if name in UNCOVERED_MODEL:
+            if not alive:
+                stale.append(f"model mutant {name!r} is now refused")
+            continue
+        count += 1
+        if alive:
+            survivors.append(f"model mutant {name!r}")
+    for name, mutated_text in text_mutants(text):
+        try:
+            alive = survives(read_text(mutated_text), corpus)
+        except Refused:
+            alive = False
+        if name in UNCOVERED_TEXT:
+            if not alive:
+                stale.append(f"text mutant {name!r} is now refused")
+            continue
+        count += 1
+        if alive:
+            survivors.append(f"text mutant {name!r}")
+    if survivors:
+        refuse(f"{len(survivors)} mutants survived: " + "; ".join(survivors))
+    if stale:
+        refuse("the corpus now covers what this checker lists as uncovered; update the lists: " + "; ".join(stale))
+    return count
+
+
+def main(argv: list[str]) -> int:
+    if argv[1:] not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        text = CONTRACT.read_text(encoding="utf-8")
+        rules = read_text(text)
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        summary = check(rules, corpus)
+        if argv[1:] == ["--mutations"]:
+            summary += f"; {mutations(text, rules, corpus)} mutants refused"
+    except Refused as error:
+        print(f"safety-profile/v2 lower-bound corpus: {error}", file=sys.stderr)
+        return 1
+    print(f"safety-profile/v2 lower-bound corpus: {summary}, held to safety-profile/v2")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,792 @@
+#!/usr/bin/env python3
+"""Generate safety-profile/v2's lower-bound corpus, vectors/lower-bound-v2.json.
+
+safety-profile/v2 adds the `lower_bound` kind, evaluated only while the zone's
+commissioned operating condition holds; three activation refusals; the
+`operating_state_stopped` and `operating_state_unknown` verdicts; the clear
+band, which decides when a tripped pair is clear for reset; and reset by zone,
+refused with `not_clear` until every tripped pair on the zone is clear. This
+script writes the corpus for those rules. Each expectation is computed by the
+model below from the case's inputs; scripts/check-safety-profile-lower-bound-vectors-v2
+shares no code with it and recomputes every expectation from the contract.
+
+    python3 scripts/generate-safety-profile-lower-bound-vectors-v2          # write
+    python3 scripts/generate-safety-profile-lower-bound-vectors-v2 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "safety-profile" / "vectors" / "lower-bound-v2.json"
+
+LOW = "fixture.ac_undervoltage.v1"
+LOW_UNBANDED = "fixture.ac_undervoltage_unbanded.v1"
+HIGH = "fixture.overvoltage_banded.v1"
+DC_LOW = "fixture.dc_bus_undervoltage.v1"
+OC_BANDED = "fixture.overcurrent_banded.v1"
+
+
+def profile(pid: str, quantity: str, unit: str, condition: dict) -> dict:
+    return {"v": 1, "id": pid, "status": "ratified",
+            "observes": {"quantity": quantity, "unit": unit},
+            "condition": condition, "outcome": "open_protected_circuit"}
+
+
+FIXTURES = [
+    profile(LOW, "voltage", "volt", {"kind": "lower_bound", "threshold": 190.0,
+                                     "clear_band": 5.0, "clear_dwell_ms": 3000}),
+    profile(LOW_UNBANDED, "voltage", "volt", {"kind": "lower_bound", "threshold": 190.0}),
+    profile(HIGH, "voltage", "volt", {"kind": "upper_bound", "threshold": 260.0,
+                                      "clear_band": 10.0, "clear_dwell_ms": 3000}),
+    profile(DC_LOW, "dc_voltage", "volt", {"kind": "lower_bound", "threshold": 44.0,
+                                           "clear_band": 2.0, "clear_dwell_ms": 10000}),
+    profile(OC_BANDED, "current", "ampere", {"kind": "upper_capacity_multiplier",
+                                             "capacity_parameter": "rated_capacity_amps",
+                                             "multiplier": 2.0, "clear_band": 4.0,
+                                             "clear_dwell_ms": 5000}),
+]
+BY_ID = {p["id"]: p for p in FIXTURES}
+
+ACTIVATION_ORDER = ["pending_ratification", "unit_mismatch", "direction_unsupported",
+                    "parameter_mismatch", "trip_point_unobservable", "undemonstrated_binding",
+                    "operating_condition_missing", "operating_input_not_independent",
+                    "observed_not_independent"]
+REJECTION_ORDER = ["boolean", "non_numeric", "non_finite", "unit_mismatch", "zero_quality",
+                   "out_of_range"]
+
+DEMAND = {"kind": "operating_input", "sensor_id": "pump-run-demand", "running_value": 1,
+          "stopped_value": 0, "max_age_ms": 1500, "source": "demand"}
+ALWAYS = {"kind": "always_energised"}
+
+
+# ---------------------------------------------------------------- the model
+
+
+def trip_point(p: dict, zone: dict) -> float:
+    c = p["condition"]
+    if c["kind"] == "upper_capacity_multiplier":
+        return zone["rated_capacity"]["value"] * c["multiplier"]
+    return c["threshold"]
+
+
+def clear_point(p: dict, tp: float) -> float | None:
+    c = p["condition"]
+    if "clear_band" not in c:
+        return None
+    return tp + c["clear_band"] if c["kind"] == "lower_bound" else tp - c["clear_band"]
+
+
+def activation(p: dict, zone: dict) -> str | None:
+    """The first refusal for an eligible pair, or None when it activates."""
+    s, c = zone["sensor"], p["condition"]
+    if p["status"] != "ratified":
+        return "pending_ratification"
+    if s["unit"] != p["observes"]["unit"]:
+        return "unit_mismatch"
+    if s["direction"] != "positive_is_load_draw":
+        return "direction_unsupported"
+    if c["kind"] == "upper_capacity_multiplier" and \
+            zone["rated_capacity"]["parameter"] != c["capacity_parameter"]:
+        return "parameter_mismatch"
+    tp = trip_point(p, zone)
+    cp = clear_point(p, tp)
+    if not s["range_min"] <= tp <= s["range_max"] or \
+            (cp is not None and not s["range_min"] <= cp <= s["range_max"]):
+        return "trip_point_unobservable"
+    if zone["proof_method"] == "undemonstrated":
+        return "undemonstrated_binding"
+    if c["kind"] == "lower_bound":
+        oc = zone.get("operating_condition")
+        if oc is None:
+            return "operating_condition_missing"
+        if oc["kind"] == "operating_input" and oc["source"] != "demand":
+            return "operating_input_not_independent"
+        if zone.get("observed_independent_of_outcome") is not True:
+            return "observed_not_independent"
+    return None
+
+
+def operating_state(oc: dict | None, latest: dict | None, now_ms: int) -> str:
+    if oc is None or oc["kind"] == "always_energised":
+        return "running"
+    if latest is None:
+        return "unknown"
+    v, q = latest["value"], latest["quality"]
+    credible = (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+                and v in (oc["running_value"], oc["stopped_value"])
+                and isinstance(q, (int, float)) and not isinstance(q, bool) and q > 0)
+    if not credible or now_ms - latest["received_at_ms"] > oc["max_age_ms"]:
+        return "unknown"
+    return "running" if v == oc["running_value"] else "stopped"
+
+
+def credibility(p: dict, reading: dict) -> str | None:
+    v = reading["value"]
+    if isinstance(v, bool):
+        return "boolean"
+    if not isinstance(v, (int, float)):
+        return "non_numeric"
+    if not math.isfinite(v):
+        return "non_finite"
+    if reading["unit"] != p["observes"]["unit"]:
+        return "unit_mismatch"
+    q = reading.get("quality")
+    if isinstance(q, bool) or not isinstance(q, (int, float)) or not q > 0:
+        return "zero_quality"
+    return None
+
+
+def evaluate(p: dict, zone: dict, reading: dict, state: str) -> tuple[str, str | None]:
+    reason = credibility(p, reading)
+    if reason:
+        return "rejected_input", reason
+    lower = p["condition"]["kind"] == "lower_bound"
+    if lower and state == "stopped":
+        return "operating_state_stopped", None
+    if lower and state == "unknown":
+        return "operating_state_unknown", None
+    tp, v, s = trip_point(p, zone), reading["value"], zone["sensor"]
+    if (v < tp) if lower else (v > tp):
+        return "trip", None
+    if not s["range_min"] <= v <= s["range_max"]:
+        return "rejected_input", "out_of_range"
+    return "no_trip", None
+
+
+def beyond(p: dict, zone: dict, value: float, verdict: str) -> bool:
+    cp = clear_point(p, trip_point(p, zone))
+    if verdict != "no_trip" or cp is None:
+        return False
+    return value > cp if p["condition"]["kind"] == "lower_bound" else value < cp
+
+
+# ------------------------------------------------------------ the corpus
+
+
+def zone(quantity="voltage", unit="volt", range_min=0.0, range_max=300.0, oc=None,
+         independent=True, proof="actuate_and_observe", capacity=10.0, direction=None,
+         zone_id="pump-supply", sensor_id="supply-voltage") -> dict:
+    z = {"zone_id": zone_id,
+         "sensor": {"sensor_id": sensor_id, "quantity": quantity, "unit": unit,
+                    "range_min": range_min, "range_max": range_max,
+                    "direction": direction or "positive_is_load_draw"},
+         "rated_capacity": {"parameter": "rated_capacity_amps", "value": capacity},
+         "proof_method": proof}
+    if oc is not None:
+        z["operating_condition"] = copy.deepcopy(oc)
+    if independent is not None:
+        z["observed_independent_of_outcome"] = independent
+    return z
+
+
+def load_cases() -> list[dict]:
+    low = copy.deepcopy(BY_ID[LOW])
+
+    def edited(**cond) -> dict:
+        p = copy.deepcopy(low)
+        for k, v in cond.items():
+            if v is None:
+                p["condition"].pop(k)
+            else:
+                p["condition"][k] = v
+        return p
+
+    def case(name, note, profiles, expect):
+        return {"name": name, "note": note, "profiles": profiles, "expect": expect}
+
+    cases = [
+        case("lower_bound_with_clear_band_loads", "A lower_bound profile with a clear band.",
+             [low], "loaded"),
+        case("lower_bound_without_clear_band_loads", "The clear band is optional.",
+             [copy.deepcopy(BY_ID[LOW_UNBANDED])], "loaded"),
+        case("clear_band_on_upper_bound_loads", "A clear band may be declared on any kind.",
+             [copy.deepcopy(BY_ID[HIGH])], "loaded"),
+        case("clear_band_on_capacity_multiplier_loads",
+             "A clear band may be declared on any kind.", [copy.deepcopy(BY_ID[OC_BANDED])],
+             "loaded"),
+        case("clear_dwell_at_its_ceiling_loads", "clear_dwell_ms at 3600000.",
+             [edited(clear_dwell_ms=3600000)], "loaded"),
+        case("clear_dwell_at_one_loads", "clear_dwell_ms at 1.", [edited(clear_dwell_ms=1)],
+             "loaded"),
+    ]
+    refused = [
+        ("clear_band_without_dwell", "clear_dwell_ms is present exactly when clear_band is.",
+         edited(clear_dwell_ms=None)),
+        ("dwell_without_clear_band", "clear_dwell_ms is present exactly when clear_band is.",
+         edited(clear_band=None)),
+        ("clear_band_zero", "clear_band is greater than zero.", edited(clear_band=0.0)),
+        ("clear_band_negative", "clear_band is greater than zero.", edited(clear_band=-5.0)),
+        ("clear_band_boolean", "clear_band is a number, never a boolean.",
+         edited(clear_band=True)),
+        ("clear_band_string", "clear_band is a number.", edited(clear_band="5.0")),
+        ("clear_dwell_zero", "clear_dwell_ms is at least 1.", edited(clear_dwell_ms=0)),
+        ("clear_dwell_above_ceiling", "clear_dwell_ms is at most 3600000.",
+         edited(clear_dwell_ms=3600001)),
+        ("clear_dwell_float", "clear_dwell_ms is an integer; 3000.0 is not 3000.",
+         edited(clear_dwell_ms=3000.0)),
+        ("clear_dwell_boolean", "clear_dwell_ms is an integer, never a boolean.",
+         edited(clear_dwell_ms=True)),
+        ("lower_bound_without_threshold", "lower_bound names threshold.",
+         edited(threshold=None)),
+        ("lower_bound_with_multiplier", "lower_bound admits threshold only, of its kind's fields.",
+         edited(multiplier=2.0)),
+        ("lower_bound_threshold_boolean", "threshold is a number, never a boolean.",
+         edited(threshold=False)),
+    ]
+    cases += [case(n, note, [p], "malformed_profile") for n, note, p in refused]
+    return cases
+
+
+def activation_case(name, note, profiles, zones, posture="production") -> dict:
+    activated, refused = [], []
+    for z in zones:
+        for pid in profiles:
+            p = BY_ID[pid]
+            if p["observes"]["quantity"] != z["sensor"]["quantity"]:
+                continue
+            verdict = activation(p, z)
+            if verdict is None:
+                tp = trip_point(p, z)
+                activated.append({"zone_id": z["zone_id"], "profile": pid, "trip_point": tp,
+                                  "clear_point": clear_point(p, tp)})
+            else:
+                refused.append({"zone_id": z["zone_id"], "profile": pid, "verdict": verdict})
+    hardened = posture in ("staging", "production")
+    startup = "refuse" if hardened and any(
+        r["verdict"] != "pending_ratification" for r in refused) else "start"
+    return {"name": name, "note": note, "posture": posture, "profiles": profiles,
+            "zones": zones,
+            "expect": {"activated": activated, "refused": refused, "startup": startup}}
+
+
+def activation_cases() -> list[dict]:
+    feedback = dict(DEMAND, source="feedback")
+    return [
+        activation_case("always_energised_bus_activates",
+                        "A DC bus asserted always energised, its sensor independent of the "
+                        "outcome.", [DC_LOW],
+                        [zone("dc_voltage", range_max=60.0, oc=ALWAYS, zone_id="dc-bus",
+                              sensor_id="bus-voltage")]),
+        activation_case("demand_input_activates",
+                        "An AC supply with a demand input, measured upstream.", [LOW],
+                        [zone(oc=DEMAND)]),
+        activation_case("operating_condition_missing_refused",
+                        "No operating condition: a stopped load cannot be told from a hazard.",
+                        [LOW], [zone(oc=None)]),
+        activation_case("feedback_input_refused",
+                        "A feedback input turns stopped when the trip opens the circuit.",
+                        [LOW], [zone(oc=feedback)]),
+        activation_case("independence_not_asserted_refused",
+                        "The zone does not assert that its sensor is upstream.", [LOW],
+                        [zone(oc=DEMAND, independent=None)]),
+        activation_case("independence_false_refused",
+                        "false means the same as absence.", [LOW],
+                        [zone(oc=DEMAND, independent=False)]),
+        activation_case("missing_condition_decided_before_independence",
+                        "Neither fact: check 8 decides first.", [LOW],
+                        [zone(oc=None, independent=None)]),
+        activation_case("feedback_decided_before_independence",
+                        "A feedback input and no independence: check 9 decides first.", [LOW],
+                        [zone(oc=feedback, independent=None)]),
+        activation_case("undemonstrated_decided_before_operating_condition",
+                        "An undemonstrated zone with no operating condition: check 7 decides "
+                        "first.", [LOW], [zone(oc=None, proof="undemonstrated")]),
+        activation_case("lower_clear_point_above_range_refused",
+                        "190 + 5 = 195 lies above a 192 V full scale.", [LOW],
+                        [zone(oc=DEMAND, range_max=192.0)]),
+        activation_case("lower_clear_point_at_range_max_activates",
+                        "The clear point at full scale is within the closed range.", [LOW],
+                        [zone(oc=DEMAND, range_max=195.0)]),
+        activation_case("upper_clear_point_below_range_refused",
+                        "20 − 4 = 16 lies below a sensor whose range starts at 18 A.",
+                        [OC_BANDED],
+                        [zone("current", "ampere", range_min=18.0, range_max=30.0,
+                              zone_id="main-distribution", sensor_id="load-current")]),
+        activation_case("upper_pair_needs_no_operating_condition",
+                        "Checks 8 to 10 read nothing for an upper-bound kind.", [HIGH],
+                        [zone(oc=None, independent=None)]),
+        activation_case("refusal_in_development_starts",
+                        "Development posture starts with the pair refused.", [LOW],
+                        [zone(oc=None)], posture="development"),
+        activation_case("two_kinds_on_one_zone",
+                        "An upper and a lower bound on one voltage zone, each with a clear "
+                        "point.", [LOW, HIGH], [zone(oc=DEMAND)]),
+    ]
+
+
+def evaluation_case(name, note, pid, z, reading_value, input_reading, evaluated_at_ms=10000,
+                    quality=1.0, unit="volt") -> dict:
+    p = BY_ID[pid]
+    reading = {"value": reading_value, "unit": unit, "quality": quality}
+    state = operating_state(z.get("operating_condition"), input_reading, evaluated_at_ms) \
+        if p["condition"]["kind"] == "lower_bound" else None
+    verdict, reason = evaluate(p, z, reading, state or "running")
+    tp = trip_point(p, z)
+    expect = {"verdict": verdict}
+    if reason:
+        expect["reason"] = reason
+    if state is not None:
+        expect["operating_state"] = state
+    expect["beyond_clear_point"] = beyond(p, z, reading_value, verdict) \
+        if isinstance(reading_value, float) else False
+    return {"name": name, "note": note, "profile": pid, "zone": z, "input": input_reading,
+            "evaluated_at_ms": evaluated_at_ms, "reading": reading, "trip_point": tp,
+            "clear_point": clear_point(p, tp), "expect": expect}
+
+
+def evaluation_cases() -> list[dict]:
+    z = zone(oc=DEMAND)
+    run = {"value": 1, "quality": 1.0, "received_at_ms": 9500}
+    stop = {"value": 0, "quality": 1.0, "received_at_ms": 9500}
+    up, down = math.inf, -math.inf
+    high_zone = zone(oc=None, independent=None)
+    E = evaluation_case
+    return [
+        E("lower_at_trip_point_no_trip", "190 is not below 190: the comparison is strict.",
+          LOW, z, 190.0, run),
+        E("lower_just_below_trip_point_trips", "The largest double below 190 trips.",
+          LOW, z, math.nextafter(190.0, down), run),
+        E("lower_just_above_trip_point_no_trip", "The smallest double above 190.",
+          LOW, z, math.nextafter(190.0, up), run),
+        E("lower_below_range_min_trips", "A reading below full scale's floor still lies "
+          "below the trip point.", LOW, z, -3.0, run),
+        E("lower_above_range_max_out_of_range", "Above full scale on the non-hazard side.",
+          LOW, z, 300.5, run),
+        E("lower_at_clear_point_not_beyond", "195 is the clear point, not beyond it.",
+          LOW, z, 195.0, run),
+        E("lower_just_above_clear_point_beyond", "The smallest double above 195.",
+          LOW, z, math.nextafter(195.0, up), run),
+        E("lower_just_below_clear_point_not_beyond", "The largest double below 195: no_trip, "
+          "and not beyond the clear point.", LOW, z, math.nextafter(195.0, down), run),
+        E("upper_at_clear_point_not_beyond", "250 is the upper clear point, 260 − 10.",
+          HIGH, high_zone, 250.0, None),
+        E("upper_just_below_clear_point_beyond", "The largest double below 250.",
+          HIGH, high_zone, math.nextafter(250.0, down), None),
+        E("upper_just_above_clear_point_not_beyond", "The smallest double above 250.",
+          HIGH, high_zone, math.nextafter(250.0, up), None),
+        E("stopped_is_not_evaluated", "100 V would trip a running pair; stopped, nothing is "
+          "evaluated, and the verdict is not no_trip.", LOW, z, 100.0, stop),
+        E("stopped_safe_reading_is_not_no_trip", "A safe reading while stopped is still "
+          "operating_state_stopped.", LOW, z, 230.0, stop),
+        E("input_missing_unknown", "No input reading since the last start.", LOW, z, 100.0,
+          None),
+        E("input_stale_unknown", "The input's latest reading is 1501 ms old, past 1500.",
+          LOW, z, 100.0, dict(run, received_at_ms=8499)),
+        E("input_at_max_age_running", "Exactly 1500 ms old is still fresh.", LOW, z, 100.0,
+          dict(run, received_at_ms=8500)),
+        E("input_value_neither_state_unknown", "2 is neither running_value nor stopped_value.",
+          LOW, z, 100.0, dict(run, value=2)),
+        E("input_zero_quality_unknown", "An input reading of zero quality is not credible.",
+          LOW, z, 100.0, dict(run, quality=0.0)),
+        E("input_boolean_unknown", "true is not the number 1.", LOW, z, 100.0,
+          dict(run, value=True)),
+        E("not_credible_under_stopped_is_rejected", "Credibility is decided before the "
+          "operating state.", LOW, z, 100.0, stop, quality=0.0),
+        E("always_energised_lower_trips", "always_energised always holds.", DC_LOW,
+          zone("dc_voltage", range_max=60.0, oc=ALWAYS, zone_id="dc-bus",
+               sensor_id="bus-voltage"), 40.0, None),
+    ]
+
+
+class Zone:
+    """The lifecycle model: one zone, its pairs' trip states, dwells and last credible verdicts."""
+
+    def __init__(self, case: dict):
+        self.z = case["zone"]
+        self.profiles = [BY_ID[pid] for pid in case["profiles"]]
+        self.bound = case["loss_bound_ms"]
+        self.states = {p["id"]: "inactive" for p in self.profiles}
+        self.boot()
+
+    def boot(self):
+        self.deferred = self.z.get("de_energised_terminal_state") == "closed"
+        self.path_confirmed = False
+        self.evaluated = {p["id"]: False for p in self.profiles}  # a credible reading evaluated
+        self.input = None
+        self.last_reading_ms = None
+        self.dwell = {p["id"]: None for p in self.profiles}
+        self.last_credible = {p["id"]: None for p in self.profiles}  # verdict of the latest
+
+    def op_state(self, now):
+        return operating_state(self.z.get("operating_condition"), self.input, now)
+
+    def reading(self, e):
+        now, out = e["at_ms"], {}
+        if self.last_reading_ms is not None and now - self.last_reading_ms > self.bound:
+            self.dwell = {k: None for k in self.dwell}
+        self.last_reading_ms = now
+        reading = {"value": e["value"], "unit": e.get("unit", "volt"),
+                   "quality": e.get("quality", 1.0)}
+        tripped_now = False
+        for p in self.profiles:
+            pid = p["id"]
+            lower = p["condition"]["kind"] == "lower_bound"
+            verdict, _ = evaluate(p, self.z, reading, self.op_state(now) if lower else "running")
+            out[pid] = verdict
+            if credibility(p, reading) is None:
+                self.last_credible[pid] = verdict
+                if verdict not in ("operating_state_stopped", "operating_state_unknown"):
+                    self.evaluated[pid] = True
+            if beyond(p, self.z, e["value"], verdict):
+                if self.dwell[pid] is None:
+                    self.dwell[pid] = now
+            else:
+                self.dwell[pid] = None
+            if verdict == "trip" and self.states[pid] != "tripped":
+                self.states[pid] = "tripped"
+                tripped_now = True
+        startup = None
+        if self.deferred:
+            if any(s == "tripped" for s in self.states.values()):
+                self.deferred = False
+            elif all(v == "no_trip" for v in out.values()):
+                self.deferred, startup = False, "de_energised"
+        return out, "open_protected_circuit" if tripped_now else None, startup
+
+    def lower_unevaluated(self) -> bool:
+        """A lower_bound pair on the zone has not evaluated the zone's latest credible reading."""
+        return any(p["condition"]["kind"] == "lower_bound"
+                   and self.last_credible[p["id"]] in (None, "operating_state_stopped",
+                                                       "operating_state_unknown")
+                   for p in self.profiles)
+
+    def arm(self, pid):
+        if any(s == "tripped" for s in self.states.values()):
+            return "tripped", None
+        if not self.path_confirmed:
+            return "safety_path_unconfirmed", None
+        if not self.evaluated[pid] or self.lower_unevaluated():
+            return "no_credible_reading", None
+        self.states[pid] = "armed"
+        return None, "close_protected_circuit"
+
+    def clear(self, p, now) -> bool:
+        pid, c = p["id"], p["condition"]
+        if "clear_band" in c:
+            start = self.dwell[pid]
+            if start is None or self.last_reading_ms - start < c["clear_dwell_ms"]:
+                return False
+        if c["kind"] == "lower_bound" and self.op_state(now) != "running":
+            return False
+        return True
+
+    def reset(self, e):
+        now = e["at_ms"]
+        if self.last_reading_ms is not None and now - self.last_reading_ms > self.bound:
+            self.dwell = {k: None for k in self.dwell}
+        tripped = [p for p in self.profiles if self.states[p["id"]] == "tripped"]
+        if not tripped:
+            return "not_tripped", None
+        if any(self.last_credible[p["id"]] is None for p in tripped) or self.lower_unevaluated():
+            return "no_credible_reading", None
+        if any(self.last_credible[p["id"]] == "trip" for p in tripped):
+            return "condition_active", None
+        if not all(self.clear(p, now) for p in tripped):
+            return "not_clear", None
+        for p in tripped:
+            self.states[p["id"]] = "armed"
+        return None, "close_protected_circuit"
+
+    def restart(self):
+        self.states = {k: ("tripped" if v == "tripped" else "inactive")
+                       for k, v in self.states.items()}
+        self.boot()
+
+
+def lifecycle_case(name, note, profiles, z, events, loss_bound_ms=2000) -> dict:
+    case = {"name": name, "note": note, "profiles": profiles, "zone": z,
+            "loss_bound_ms": loss_bound_ms, "events": []}
+    m = Zone(case)
+    for e in events:
+        e = dict(e)
+        kind = e["event"]
+        if kind == "input":
+            m.input = {"value": e["value"], "quality": e.get("quality", 1.0),
+                       "received_at_ms": e["at_ms"]}
+        elif kind == "reading":
+            verdicts, outcome, startup = m.reading(e)
+            e["expect_verdicts"] = verdicts
+            e["expect_outcome"] = outcome
+            if "de_energised_terminal_state" in z:
+                e["expect_startup_command"] = startup
+        elif kind == "safety_path_confirmed":
+            m.path_confirmed = True
+        elif kind == "arm_attempt":
+            refusal, outcome = m.arm(e["profile"])
+            if refusal:
+                e["expect_refusal"] = refusal
+            e["expect_outcome"] = outcome
+        elif kind == "reset_attempt":
+            refusal, outcome = m.reset(e)
+            if refusal:
+                e["expect_refusal"] = refusal
+            e["expect_outcome"] = outcome
+        elif kind == "restart":
+            m.restart()
+        else:
+            raise SystemExit(f"unknown event {kind!r}")
+        e["expect_states"] = dict(m.states)
+        case["events"].append(e)
+    return case
+
+
+def inp(t, value=1, **kw):
+    return {"event": "input", "value": value, "at_ms": t, **kw}
+
+
+def rd(t, value, **kw):
+    return {"event": "reading", "value": value, "at_ms": t, **kw}
+
+
+def reset(t):
+    return {"event": "reset_attempt", "at_ms": t}
+
+
+def running_readings(times, value):
+    out = []
+    for t in times:
+        out += [inp(t), rd(t, value)]
+    return out
+
+
+def tripped_then(*rest):
+    """A demand-input zone tripped at t=1000 by 180 V, then the given events."""
+    return [inp(0), rd(0, 220.0), inp(1000), rd(1000, 180.0), *rest]
+
+
+def lifecycle_cases() -> list[dict]:
+    z = zone(oc=DEMAND)
+    L = lifecycle_case
+    cases = [
+        L("demand_input_stays_running_and_reset_becomes_eligible",
+          "The upstream voltage sags and trips the pair. The demand input stays running after "
+          "the circuit opens, the voltage recovers beyond the clear point, and once the dwell "
+          "has run its 3000 ms a reset arms the pair.",
+          [LOW], z, tripped_then(inp(1500), rd(1500, 170.0),
+                                 *running_readings([2000, 3000, 4000], 200.0), reset(4100),
+                                 *running_readings([5000], 200.0), reset(5100),
+                                 {"event": "restart", "at_ms": 5500})),
+        L("dwell_one_millisecond_short",
+          "The dwell has run 2999 ms at the latest reading: not clear.",
+          [LOW], z, tripped_then(*running_readings([2000, 3500, 4999], 200.0), reset(5000))),
+        L("dwell_ended_by_rejected_reading",
+          "A zero-quality reading mid-dwell ends it; the dwell restarts at the next reading "
+          "beyond the clear point.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000], 200.0),
+                                 inp(4000), rd(4000, 200.0, quality=0.0),
+                                 *running_readings([5000], 200.0), reset(5100),
+                                 *running_readings([6000, 7000, 8000], 200.0), reset(8100))),
+        L("dwell_ended_by_stopped_state",
+          "The input reports stopped mid-dwell: the reading is not evaluated, and the dwell "
+          "ends.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000], 200.0),
+                                 inp(4000, value=0), rd(4000, 200.0),
+                                 *running_readings([5000], 200.0), reset(5100))),
+        L("dwell_ended_by_unknown_state",
+          "The input goes silent past its 1500 ms age mid-dwell: the operating state is "
+          "unknown, the trip is held, and the dwell ends.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000], 200.0),
+                                 rd(4000, 200.0), rd(4600, 100.0),
+                                 *running_readings([5000], 200.0), reset(5100))),
+        L("dwell_ended_by_reading_at_clear_point",
+          "A reading at exactly 195 V is not beyond the clear point.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000], 200.0),
+                                 *running_readings([4000], 195.0),
+                                 *running_readings([5000], 200.0), reset(5100))),
+        L("dwell_ended_by_reading_gap",
+          "Two readings 2001 ms apart, past the 2000 ms measurement-loss bound.",
+          [LOW], z, tripped_then(*running_readings([2000, 2999], 200.0),
+                                 *running_readings([5000], 200.0), reset(5100))),
+        L("reading_gap_at_loss_bound_keeps_the_dwell",
+          "Two readings exactly 2000 ms apart, at the measurement-loss bound and not past it: "
+          "the dwell runs on and completes.",
+          [LOW], z, tripped_then(*running_readings([2000, 4000, 5000], 200.0), reset(5100))),
+        L("reset_at_loss_bound_after_latest_reading",
+          "A reset exactly 2000 ms after the latest reading finds the dwell running.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000, 4000, 5000], 200.0),
+                                 inp(7000), reset(7000))),
+        L("reset_past_loss_bound_after_latest_reading",
+          "A reset 2001 ms after the latest reading finds the reading stale, and the dwell "
+          "ended.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000, 4000, 5000], 200.0),
+                                 inp(7001), reset(7001))),
+        L("restart_mid_dwell",
+          "A restart ends the dwell, which is not durable. The trip reloads; the first reset "
+          "after it has no credible reading, and the dwell runs again from the first reading "
+          "after the restart.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000], 200.0),
+                                 {"event": "restart", "at_ms": 3500}, reset(3600),
+                                 *running_readings([4000, 5000], 200.0), reset(5100),
+                                 *running_readings([6000, 7000], 200.0), reset(7100))),
+        L("unknown_state_holds_the_trip",
+          "With the input silent, a reading far below the trip point is not evaluated: the "
+          "trip is held, nothing is commanded again, and reset is refused with "
+          "no_credible_reading.",
+          [LOW], z, tripped_then(rd(3000, 120.0), reset(3100))),
+        L("stopped_never_trips",
+          "A stopped input suspends a pair that has not tripped: a low reading moves nothing.",
+          [LOW], z, [inp(0, value=0), rd(0, 100.0), inp(1000), rd(1000, 220.0)]),
+        L("two_tripped_profiles_reset_only_when_both_clear",
+          "An undervoltage trips the lower pair, then an overvoltage trips the upper pair. The "
+          "lower pair's dwell starts at the overvoltage reading, which lies beyond its clear "
+          "point; the upper pair's starts at 240 V. A reset while only the lower pair is "
+          "clear is refused; once both are, it arms both with one close.",
+          [LOW, HIGH], z,
+          [inp(0), rd(0, 220.0), inp(1000), rd(1000, 180.0), inp(2000), rd(2000, 270.0),
+           *running_readings([3000, 4000, 5000], 240.0), reset(5100),
+           *running_readings([6000], 240.0), reset(6100)]),
+        L("completed_dwell_commands_nothing",
+          "The dwell completes and readings stay clear: no close is commanded and the pair "
+          "stays tripped until a reset.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000, 4000, 5000, 6000, 7000],
+                                                   230.0), reset(7100))),
+        L("unbanded_lower_condition_active_then_not_clear",
+          "Without a clear band, a lower pair is refused reset with condition_active while "
+          "the latest reading lies below the trip point, with no_credible_reading while the "
+          "latest verdict is operating_state_stopped, with not_clear while the input is stale "
+          "at the attempt, and is reset once the input runs and the latest reading is safe.",
+          [LOW_UNBANDED], z,
+          [inp(0), rd(0, 220.0), inp(1000), rd(1000, 185.0), reset(1100),
+           inp(2000, value=0), rd(2000, 200.0), inp(2050), reset(2100),
+           inp(3000), rd(3000, 200.0), reset(4600), inp(4700), reset(4700)]),
+        L("always_energised_bus_dwell",
+          "A DC bus asserted always energised trips below 44 V and clears after 10000 ms "
+          "beyond 46 V.",
+          [DC_LOW], zone("dc_voltage", range_max=60.0, oc=ALWAYS, zone_id="dc-bus",
+                         sensor_id="bus-voltage"),
+          [rd(0, 48.0), rd(1000, 42.0), *[rd(t, 47.0) for t in range(2000, 11001, 1000)],
+           reset(11500), rd(12000, 47.0), reset(12100)]),
+    ]
+    closed = dict(z, de_energised_terminal_state="closed")
+    cases += [
+        L("closed_terminal_startup_not_licensed_by_unevaluated_readings",
+          "A zone whose de-energised terminal state is closed defers its startup command. "
+          "Readings the pair gives operating_state_stopped or operating_state_unknown were not "
+          "evaluated, so they license no command; the first reading evaluated and found safe "
+          "does.",
+          [LOW], closed, [inp(0, value=0), rd(0, 220.0), rd(2000, 220.0), inp(2500),
+                          rd(2500, 220.0)]),
+        L("closed_terminal_startup_needs_the_sibling_lower_pair",
+          "A closed-terminal zone with an upper pair listed before a lower pair: a reading the upper pair "
+          "finds safe while the lower pair gives it operating_state_stopped licenses no "
+          "startup command; the first reading both pairs evaluate and find safe does.",
+          [HIGH, LOW], closed, [inp(0, value=0), rd(0, 220.0), inp(1000), rd(1000, 220.0)]),
+        L("closed_terminal_startup_cancelled_by_a_trip",
+          "A closed-terminal zone whose first evaluated reading trips never commands its "
+          "deferred startup command, and a later safe reading does not revive it.",
+          [LOW], closed, [inp(0), rd(0, 180.0), inp(1000), rd(1000, 220.0)]),
+        L("arming_needs_an_evaluated_reading",
+          "Readings given operating_state_stopped do not count as the credible reading arming "
+          "requires; a reading evaluated under a running input does.",
+          [LOW], z, [{"event": "arm_attempt", "profile": LOW, "at_ms": 0},
+                     {"event": "safety_path_confirmed", "at_ms": 0},
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 0},
+                     inp(100, value=0), rd(100, 220.0),
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 200},
+                     inp(300), rd(300, 220.0),
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 400},
+                     inp(500), rd(500, 180.0),
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 600}]),
+        L("arming_refused_after_a_later_unevaluated_reading",
+          "An evaluated reading does not stand in for a later one the pair did not evaluate: "
+          "after a stopped reading, and after an unknown one, arming is refused until the "
+          "pair evaluates again.",
+          [LOW], z, [{"event": "safety_path_confirmed", "at_ms": 0},
+                     inp(0), rd(0, 220.0),
+                     inp(100, value=0), rd(100, 220.0),
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 200},
+                     inp(300), rd(300, 220.0), rd(2000, 220.0),
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 2100},
+                     inp(2200), rd(2200, 220.0),
+                     {"event": "arm_attempt", "profile": LOW, "at_ms": 2300}]),
+        L("sibling_arm_needs_the_lower_pair_evaluated",
+          "With an upper and a lower pair on the zone, arming the upper pair closes the "
+          "zone's circuit, so it is refused while the lower pair's latest verdict is "
+          "operating_state_stopped, even though the upper pair found the reading safe.",
+          [LOW, HIGH], z, [{"event": "safety_path_confirmed", "at_ms": 0},
+                           inp(0, value=0), rd(0, 180.0),
+                           {"event": "arm_attempt", "profile": HIGH, "at_ms": 100},
+                           inp(1000), rd(1000, 220.0),
+                           {"event": "arm_attempt", "profile": HIGH, "at_ms": 1100}]),
+        L("sibling_arm_refused_while_the_lower_pair_is_tripped",
+          "Arming either pair closes the zone's circuit, so it is refused with tripped while "
+          "any pair on the zone is tripped.",
+          [LOW, HIGH], z, [{"event": "safety_path_confirmed", "at_ms": 0},
+                           inp(0), rd(0, 180.0),
+                           {"event": "arm_attempt", "profile": HIGH, "at_ms": 100}]),
+        L("sibling_reset_needs_the_lower_pair_evaluated",
+          "The upper pair trips at 280 V and its dwell completes at 180 V while the demand "
+          "input reports stopped, so the lower pair evaluates none of those readings. Demand "
+          "returns, and a reset before another reading is refused with no_credible_reading; "
+          "once a reading the lower pair evaluates and finds safe arrives, the reset closes "
+          "the circuit.",
+          [LOW, HIGH], z, [inp(0), rd(0, 220.0), inp(1000), rd(1000, 280.0),
+                           *[e for t in (2000, 3000, 4000, 5000)
+                             for e in (inp(t, value=0), rd(t, 180.0))],
+                           inp(5500), reset(5600),
+                           inp(6000), rd(6000, 220.0), reset(6100)]),
+        L("operating_input_sampled_at_readings",
+          "The demand input reports stopped and then running again between two readings. The "
+          "operating state is sampled with each reading, so the dwell runs on and the reset "
+          "succeeds.",
+          [LOW], z, tripped_then(*running_readings([2000, 3000], 200.0),
+                                 inp(3100, value=0), inp(3900),
+                                 *running_readings([4000, 5000], 200.0), reset(5100))),
+    ]
+    return cases
+
+
+def build() -> dict:
+    return {
+        "contract": "safety-profile/v2",
+        "version": "v2",
+        "comment": ("The lower-bound kind, the operating condition, the clear band and reset "
+                    "by zone of safety-profile/v2. Every profile a case names is a ratified "
+                    "fixture below, which exists only in this corpus. Times are the "
+                    "consumer's monotonic clock in milliseconds. An input event is a reading "
+                    "of the zone's operating input; a reading event is a reading of the "
+                    "zone's sensor, with unit volt and quality 1.0 unless it says otherwise. "
+                    "Lifecycle zones start with no durable trip, every pair inactive. A zone "
+                    "whose de_energised_terminal_state is closed defers its startup command, "
+                    "and its reading events carry expect_startup_command: de_energised when "
+                    "that reading licenses the command, null otherwise. A safety_path_confirmed "
+                    "event is hardened startup confirming the zone's actuator."),
+        "fixtures": copy.deepcopy(FIXTURES),
+        "activation_order": ACTIVATION_ORDER,
+        "rejection_reason_order": REJECTION_ORDER,
+        "profile_load_cases": load_cases(),
+        "activation_cases": activation_cases(),
+        "evaluation_cases": evaluation_cases(),
+        "lifecycle_cases": lifecycle_cases(),
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False, allow_nan=False) + "\n").encode()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator")
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
