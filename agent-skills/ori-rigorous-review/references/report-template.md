@@ -33,6 +33,24 @@ Skill: ori-rigorous-review <version, from the installed manifest>
 searched for. "Sweep: none" is allowed and needs its reason; it is written so
 it can be questioned, which an absence cannot.)
 
+### Simplicity
+
+Read: <the touched files and contract sections the pass examined>
+Deletes: <each deletable code path, branch, parameter, layer or option found:
+  deleted | kept, because <its caller or the guarantee resting on it> |
+  none found>
+Closed types: <each free string, boolean or flag set found that stands for a
+  closed set: closed, as <type or token set> | kept, because <reason> |
+  none found>
+Collapsed branches: <each branch pair found to collapse with nothing
+  observable changed: collapsed | kept, because <reason> | none found>
+
+(The pass covers only what the change touches. A deletion the change should
+make and did not is also a finding, with its severity. A deletion or closure
+that would remove a guarantee, or change what is accepted, is stated as a
+decision for the maintainer with a recommendation, as in *What you do with a
+finding*, and is not made.)
+
 ### Not verified
 
 - <what was simulated, deferred, host-only, unobservable, or dependent on
