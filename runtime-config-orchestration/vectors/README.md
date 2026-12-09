@@ -14,6 +14,11 @@ document (generation, content, whether it declares actuating hardware), the
 accepted binding (generation, `binding_seq`), any pending binding, whether an
 entitlement is held, and whether the latch is set.
 
+A provisioning document's `content` labels its signed payload's `config`
+member, the only part freshness compares at an equal generation. A document may
+also carry `signed_at_ms`, a label for that envelope value, which freshness
+never compares.
+
 Events are `startup` with a `posture`, `provisioning`, `binding`,
 `entitlement`, and `restart`. Each carries `expect`: the verdict, and the
 state view a consumer must report afterwards — generations held, pending
