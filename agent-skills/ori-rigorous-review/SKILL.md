@@ -58,6 +58,36 @@ maintainer. The lenses guide the questions and replace no proof obligation:
 correctness checks, independent oracles, class sweeps, mutation and the
 stopping rule all still apply.
 
+### Simplicity pass
+
+Delete before adding, and make invalid states unrepresentable, never at the
+cost of authority or security (see *Four lenses*). Ask three questions of
+every change under review, and record the answers in the report:
+
+1. **What can the change delete?** Code, branches, parameters, layers or
+   options with no current caller and no guarantee resting on them.
+2. **What should be a closed type?** A free string, boolean or flag
+   combination that stands for a closed set belongs in a closed type: an enum,
+   or a discriminated union matched exhaustively. In a contract, the
+   equivalent is a closed token set the contract names.
+3. **Which branches collapse** without changing anything observable?
+
+The pass has limits:
+
+- It covers only what the change already touches. It is never a campaign
+  across a repository.
+- A boundary stays even when it looks redundant. Layered fail-closed checks,
+  and refusals of published keys, are guarantees, not duplication. Keep such a
+  check, and test it on its own, so that it does not pass only because an
+  earlier check refused the input.
+- A deletion or a closure that removes a guarantee, or changes what a
+  consumer may send or will be accepted, is a design change, and goes to the
+  maintainer.
+- It sets no line-count target.
+
+Where a repository's linters or type checker already enforce one of these,
+cite them instead of restating their rules.
+
 ## Does this reach physical authority?
 
 Ori acts on the world, so one boundary sits above the rest: **the reviewed
