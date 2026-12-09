@@ -33,6 +33,18 @@ Skill: ori-rigorous-review <version, from the installed manifest>
 searched for. "Sweep: none" is allowed and needs its reason; it is written so
 it can be questioned, which an absence cannot.)
 
+### Simplicity
+
+Deletes: <what the change could delete, and whether it did | none, because
+  <reason>>
+Closed types: <free strings, booleans or flags that stand for a closed set,
+  and whether they became one | none, because <reason>>
+Collapsed branches: <branches that collapse with nothing observable changed |
+  none, because <reason>>
+
+(The pass covers only what the change touches. A deletion that would remove a
+guarantee is recorded here as a design question for the maintainer, not made.)
+
 ### Not verified
 
 - <what was simulated, deferred, host-only, unobservable, or dependent on
