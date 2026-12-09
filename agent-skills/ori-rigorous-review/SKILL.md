@@ -61,8 +61,8 @@ stopping rule all still apply.
 ### Simplicity pass
 
 Delete before adding, and make invalid states unrepresentable, never at the
-cost of authority or security (see *Four lenses*). Ask three
-questions of every change under review, and record the answers in the report:
+cost of authority or security (see *Four lenses*). Ask three questions of
+every change under review, and record the answers in the report:
 
 1. **What can the change delete?** Code, branches, parameters, layers or
    options with no current caller and no guarantee resting on them.
