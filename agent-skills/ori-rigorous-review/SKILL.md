@@ -60,7 +60,8 @@ stopping rule all still apply.
 
 ### Simplicity pass
 
-Delete before adding, and make invalid states unrepresentable. Ask three
+Delete before adding, and make invalid states unrepresentable, never at the
+cost of authority or security (see *Four lenses*). Ask three
 questions of every change under review, and record the answers in the report:
 
 1. **What can the change delete?** Code, branches, parameters, layers or
@@ -76,8 +77,11 @@ The pass has limits:
 - It covers only what the change already touches. It is never a campaign
   across a repository.
 - A boundary stays even when it looks redundant. Layered fail-closed checks,
-  and refusals of published keys, are guarantees, not duplication.
-- A deletion that removes a guarantee is a design change, and goes to the
+  and refusals of published keys, are guarantees, not duplication. Keep such a
+  check, and test it on its own, so that it does not pass only because an
+  earlier check refused the input.
+- A deletion or a closure that removes a guarantee, or changes what a
+  consumer may send or will be accepted, is a design change, and goes to the
   maintainer.
 - It sets no line-count target.
 
