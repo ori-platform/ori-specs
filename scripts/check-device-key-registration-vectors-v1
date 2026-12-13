@@ -1,0 +1,967 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the device-key-registration/v1 corpus against the contract text.
+
+Shares no code with scripts/generate-device-key-registration-vectors-v1, and
+was written without reading it, from device-key-registration/v1.md alone.
+Every expected value is recomputed here.
+
+Held to:
+
+- the text: every sentence this checker's model depends on is pinned, once and
+  only once, and the values it judges by are parsed from the text: the
+  statuses and reasons of the five steps of *Order*, the refusal table (which
+  must pair the same statuses and reasons), the request body's bound, the
+  request `Content-Type`, the request member table (required or not, and each
+  member's hexadecimal length) and the 200 member table, so an edit to any of
+  them fails here until the model and the pin change together;
+- requests: steps 1 to 5 of *Order*, each judged on its own, the first failure
+  being the answer; the status, the response object, and the state ori-cloud
+  holds after the request, with a refusal changing nothing, a first hold
+  taking `registered_at_ms` from ori-cloud's clock (`now_ms`) and a later one
+  keeping it;
+- the corpus schema, closed at every level: a member this checker never reads
+  is a failure;
+- coverage: every refusal row, the precedence of each adjacent pair of steps
+  and of the two conflicts, each malformed way the text names, the body bound
+  on both sides, the idempotent repeat with `registered_at_ms` unchanged, the
+  anchor arriving later, and a request that conflicts on one member and
+  changes nothing.
+
+    python3 scripts/check-device-key-registration-vectors-v1
+    python3 scripts/check-device-key-registration-vectors-v1 --mutations
+
+`--mutations` flips each case's expectation to every other answer it could
+take, and alters, removes and repeats each pinned sentence in an in-memory
+copy of the text; every mutant must be refused.
+The real files are never written.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+import urllib.parse
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+TEXT = ROOT / "device-key-registration" / "v1.md"
+CORPUS = ROOT / "device-key-registration" / "vectors" / "device-key-registration-v1.json"
+
+NAME = "check-device-key-registration-vectors-v1"
+
+
+class Failure(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Pinned sentences: (sentence, values). Each sentence must appear exactly once
+# in the whitespace-normalised text, and each value must lie in its sentence;
+# --mutations alters each value in turn and requires refusal.
+# ---------------------------------------------------------------------------
+
+PINS: list[tuple[str, list[str]]] = [
+    # The rule above every other.
+    ("**ori-cloud keeps the first value of each key it holds for a device, and never overwrites it.**",
+     ["first value", "never overwrites"]),
+    # Endpoint.
+    ("| Method | `POST` |", ["POST"]),
+    ("| Path | `/devices/{device_id}/keypair`, where `{device_id}` is the device's identifier at ori-cloud, taken "
+     "from the path as received and never percent-decoded |",
+     ["/devices/{device_id}/keypair", "as received", "never percent-decoded"]),
+    ("| Authentication | `Authorization: Bearer <device_api_key>`, a bearer token as RFC 6750 §2.1 presents it: the "
+     "device credential issued when the device was created at ori-cloud |", ["Bearer", "RFC 6750 §2.1"]),
+    ("| Request `Content-Type` | Exactly one `Content-Type` field whose value, after removing spaces and tabs at "
+     "either end, is `application/json`, compared without regard to ASCII case. A parameter, or a `;` with none, is "
+     "another value. |",
+     ["Exactly one", "spaces and tabs at either end", "`application/json`", "without regard to ASCII case",
+      "A parameter, or a `;` with none, is another value"]),
+    ("| Request body | One JSON object, at most 4096 bytes |", ["One JSON object", "at most", "4096"]),
+    # Request.
+    ("The body is one JSON object with these members and no others:", ["one JSON object", "no others"]),
+    ("| `identity_pubkey_hex` | Yes | The device's Ed25519 identity public key: exactly 64 lowercase hexadecimal "
+     "characters, the key's 32 bytes. |", ["`identity_pubkey_hex`", "Yes", "exactly 64", "lowercase"]),
+    ("| `evidence_anchor_hex` | No | The runtime's evidence verification anchor, `evidence.public_key_hex` as "
+     "[runtime-health/v2.md](../runtime-health/v2.md) reports it: exactly 64 lowercase hexadecimal characters. "
+     "Absent when the device has none to register. |",
+     ["`evidence_anchor_hex`", "No", "exactly 64", "lowercase", "Absent"]),
+    ("Each member is a JSON string, judged as the string it decodes to under RFC 8259, and member names are "
+     "compared after decoding.", ["JSON string", "the string it decodes to", "compared after decoding"]),
+    ("`null` is not a value of either member: an absent `evidence_anchor_hex` is written by leaving the member "
+     "out.", ["`null` is not", "leaving the member out"]),
+    ("A body that is not UTF-8, begins with a byte order mark, does not parse as exactly one JSON object, names "
+     "a member twice, names a member not in the table, lacks `identity_pubkey_hex`, or holds a member that is not "
+     "a string in its form is `malformed`.",
+     ["not UTF-8", "begins with a byte order mark", "exactly one JSON object", "names a member twice", "not in the table",
+      "lacks `identity_pubkey_hex`", "not a string in its form", "`malformed`"]),
+    ("The form is the whole check: ori-cloud does not check that a value is an Ed25519 point.",
+     ["the whole check", "does not check"]),
+    ("Evidence signing can be enabled after a deploy, so the anchor may first arrive in a later request that "
+     "repeats the identity key.", ["later request", "repeats the identity key"]),
+    # Order.
+    ("ori-cloud judges each request in this order, and the first failure is the answer:",
+     ["in this order", "the first failure"]),
+    ("1. **Authentication.** The request carries exactly one `Authorization` field, a bearer token, and the "
+     "token is a credential ori-cloud issued and has not revoked. Otherwise 401 `unauthenticated`.",
+     ["1.", "exactly one `Authorization` field", "issued", "not revoked", "401", "`unauthenticated`"]),
+    ("2. **Device.** `{device_id}` names the device that credential was issued for, compared byte for byte. "
+     "Otherwise 403 `device_mismatch`, whether or not another device of that identifier exists, and with no "
+     "effect on any device.", ["2.", "byte for byte", "403", "`device_mismatch`", "no effect on any device"]),
+    ("3. **Form.** The `Content-Type` and the body are as *Endpoint* and *Request* state. Otherwise 400 "
+     "`malformed`.", ["3.", "`Content-Type`", "400", "`malformed`"]),
+    ("4. **No overwrite.** For each member present, ori-cloud holds no value for that key of this device, or "
+     "holds the same value, compared byte for byte. Otherwise 409: `identity_key_conflict` when "
+     "`identity_pubkey_hex` differs from the one held, else `evidence_anchor_conflict`.",
+     ["4.", "each member present", "holds no value", "same value", "409", "`identity_key_conflict`",
+      "`identity_pubkey_hex` differs", "else `evidence_anchor_conflict`"]),
+    ("5. **Held.** ori-cloud holds each member's value for the device, keeping a value it already held, and "
+     "answers 200.", ["5.", "keeping a value it already held", "200"]),
+    ("A refused request changes nothing: ori-cloud stores a request's members together or not at all.",
+     ["changes nothing", "together or not at all"]),
+    ("A request whose members ori-cloud already holds, all of them equal, is idempotent: it changes nothing and "
+     "is answered 200, as the first was.", ["all of them equal", "changes nothing", "200"]),
+    # Response.
+    ("Every response is one JSON object.", ["one JSON object"]),
+    ("A 200 has exactly these members:", ["200", "exactly"]),
+    ("| `device_id` | The device's identifier, as in the path. |", ["`device_id`", "as in the path"]),
+    ("| `identity_pubkey_hex` | The identity public key ori-cloud holds. |",
+     ["`identity_pubkey_hex`", "ori-cloud holds"]),
+    ("| `evidence_anchor_hex` | The evidence anchor ori-cloud holds, or `null` when it holds none. |",
+     ["`evidence_anchor_hex`", "`null` when it holds none"]),
+    ("| `registered_at_ms` | When ori-cloud first held the identity key: Unix milliseconds on ori-cloud's clock, "
+     "as a JSON integer. Never a time the device supplies. |",
+     ["`registered_at_ms`", "first held the identity key", "ori-cloud's clock", "JSON integer",
+      "Never a time the device supplies"]),
+    ("A refusal has exactly one member, `error`, whose value is the reason:", ["exactly one member", "`error`"]),
+    ("| 400 | `malformed` | The `Content-Type` or the body is not as this contract states. |",
+     ["400", "`malformed`"]),
+    ("| 401 | `unauthenticated` | The credential is missing, unknown or revoked. |",
+     ["401", "`unauthenticated`", "missing, unknown or revoked"]),
+    ("| 403 | `device_mismatch` | The credential was not issued for the device the path names. |",
+     ["403", "`device_mismatch`"]),
+    ("| 409 | `identity_key_conflict` | ori-cloud holds another identity key for this device. |",
+     ["409", "`identity_key_conflict`"]),
+    ("| 409 | `evidence_anchor_conflict` | ori-cloud holds another evidence anchor for this device. |",
+     ["409", "`evidence_anchor_conflict`"]),
+    # Limits.
+    ("- **No rotation.** Different key material for a device is refused 409 and never replaces the held key.",
+     ["409", "never replaces"]),
+    ("- **No point check.** A value in its form is held whether or not it is a valid Ed25519 point, for the reason "
+     "below.", ["is held whether or not"]),
+]
+
+
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s)
+
+
+def check_pins(text: str) -> list[str]:
+    t = norm(text)
+    errs = []
+    for sentence, values in PINS:
+        n = t.count(norm(sentence))
+        if n != 1:
+            errs.append(f"text: pinned sentence found {n} times: {sentence[:100]}")
+        for v in values:
+            if v not in sentence:
+                errs.append(f"text: pin value {v!r} is not in its sentence")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# The model, parsed from the text.
+# ---------------------------------------------------------------------------
+
+def _section(text: str, heading: str) -> str:
+    m = re.search(r"^## " + re.escape(heading) + r"\s*$", text, re.MULTILINE)
+    if not m:
+        raise Failure(f"text: heading {heading!r} not found")
+    e = re.compile(r"^#{1,2} ", re.MULTILINE).search(text, m.end())
+    return text[m.end(): e.start() if e else len(text)]
+
+
+def _one(pattern: str, text: str, what: str) -> re.Match:
+    ms = list(re.finditer(pattern, text))
+    if len(ms) != 1:
+        raise Failure(f"text: {what} found {len(ms)} times")
+    return ms[0]
+
+
+def derive_model(text: str) -> dict:
+    endpoint = norm(_section(text, "Endpoint"))
+    request = _section(text, "Request")
+    order = norm(_section(text, "Order"))
+    response = _section(text, "Response")
+
+    bound = int(_one(r"\| Request body \| One JSON object, at most (\d+) bytes \|", endpoint, "the body bound").group(1))
+    ctype = _one(r"\| Request `Content-Type` \| Exactly one `Content-Type` field whose value, after removing spaces "
+                 r"and tabs at either end, is `([^`]+)`, compared without regard to ASCII case\.", endpoint,
+                 "the Content-Type row").group(1)
+    method = _one(r"\| Method \| `([A-Z]+)` \|", endpoint, "the method row").group(1)
+    path = _one(r"\| Path \| `([^`]+)`", endpoint, "the path row").group(1)
+
+    members = {}
+    for m in re.finditer(r"^\| `([a-z_]+)` \| (Yes|No) \| .*?exactly (\d+) lowercase hexadecimal characters",
+                         request, re.MULTILINE):
+        if m.group(1) in members:
+            raise Failure(f"text: request member {m.group(1)} listed twice")
+        members[m.group(1)] = {"required": m.group(2) == "Yes", "hex_len": int(m.group(3))}
+    if "identity_pubkey_hex" not in members or "evidence_anchor_hex" not in members or len(members) != 2:
+        raise Failure(f"text: request member table names {sorted(members)}")
+
+    steps = {}
+    for n, title in ((1, "Authentication"), (2, "Device"), (3, "Form")):
+        m = _one(r"(?<![0-9])" + str(n) + r"\. \*\*" + title + r"\.\*\* (?:(?!\*\*).)*?Otherwise (\d{3}) `([a-z_]+)`",
+                 order, f"step {n}")
+        steps[n] = (int(m.group(1)), m.group(2))
+    m = _one(r"4\. \*\*No overwrite\.\*\* (?:(?!\*\*).)*?Otherwise (\d{3}): `([a-z_]+)` when `identity_pubkey_hex` differs "
+             r"from the one held, else `([a-z_]+)`", order, "step 4")
+    steps[4] = (int(m.group(1)), m.group(2), m.group(3))
+    steps[5] = (int(_one(r"5\. \*\*Held\.\*\* (?:(?!\*\*).)*?and answers (\d{3})\.", order, "step 5").group(1)),)
+
+    after_refusal = response.split("A refusal has exactly one member", 1)
+    if len(after_refusal) != 2:
+        raise Failure("text: the refusal table's lead-in not found")
+    head, tail = after_refusal
+    table = {}
+    for m in re.finditer(r"^\| (\d{3}) \| `([a-z_]+)` \| [^|]+ \|$", tail, re.MULTILINE):
+        if m.group(2) in table:
+            raise Failure(f"text: refusal {m.group(2)} listed twice")
+        table[m.group(2)] = int(m.group(1))
+    from_steps = {steps[1][1]: steps[1][0], steps[2][1]: steps[2][0], steps[3][1]: steps[3][0],
+                  steps[4][1]: steps[4][0], steps[4][2]: steps[4][0]}
+    if table != from_steps:
+        raise Failure(f"text: the refusal table {sorted(table.items())} does not pair the statuses and reasons "
+                      f"*Order* gives {sorted(from_steps.items())}")
+
+    ok_members = []
+    seg = head.split("A 200 has exactly these members:", 1)
+    if len(seg) != 2:
+        raise Failure("text: the 200 table's lead-in not found")
+    for m in re.finditer(r"^\| `([a-z_]+)` \| [^|]+ \|$", seg[1], re.MULTILINE):
+        if m.group(1) in ok_members:
+            raise Failure(f"text: 200 member {m.group(1)} listed twice")
+        ok_members.append(m.group(1))
+    if sorted(ok_members) != sorted(["device_id", "identity_pubkey_hex", "evidence_anchor_hex",
+                                     "registered_at_ms"]):
+        raise Failure(f"text: the 200 table names {ok_members}")
+    if steps[5][0] // 100 != 2:
+        raise Failure(f"text: step 5 answers {steps[5][0]}")
+
+    return {"bound": bound, "ctype": ctype, "method": method, "path": path, "members": members, "steps": steps, "refusals": table,
+            "ok_members": ok_members}
+
+
+# ---------------------------------------------------------------------------
+# The judge.
+# ---------------------------------------------------------------------------
+
+LOWER_HEX = set("0123456789abcdef")
+
+
+def hex_form(v, n: int) -> bool:
+    return isinstance(v, str) and len(v) == n and all(c in LOWER_HEX for c in v)
+
+
+def ascii_lower(s: str) -> str:
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+
+def _pairs(pairs):
+    # Keep every pair, so a member named twice is seen rather than overwritten.
+    return ("__pairs__", list(pairs))
+
+
+def _no_constant(name):
+    raise ValueError(f"{name} is not JSON")
+
+
+def body_faults(body: bytes, model: dict):
+    """(faults, members) for the body alone. members: the table members present
+    once, each a string in its form, when the body parses as one object."""
+    faults = set()
+    if len(body) > model["bound"]:
+        faults.add("too_large")
+    try:
+        s = body.decode("utf-8")
+    except UnicodeDecodeError:
+        return faults | {"not_utf8"}, None
+    if s.startswith("﻿"):
+        return faults | {"bom"}, None
+    try:
+        v = json.loads(s, object_pairs_hook=_pairs, parse_constant=_no_constant)
+    except (ValueError, RecursionError):
+        return faults | {"not_one_object"}, None
+    if not (isinstance(v, tuple) and v and v[0] == "__pairs__"):
+        return faults | {"not_one_object"}, None
+    pairs = v[1]
+    names = [k for k, _ in pairs]
+    if len(set(names)) != len(names):
+        faults.add("member_twice")
+    table = model["members"]
+    if any(k not in table for k in names):
+        faults.add("unknown_member")
+    for k, spec in table.items():
+        if spec["required"] and k not in names:
+            faults.add("lacks_" + k)
+    members = {}
+    for k, val in pairs:
+        if k not in table:
+            continue
+        if val is None:
+            faults.add("null_" + k)
+        elif not isinstance(val, str):
+            faults.add("not_string_" + k)
+        elif not hex_form(val, table[k]["hex_len"]):
+            if len(val) != table[k]["hex_len"]:
+                faults.add("length_" + k)
+            elif all(c in LOWER_HEX for c in ascii_lower(val)):
+                faults.add("uppercase_" + k)
+            else:
+                faults.add("not_hex_" + k)
+        elif names.count(k) == 1:
+            members[k] = val
+    return faults, members
+
+
+def ctype_fault(ct, model: dict):
+    if ct is None:
+        return "ctype_missing"
+    v = ct.strip(" \t")
+    if ascii_lower(v) == ascii_lower(model["ctype"]):
+        return None
+    if ";" in v and ascii_lower(v.split(";", 1)[0].strip(" \t")) == ascii_lower(model["ctype"]):
+        return "ctype_bare_semicolon" if v.split(";", 1)[1].strip(" \t") == "" else "ctype_parameters"
+    return "ctype_other"
+
+
+def conflict(held, members: dict, model: dict):
+    """Step 4 on the members given: the reason, or None."""
+    if held is None:
+        return None
+    _, idr, evr = model["steps"][4]
+    if "identity_pubkey_hex" in members and held["identity_pubkey_hex"] is not None \
+            and members["identity_pubkey_hex"] != held["identity_pubkey_hex"]:
+        return idr
+    if "evidence_anchor_hex" in members and held["evidence_anchor_hex"] is not None \
+            and members["evidence_anchor_hex"] != held["evidence_anchor_hex"]:
+        return evr
+    return None
+
+
+def judge(case: dict, model: dict) -> dict:
+    """Each step judged on its own, then the first failure."""
+    req = case["request"]
+    held = case["held_before"]
+    body = req_body(req)
+    st = model["steps"]
+
+    f1 = req["credential"] != "valid"
+    f2 = None if req["credential_device_id"] is None else (req["credential_device_id"] != req["path_device_id"])
+    if req["credential"] == "valid" and req["credential_device_id"] is None:
+        raise Failure("a valid credential names no device")
+    faults, members = body_faults(body, model)
+    cf = "ctype_multiple" if "content_types" in req else ctype_fault(req["content_type"], model)
+    if cf:
+        faults = faults | {cf}
+    f4 = None if members is None else conflict(held, members, model)
+    fails = {1: f1, 2: f2, 3: bool(faults), 4: f4}
+
+    if f1:
+        status, resp, step = st[1][0], {"error": st[1][1]}, 1
+    elif f2:
+        status, resp, step = st[2][0], {"error": st[2][1]}, 2
+    elif faults:
+        status, resp, step = st[3][0], {"error": st[3][1]}, 3
+    elif f4:
+        status, resp, step = st[4][0], {"error": f4}, 4
+    else:
+        step = 5
+        status = st[5][0]
+        after = {
+            "identity_pubkey_hex": held["identity_pubkey_hex"] if held else None,
+            "evidence_anchor_hex": held["evidence_anchor_hex"] if held else None,
+            "registered_at_ms": held["registered_at_ms"] if held else None,
+        }
+        for k in ("identity_pubkey_hex", "evidence_anchor_hex"):
+            if after[k] is None and k in members:
+                after[k] = members[k]
+        if after["registered_at_ms"] is None:
+            after["registered_at_ms"] = case["now_ms"]
+        resp = {"device_id": req["path_device_id"], "identity_pubkey_hex": after["identity_pubkey_hex"],
+                "evidence_anchor_hex": after["evidence_anchor_hex"], "registered_at_ms": after["registered_at_ms"]}
+        return {"status": status, "response": resp, "held_after": after, "step": 5, "fails": fails,
+                "faults": faults, "members": members}
+    return {"status": status, "response": resp, "held_after": copy.deepcopy(held), "step": step, "fails": fails,
+            "faults": faults, "members": members}
+
+
+# ---------------------------------------------------------------------------
+# Ed25519 (RFC 8032), own arithmetic: test-key derivation, and whether a value
+# decodes to a curve point (the text holds a value in its form either way).
+# ---------------------------------------------------------------------------
+
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _xrecover(y: int, sign: int):
+    xx = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    x = pow(xx, (_P + 3) // 8, _P)
+    if (x * x - xx) % _P:
+        x = x * _I % _P
+    if (x * x - xx) % _P:
+        return None
+    if x == 0 and sign:
+        return None
+    return _P - x if x & 1 != sign else x
+
+
+_BY = 4 * pow(5, _P - 2, _P) % _P
+_B = (_xrecover(_BY, 0), _BY)
+
+
+def _add(a, b):
+    (x1, y1), (x2, y2) = a, b
+    t = _D * x1 * x2 * y1 * y2 % _P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, _P - 2, _P) % _P,
+            (y1 * y2 + x1 * x2) * pow(1 - t, _P - 2, _P) % _P)
+
+
+def _mul(k: int, pt):
+    acc = (0, 1)
+    while k:
+        if k & 1:
+            acc = _add(acc, pt)
+        pt = _add(pt, pt)
+        k >>= 1
+    return acc
+
+
+def _encode(pt) -> bytes:
+    x, y = pt
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _encode(_mul(a, _B))
+
+
+def is_point(hex_value: str) -> bool:
+    """Whether 32 bytes decode to a curve point under RFC 8032 section 5.1.3."""
+    if not hex_form(hex_value, 64):
+        return True  # not 32 bytes: no point question to ask
+    n = int.from_bytes(bytes.fromhex(hex_value), "little")
+    y, sign = n & ((1 << 255) - 1), n >> 255
+    return y < _P and _xrecover(y, sign) is not None
+
+
+def self_test() -> None:
+    seed = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
+    if ed25519_public(seed).hex() != "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a":
+        raise Failure("crypto: own Ed25519 fails RFC 8032 section 7.1 test 1")
+    if not is_point("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"):
+        raise Failure("crypto: own point decoding refuses RFC 8032's test key")
+    if is_point("02" + "00" * 31):  # y = 2: x^2 = 3/(4d+1), not a square mod p
+        raise Failure("crypto: own point decoding accepts y = 2")
+
+
+# ---------------------------------------------------------------------------
+# The corpus.
+# ---------------------------------------------------------------------------
+
+CASE_KEYS = {"name", "note", "held_before", "request", "now_ms", "expect", "held_after"}
+# `precedence` is the generator's annotation, not contract text: its shape is
+# checked, its content is not judged (this checker judges each step itself).
+OPTIONAL_CASE_KEYS = {"precedence"}
+REQ_KEYS = {"credential", "credential_device_id", "path_device_id", "body"}
+TOP_KEYS = {"contract", "description", "endpoint", "test_keys", "cases"}
+HELD_KEYS = {"identity_pubkey_hex", "evidence_anchor_hex", "registered_at_ms"}
+# duplicate: two Authorization fields, each carrying the device's valid credential.
+CREDENTIALS = {"valid", "unknown", "revoked", "missing", "duplicate"}
+
+
+def req_body(req: dict) -> bytes:
+    if req["body"] is not None:
+        return req["body"].encode("utf-8")
+    return bytes.fromhex(req["body_hex"])
+
+
+def is_int(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def dumps(v) -> str:
+    return json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def schema(case: dict, model: dict) -> list[str]:
+    n = case.get("name", "?") if isinstance(case, dict) else "?"
+    errs = []
+    if not isinstance(case, dict) or not (CASE_KEYS <= set(case) <= CASE_KEYS | OPTIONAL_CASE_KEYS):
+        return [f"{n}: case members {sorted(case) if isinstance(case, dict) else case!r}, want {sorted(CASE_KEYS)} "
+                f"and optionally {sorted(OPTIONAL_CASE_KEYS)}"]
+    if "precedence" in case:
+        pr = case["precedence"]
+        if not (isinstance(pr, dict) and set(pr) == {"wins", "also_fails"} and is_int(pr["wins"])
+                and isinstance(pr["also_fails"], list) and pr["also_fails"]
+                and all(is_int(x) and x > pr["wins"] for x in pr["also_fails"])):
+            errs.append(f"{n}: precedence is {{wins, also_fails}} with later steps")
+    if not isinstance(case["name"], str) or not case["name"] or not isinstance(case["note"], str) or not case["note"]:
+        errs.append(f"{n}: name and note are non-empty strings")
+    req = case["request"]
+    if not isinstance(req, dict):
+        return errs + [f"{n}: request is not an object"]
+    want = REQ_KEYS | ({"body_hex"} if req.get("body", "") is None else set())
+    want |= {"content_types"} if "content_types" in req else {"content_type"}
+    if set(req) != want:
+        errs.append(f"{n}: request members {sorted(req)}, want {sorted(want)} (body_hex exactly when body is null, "
+                    f"content_types in place of content_type)")
+        return errs
+    if "content_types" in req and not (isinstance(req["content_types"], list) and len(req["content_types"]) >= 2
+                                       and all(isinstance(x, str) for x in req["content_types"])):
+        errs.append(f"{n}: content_types lists two or more field values")
+    if req["credential"] not in CREDENTIALS:
+        errs.append(f"{n}: credential {req['credential']!r}")
+    for k in ("credential_device_id",):
+        if req[k] is not None and not isinstance(req[k], str):
+            errs.append(f"{n}: {k} is a string or null")
+    if req["credential"] in ("missing", "unknown") and req["credential_device_id"] is not None:
+        errs.append(f"{n}: a {req['credential']} credential was issued for no device")
+    if req["credential"] in ("valid", "duplicate", "revoked") and req["credential_device_id"] is None:
+        errs.append(f"{n}: a {req['credential']} credential was issued for a device")
+    if not isinstance(req["path_device_id"], str):
+        errs.append(f"{n}: path_device_id is a string")
+    if req.get("content_type") is not None and not isinstance(req["content_type"], str):
+        errs.append(f"{n}: content_type is a string or null")
+    if req["body"] is not None:
+        if not isinstance(req["body"], str):
+            errs.append(f"{n}: body is a string")
+        else:
+            try:
+                req["body"].encode("utf-8")
+            except UnicodeEncodeError:
+                errs.append(f"{n}: body text is not UTF-8; use body_hex")
+    else:
+        b = req["body_hex"]
+        if not isinstance(b, str) or len(b) % 2 or any(c not in LOWER_HEX for c in b):
+            errs.append(f"{n}: body_hex is lowercase hex")
+        else:
+            try:
+                bytes.fromhex(b).decode("utf-8")
+                errs.append(f"{n}: body_hex holds UTF-8; write it as body")
+            except UnicodeDecodeError:
+                pass
+    if not is_int(case["now_ms"]) or case["now_ms"] < 0:
+        errs.append(f"{n}: now_ms is a non-negative integer")
+    for k in ("held_before", "held_after"):
+        h = case[k]
+        if h is None:
+            continue
+        if not isinstance(h, dict) or set(h) != HELD_KEYS:
+            errs.append(f"{n}: {k} members {sorted(h) if isinstance(h, dict) else h!r}, want {sorted(HELD_KEYS)}")
+            continue
+        if not hex_form(h["identity_pubkey_hex"], model["members"]["identity_pubkey_hex"]["hex_len"]):
+            errs.append(f"{n}: {k}.identity_pubkey_hex is not in form (every hold holds the identity key)")
+        if h["evidence_anchor_hex"] is not None and \
+                not hex_form(h["evidence_anchor_hex"], model["members"]["evidence_anchor_hex"]["hex_len"]):
+            errs.append(f"{n}: {k}.evidence_anchor_hex is not in form or null")
+        if not is_int(h["registered_at_ms"]) or h["registered_at_ms"] < 0:
+            errs.append(f"{n}: {k}.registered_at_ms is a non-negative integer")
+    ex = case["expect"]
+    if not isinstance(ex, dict) or set(ex) != {"status", "response"}:
+        errs.append(f"{n}: expect members, want ['response', 'status']")
+    elif not is_int(ex["status"]) or not isinstance(ex["response"], dict):
+        errs.append(f"{n}: expect.status is an integer and expect.response an object")
+    return errs
+
+
+def check_case(case: dict, model: dict) -> list[str]:
+    errs = schema(case, model)
+    if errs:
+        return errs
+    n = case["name"]
+    try:
+        j = judge(case, model)
+    except Failure as e:
+        return [f"{n}: {e}"]
+    ex = case["expect"]
+    if ex["status"] != j["status"]:
+        errs.append(f"{n}: status {ex['status']}, the text gives {j['status']} (step {j['step']})")
+    if dumps(ex["response"]) != dumps(j["response"]):
+        errs.append(f"{n}: response {dumps(ex['response'])}, the text gives {dumps(j['response'])}")
+    if dumps(case["held_after"]) != dumps(j["held_after"]):
+        errs.append(f"{n}: held_after {dumps(case['held_after'])}, the text gives {dumps(j['held_after'])}")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Coverage.
+# ---------------------------------------------------------------------------
+
+FAULT_PROMISES = [
+    ("Content-Type of another type", "ctype_other"),
+    ("Content-Type with a parameter", "ctype_parameters"),
+    ("Content-Type absent", "ctype_missing"),
+    ("a body over the bound", "too_large"),
+    ("a body that is not UTF-8", "not_utf8"),
+    ("a body beginning with a byte order mark", "bom"),
+    ("Content-Type with a bare ';'", "ctype_bare_semicolon"),
+    ("two Content-Type fields", "ctype_multiple"),
+    ("a body that is not exactly one JSON object", "not_one_object"),
+    ("a member named twice", "member_twice"),
+    ("a member not in the table", "unknown_member"),
+    ("a body lacking identity_pubkey_hex", "lacks_identity_pubkey_hex"),
+    ("identity_pubkey_hex not a string", "not_string_identity_pubkey_hex"),
+    ("identity_pubkey_hex null", "null_identity_pubkey_hex"),
+    ("identity_pubkey_hex of the wrong length", "length_identity_pubkey_hex"),
+    ("identity_pubkey_hex in uppercase", "uppercase_identity_pubkey_hex"),
+    ("identity_pubkey_hex with a non-hex character", "not_hex_identity_pubkey_hex"),
+    ("evidence_anchor_hex not a string", "not_string_evidence_anchor_hex"),
+    ("evidence_anchor_hex null", "null_evidence_anchor_hex"),
+    ("evidence_anchor_hex of the wrong length", "length_evidence_anchor_hex"),
+    ("evidence_anchor_hex in uppercase", "uppercase_evidence_anchor_hex"),
+]
+
+
+def promises(model: dict):
+    """(name, predicate over (case, judgement))."""
+    st = model["steps"]
+    idr, evr = st[4][1], st[4][2]
+    ok = st[5][0]
+
+    def held_eq(a, b):
+        return dumps(a) == dumps(b)
+
+    def body_obj(c):
+        try:
+            v = json.loads(req_body(c["request"]).decode("utf-8"))
+            return v if isinstance(v, dict) else None
+        except (ValueError, UnicodeDecodeError):
+            return None
+
+    def only_form(c, j, fault):
+        return j["step"] == 3 and not j["fails"][1] and j["fails"][2] is False and j["faults"] == {fault}
+
+    out = [
+        (f"refusal {st[3][0]} {st[3][1]}", lambda c, j: j["step"] == 3),
+        (f"refusal {st[1][0]} {st[1][1]}: missing credential",
+         lambda c, j: j["step"] == 1 and c["request"]["credential"] == "missing"),
+        (f"refusal {st[1][0]} {st[1][1]}: unknown credential",
+         lambda c, j: j["step"] == 1 and c["request"]["credential"] == "unknown"),
+        (f"refusal {st[1][0]} {st[1][1]}: revoked credential",
+         lambda c, j: j["step"] == 1 and c["request"]["credential"] == "revoked"),
+        (f"refusal {st[1][0]} {st[1][1]}: two Authorization fields, each valid",
+         lambda c, j: j["step"] == 1 and c["request"]["credential"] == "duplicate" and not j["fails"][2]
+         and not j["fails"][3] and j["fails"][4] is None),
+        (f"refusal {st[2][0]} {st[2][1]}", lambda c, j: j["step"] == 2),
+        (f"refusal {st[4][0]} {idr}", lambda c, j: j["step"] == 4 and j["response"] == {"error": idr}),
+        (f"refusal {st[4][0]} {evr}", lambda c, j: j["step"] == 4 and j["response"] == {"error": evr}),
+        ("precedence: step 1 over step 2 (a revoked credential for another device)",
+         lambda c, j: j["step"] == 1 and j["fails"][2] is True),
+        ("precedence: step 2 over step 3", lambda c, j: j["step"] == 2 and j["fails"][3]),
+        ("precedence: step 3 over step 4", lambda c, j: j["step"] == 3 and j["fails"][4] is not None),
+        ("precedence: step 4's identity conflict over its anchor conflict",
+         lambda c, j: j["step"] == 4 and j["response"] == {"error": idr} and "evidence_anchor_hex" in j["members"]
+         and conflict(c["held_before"], {"evidence_anchor_hex": j["members"]["evidence_anchor_hex"]}, model) == evr),
+        ("an identity conflict whose new anchor is not stored (changes nothing)",
+         lambda c, j: j["step"] == 4 and j["response"] == {"error": idr} and c["held_before"] is not None
+         and c["held_before"]["evidence_anchor_hex"] is None and "evidence_anchor_hex" in j["members"]
+         and held_eq(c["held_after"], c["held_before"])),
+        ("a Content-Type differing only in case, accepted",
+         lambda c, j: j["step"] == 5 and c["request"]["content_type"].strip(" \t") != model["ctype"]),
+        ("a Content-Type with spaces or tabs at either end, accepted",
+         lambda c, j: j["step"] == 5 and c["request"]["content_type"] != c["request"]["content_type"].strip(" \t")),
+        ("a percent-encoded path that decodes to the credential's device, refused at step 2",
+         lambda c, j: j["step"] == 2 and "%" in c["request"]["path_device_id"]
+         and urllib.parse.unquote(c["request"]["path_device_id"]) == c["request"]["credential_device_id"]),
+        ("a member name written with an escape, judged decoded and accepted",
+         lambda c, j: j["step"] == 5 and "\\u" in (c["request"]["body"] or "")),
+        ("an escaped member value, held as the string it decodes to",
+         lambda c, j: j["step"] == 5 and any(v not in c["request"]["body"] for v in j["members"].values())),
+        ("an escaped member value, repeated, idempotent",
+         lambda c, j: j["step"] == 5 and c["held_before"] is not None and held_eq(c["held_after"], c["held_before"])
+         and any(v not in c["request"]["body"] for v in j["members"].values())),
+        ("an escape decoding to uppercase hex, refused",
+         lambda c, j: j["step"] == 3 and j["faults"] == {"uppercase_identity_pubkey_hex"}
+         and "\\u" in (c["request"]["body"] or "")),
+        ("an identity key in its form that is not an Ed25519 point, held",
+         lambda c, j: j["step"] == 5 and not is_point(j["members"]["identity_pubkey_hex"])),
+        (f"a body of exactly {model['bound']} bytes, accepted",
+         lambda c, j: j["step"] == 5 and len(req_body(c["request"])) == model["bound"]),
+        (f"a body of {model['bound'] + 1} bytes, otherwise valid, refused",
+         lambda c, j: only_form(c, j, "too_large") and len(req_body(c["request"])) == model["bound"] + 1),
+        ("registered_at_ms supplied in the body, refused",
+         lambda c, j: j["step"] == 3 and (body_obj(c) or {}).keys() >= {"registered_at_ms"}),
+        ("first registration with an anchor",
+         lambda c, j: j["step"] == 5 and c["held_before"] is None and "evidence_anchor_hex" in j["members"]
+         and j["held_after"]["registered_at_ms"] == c["now_ms"]),
+        ("first registration without an anchor",
+         lambda c, j: j["step"] == 5 and c["held_before"] is None and "evidence_anchor_hex" not in j["members"]
+         and j["response"]["evidence_anchor_hex"] is None),
+        ("idempotent repeat, registered_at_ms unchanged",
+         lambda c, j: j["step"] == 5 and c["held_before"] is not None
+         and held_eq(c["held_after"], c["held_before"])
+         and all(c["held_before"][k] == v for k, v in j["members"].items())
+         and "evidence_anchor_hex" in j["members"]
+         and c["now_ms"] != c["held_before"]["registered_at_ms"]),
+        ("the anchor arriving later, registered_at_ms unchanged",
+         lambda c, j: j["step"] == 5 and c["held_before"] is not None
+         and c["held_before"]["evidence_anchor_hex"] is None and "evidence_anchor_hex" in j["members"]
+         and j["held_after"]["evidence_anchor_hex"] == j["members"]["evidence_anchor_hex"]
+         and c["now_ms"] != c["held_before"]["registered_at_ms"]),
+        ("a held anchor kept when a request leaves it out",
+         lambda c, j: j["step"] == 5 and c["held_before"] is not None
+         and c["held_before"]["evidence_anchor_hex"] is not None and "evidence_anchor_hex" not in j["members"]
+         and j["response"]["evidence_anchor_hex"] == c["held_before"]["evidence_anchor_hex"]),
+        (f"an accepted request answered {ok}", lambda c, j: j["status"] == ok),
+    ]
+    for label, fault in FAULT_PROMISES:
+        out.append((f"malformed: {label}, alone", lambda c, j, f=fault: only_form(c, j, f)))
+    return out
+
+
+def coverage(cases: list, model: dict) -> list[str]:
+    judged = []
+    for c in cases:
+        try:
+            if not schema(c, model):
+                judged.append((c, judge(c, model)))
+        except Failure:
+            pass
+    return [f"coverage: no case for {name}" for name, p in promises(model)
+            if not any(p(c, j) for c, j in judged)]
+
+
+def load_cases(corpus) -> list:
+    if isinstance(corpus, dict) and isinstance(corpus.get("cases"), list):
+        return corpus["cases"]
+    raise Failure("corpus: no list of cases")
+
+
+def check_top(corpus: dict, model: dict) -> list[str]:
+    errs = []
+    if set(corpus) != TOP_KEYS:
+        return [f"corpus: top-level members {sorted(corpus)}, want {sorted(TOP_KEYS)}"]
+    if corpus["contract"] != "device-key-registration/v1":
+        errs.append(f"corpus: contract {corpus['contract']!r}")
+    if not isinstance(corpus["description"], dict) or \
+            not all(isinstance(v, str) and v for v in corpus["description"].values()):
+        errs.append("corpus: description is an object of non-empty strings")
+    want = {"method": model["method"], "path": model["path"], "request_content_type": model["ctype"],
+            "max_body_bytes": model["bound"]}
+    if dumps(corpus["endpoint"]) != dumps(want):
+        errs.append(f"corpus: endpoint {dumps(corpus['endpoint'])}, the text gives {dumps(want)}")
+    keys = corpus["test_keys"]
+    if not isinstance(keys, list) or not keys:
+        return errs + ["corpus: test_keys is a non-empty list"]
+    seen = set()
+    for k in keys:
+        if not isinstance(k, dict) or set(k) != {"name", "label", "public_key_hex"}:
+            errs.append(f"corpus: test key {k!r} is not {{name, label, public_key_hex}}")
+            continue
+        if k["name"] in seen:
+            errs.append(f"corpus: test key {k['name']!r} listed twice")
+        seen.add(k["name"])
+        label = f"ori device-key-registration/v1 {k['name']} test key"
+        if k["label"] != label:
+            errs.append(f"corpus: test key {k['name']}: label {k['label']!r}, want {label!r}")
+        pub = ed25519_public(hashlib.sha256(label.encode("ascii")).digest()).hex()
+        if k["public_key_hex"] != pub:
+            errs.append(f"corpus: test key {k['name']}: public_key_hex is not the key its label derives ({pub})")
+    return errs
+
+
+def check(cases: list, model: dict) -> list[str]:
+    errs = []
+    names = [c.get("name") if isinstance(c, dict) else None for c in cases]
+    for nm in sorted({x for x in names if names.count(x) > 1}, key=str):
+        errs.append(f"corpus: case name {nm!r} used twice")
+    for c in cases:
+        errs += check_case(c, model)
+    return errs + coverage(cases, model)
+
+
+# ---------------------------------------------------------------------------
+# Mutations.
+# ---------------------------------------------------------------------------
+
+def _perturb(v: str) -> str:
+    for i in range(len(v) - 1, -1, -1):
+        if v[i].isdigit():
+            return v[:i] + str((int(v[i]) + 1) % 10) + v[i + 1:]
+    if v.startswith("`") and v.endswith("`") and len(v) > 2:
+        return v[:-1] + "_x`"
+    return v[: len(v) // 2] + "X" + v[len(v) // 2:] if v else "X"
+
+
+def text_mutants(text: str):
+    for sentence, values in PINS:
+        pattern = re.compile(r"\s+".join(re.escape(w) for w in sentence.split()))
+        ms = list(pattern.finditer(text))
+        for v in values:
+            label = f"text: {v!r} in {sentence[:60]!r}"
+            if not ms:
+                yield label, None
+                continue
+            m = ms[0]
+            new = norm(m.group(0)).replace(v, _perturb(v), 1)
+            yield label, text[: m.start()] + new + text[m.end():]
+        if ms:
+            m = ms[0]
+            yield f"text: removed {sentence[:60]!r}", text[: m.start()] + text[m.end():]
+            yield f"text: repeated {sentence[:60]!r}", text[: m.end()] + "\n\n" + m.group(0) + text[m.end():]
+
+
+def case_mutants(case: dict, model: dict):
+    st = model["steps"]
+    refusals = [(s, {"error": r}) for r, s in model["refusals"].items()]
+    ex = case["expect"]
+    held = case["held_before"]
+    path = case["request"]["path_device_id"]
+    hl = model["members"]["identity_pubkey_hex"]["hex_len"]
+    some = held or {"identity_pubkey_hex": "1" * hl, "evidence_anchor_hex": None,
+                    "registered_at_ms": case["now_ms"]}
+    oks = [
+        {"device_id": path, "identity_pubkey_hex": some["identity_pubkey_hex"],
+         "evidence_anchor_hex": some["evidence_anchor_hex"], "registered_at_ms": some["registered_at_ms"]},
+    ]
+    alts = refusals + [(st[5][0], r) for r in oks]
+    for status, resp in alts:
+        if status == ex["status"] and dumps(resp) == dumps(ex["response"]):
+            continue
+        m = copy.deepcopy(case)
+        m["expect"] = {"status": status, "response": resp}
+        yield f"expect flipped to {status} {dumps(resp)}", m
+    for s in sorted({s for s, _ in alts} - {ex["status"]}):
+        m = copy.deepcopy(case)
+        m["expect"]["status"] = s
+        yield f"status alone flipped to {s}", m
+    r = ex["response"]
+    for k in list(r):
+        m = copy.deepcopy(case)
+        del m["expect"]["response"][k]
+        yield f"response member {k} removed", m
+        m = copy.deepcopy(case)
+        v = r[k]
+        m["expect"]["response"][k] = (v + 1) if is_int(v) else ("0" * hl if v != "0" * hl else "1" * hl) \
+            if isinstance(v, str) or v is None else None
+        yield f"response member {k} altered", m
+    m = copy.deepcopy(case)
+    m["expect"]["response"]["error" if "error" not in r else "detail"] = "x"
+    yield "response member added", m
+    if is_int(r.get("registered_at_ms")):
+        for alt in {case["now_ms"], (held or {}).get("registered_at_ms", case["now_ms"] + 1)} - {r["registered_at_ms"]}:
+            m = copy.deepcopy(case)
+            m["expect"]["response"]["registered_at_ms"] = alt
+            m["held_after"]["registered_at_ms"] = alt
+            yield f"registered_at_ms moved to {alt}", m
+    # held_after: the other states the case could leave.
+    ha = case["held_after"]
+    candidates = [held, None, some]
+    if ha is not None:
+        x = copy.deepcopy(ha)
+        x["evidence_anchor_hex"] = None if ha["evidence_anchor_hex"] else "2" * hl
+        candidates.append(x)
+        x = copy.deepcopy(ha)
+        x["identity_pubkey_hex"] = "3" * hl
+        candidates.append(x)
+    seen = set()
+    for cand in candidates:
+        if dumps(cand) == dumps(ha) or dumps(cand) in seen:
+            continue
+        seen.add(dumps(cand))
+        m = copy.deepcopy(case)
+        m["held_after"] = copy.deepcopy(cand)
+        yield f"held_after changed to {dumps(cand)}", m
+
+
+def run_mutations(cases: list, text: str, model: dict) -> int:
+    survivors = []
+    counts = {"case": 0, "text": 0}
+    for c in cases:
+        for label, m in case_mutants(c, model):
+            counts["case"] += 1
+            try:
+                errs = check_case(m, model)
+            except Exception as e:  # noqa: BLE001 - a crash is not a refusal
+                errs, label = [], label + f" (crashed: {e!r})"
+            if not errs:
+                survivors.append(f"case {c['name']}: {label}")
+    for label, t in text_mutants(text):
+        counts["text"] += 1
+        if t is None:
+            survivors.append(f"{label} (did not apply)")
+            continue
+        refused = bool(check_pins(t))
+        if not refused:
+            try:
+                refused = bool(check(cases, derive_model(t)))
+            except Failure:
+                refused = True
+        if not refused:
+            survivors.append(label)
+    total = sum(counts.values())
+    for s in survivors:
+        print(f"SURVIVED: {s}", file=sys.stderr)
+    summary = f"{counts['case']} case flips, {counts['text']} text alterations"
+    if survivors:
+        print(f"{NAME} --mutations: {len(survivors)} of {total} mutants survived ({summary})", file=sys.stderr)
+        return 1
+    print(f"{NAME} --mutations: {total} mutants, all refused ({summary})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+
+def _no_dup_load(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"corpus: duplicate member {k}")
+        d[k] = v
+    return d
+
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if args not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        text = TEXT.read_text(encoding="utf-8")
+        pin_errs = check_pins(text)
+        model = derive_model(text)
+        self_test()
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_load,
+                            parse_constant=_no_constant)
+        cases = load_cases(corpus)
+        pin_errs += check_top(corpus, model)
+    except (Failure, OSError, ValueError) as e:
+        print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+    errs = pin_errs + check(cases, model)
+    for e in errs:
+        print(f"FAIL: {e}", file=sys.stderr)
+    if errs:
+        print(f"{NAME}: {len(errs)} failures", file=sys.stderr)
+        return 1
+    print(f"{NAME}: {len(cases)} cases hold against the text; {len(PINS)} sentences pinned")
+    if args == ["--mutations"]:
+        return run_mutations(cases, text, model)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
