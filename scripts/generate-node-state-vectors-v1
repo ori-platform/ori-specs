@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate node-state/v1 vectors.
+
+Writes node-state/vectors/node-state-v1.json: signed records as exact bytes,
+each with the verdict a gateway gives it at checks 3 to 9 of Receiving;
+gateway sequences judged at check 10; and receiver sequences, an enrolment
+registry and records judged under Verifying, with the projection after each
+event. Keys are SHA-256 of a published label and are test keys only.
+
+Usage: generate-node-state-vectors-v1 [--check]
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import itertools
+import json
+import pathlib
+import re
+import sys
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "node-state" / "vectors" / "node-state-v1.json"
+
+DOMAIN = b"ori.node_state.v1\x00"
+POSTURE_DOMAIN = b"ori.runtime_posture.v1\x00"
+REPORT_DOMAIN = b"ori.alert_delivery.v1\x00"
+SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+MAX_INT = 2**53 - 1
+MAX_NODES = 64
+DEVICE = "site-a-edge-01"
+OTHER_DEVICE = "site-a-edge-02"
+OWNER = "tenant-a"
+OTHER_OWNER = "tenant-b"
+REPORT_SIGNING = "report_signing"
+TRANSITIONS = ["registered", "promoted", "superseded", "discarded", "revoked", "reinstated", "reprovisioned"]
+T0 = 1787000000000
+
+RUNTIME_ID = re.compile(r"[A-Za-z0-9._-]{1,128}")
+NODE_ID = re.compile(r"[A-Za-z0-9._-]{1,48}")
+HASH = re.compile(r"sha256:[0-9a-f]{64}")
+TOP = {"v", "device_id", "key_identity", "boot_generation", "node_state_seq", "issued_at_ms", "nodes", "signature"}
+NODE = {"device_id", "revoked", "active", "pending", "last_transition"}
+ANCHOR = {"anchor_epoch_id", "key_epoch_id"}
+
+
+class Number:
+    """A JSON number token kept exactly as written. Not a str, so no string member's check can take a number for a
+    string."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+def emit(value: object) -> str:
+    if isinstance(value, Number):
+        return value.text
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(k) + ":" + emit(value[k]) for k in sorted(value)) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(emit(v) for v in value) + "]"
+    return json.dumps(value)
+
+
+def parse(data: str) -> object:
+    return json.loads(data, parse_int=Number, parse_float=Number)
+
+
+def seed(name: str) -> bytes:
+    return hashlib.sha256(f"ori node-state/v1 {name} test key".encode()).digest()
+
+
+def pub_of(k: Ed25519PrivateKey) -> bytes:
+    return k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def b64(b: bytes) -> str:
+    return base64.b64encode(b).decode("ascii")
+
+
+def identity(pub: bytes) -> str:
+    return "sha256:" + hashlib.sha256(SPKI_PREFIX + pub).hexdigest()
+
+
+KEY_NAMES = ["A", "B", "C", "D"]
+KEYS = {n: Ed25519PrivateKey.from_private_bytes(seed(n)) for n in KEY_NAMES}
+PUBS = {n: pub_of(k) for n, k in KEYS.items()}
+IDS = {n: identity(p) for n, p in PUBS.items()}
+
+
+def epoch(label: str) -> str:
+    return "sha256:" + hashlib.sha256(f"ori node-state/v1 {label}".encode()).hexdigest()
+
+
+def anchor(label: str) -> dict:
+    return {"anchor_epoch_id": epoch(label + " anchor"), "key_epoch_id": epoch(label + " key")}
+
+
+def same_key(base: dict, label: str) -> dict:
+    """A new capability manifest under base's key: a new anchor_epoch_id, base's key_epoch_id."""
+    return {"anchor_epoch_id": epoch(label + " anchor"), "key_epoch_id": base["key_epoch_id"]}
+
+
+def node(dev: str = "ori-fw-7c9f2b3a", revoked: bool = False, active: object = "default",
+         pending: object = None, last: object = "promoted") -> dict:
+    return {"device_id": dev, "revoked": revoked,
+            "active": anchor(dev + " active") if active == "default" else active,
+            "pending": pending, "last_transition": last}
+
+
+def body(key: str = "A", device: str = DEVICE, gen: int = 1, seq: int = 1, at: int = T0,
+         nodes: object = None) -> dict:
+    return {"v": Number("1"), "device_id": device, "key_identity": IDS[key],
+            "boot_generation": Number(str(gen)), "node_state_seq": Number(str(seq)),
+            "issued_at_ms": Number(str(at)), "nodes": [node()] if nodes is None else nodes}
+
+
+def sign(obj: dict, key: str = "A", domain: bytes = DOMAIN) -> dict:
+    unsigned = {k: v for k, v in obj.items() if k != "signature"}
+    out = dict(unsigned)
+    out["signature"] = b64(KEYS[key].sign(domain + emit(unsigned).encode()))
+    return out
+
+
+def rec(key: str = "A", signer: str | None = None, domain: bytes = DOMAIN, **kw) -> str:
+    return emit(sign(body(key, **kw), signer or key, domain))
+
+
+# ---------------------------------------------------------------------------
+# The judges, written from node-state/v1.md
+# ---------------------------------------------------------------------------
+
+MAX_TOKEN = str(MAX_INT)
+
+
+def integer(v: object) -> int | None:
+    """An integer member: its spelling and its range are judged on the token, before any conversion."""
+    if not (isinstance(v, Number) and re.fullmatch(r"0|[1-9][0-9]*", v.text)):
+        return None
+    t = v.text
+    if len(t) > len(MAX_TOKEN) or (len(t) == len(MAX_TOKEN) and t > MAX_TOKEN):
+        return None
+    n = int(t)
+    return n if n >= 1 else None
+
+
+def is_hash(v: object) -> bool:
+    return isinstance(v, str) and HASH.fullmatch(v) is not None
+
+
+def anchor_ok(a: object) -> bool:
+    return a is None or (isinstance(a, dict) and set(a) == ANCHOR and all(is_hash(a[k]) for k in ANCHOR))
+
+
+def node_ok(n: object) -> bool:
+    if not isinstance(n, dict) or set(n) != NODE:
+        return False
+    if not (isinstance(n["device_id"], str) and NODE_ID.fullmatch(n["device_id"])):
+        return False
+    if not isinstance(n["revoked"], bool):
+        return False
+    if not (anchor_ok(n["active"]) and anchor_ok(n["pending"])):
+        return False
+    lt = n["last_transition"]
+    if lt is not None and not (isinstance(lt, str) and lt in TRANSITIONS):
+        return False
+    return not (n["revoked"] and n["pending"] is not None)
+
+
+def reachable(n: dict) -> bool:
+    """A node state the runtime can hold with last_transition its latest transition, under
+    device-provisioning/v1 Registration Lifecycle and Operations. A fixture guard, never a receiver check:
+    a signature establishes who reported a state, not that it is true."""
+    t, act, pen = n["last_transition"], n["active"], n["pending"]
+    if t is None:
+        return True  # representable; Transitions says a conforming runtime does not produce it
+    if act is not None and pen is not None and act["anchor_epoch_id"] == pen["anchor_epoch_id"]:
+        return False  # a registration matching the active anchor is a no-op
+    key_kept = act is None or pen is None or act["key_epoch_id"] == pen["key_epoch_id"]
+    if n["revoked"]:
+        # Revocation sets the flag, retains the active anchor as revoked and discards the pending candidate.
+        return t in ("revoked", "discarded")
+    if t == "registered":
+        return pen is not None and key_kept  # stored as pending; a new key is refused
+    if t in ("promoted", "superseded"):
+        return act is not None and pen is None  # promotion activates the pending anchor
+    if t == "discarded":
+        return pen is not None and key_kept  # replaced by an arriving same-key candidate
+    if t == "reinstated":
+        return act is None  # the retained anchor returns to pending; nothing is activated
+    if t == "reprovisioned":
+        return pen is not None and not (act is not None and key_kept)  # a new-key anchor stored as pending
+    return False  # revoked, with the flag clear
+
+
+def guard_fixture(name: str, data: str) -> None:
+    reason, obj = shape(data)
+    if reason is None and not all(reachable(n) for n in obj["nodes"]):
+        raise SystemExit(f"generator: {name} holds a node state no transition reaches")
+
+
+def signature_form(s: object) -> bool:
+    if not isinstance(s, str) or len(s) != 88:
+        return False
+    try:
+        raw = base64.b64decode(s, validate=True)
+    except ValueError:
+        return False
+    return len(raw) == 64 and b64(raw) == s
+
+
+def record_ok(obj: object) -> bool:
+    if not isinstance(obj, dict) or set(obj) != TOP:
+        return False
+    if not (isinstance(obj["v"], Number) and obj["v"].text == "1"):
+        return False
+    if not (isinstance(obj["device_id"], str) and RUNTIME_ID.fullmatch(obj["device_id"])):
+        return False
+    if not is_hash(obj["key_identity"]):
+        return False
+    if any(integer(obj[k]) is None for k in ("boot_generation", "node_state_seq", "issued_at_ms")):
+        return False
+    nodes = obj["nodes"]
+    if not isinstance(nodes, list) or len(nodes) > MAX_NODES or not all(node_ok(n) for n in nodes):
+        return False
+    ids = [n["device_id"].encode() for n in nodes]
+    if any(a >= b for a, b in itertools.pairwise(ids)):
+        return False
+    return signature_form(obj["signature"])
+
+
+def verifies(obj: dict, pub: bytes) -> bool:
+    unsigned = {k: v for k, v in obj.items() if k != "signature"}
+    try:
+        Ed25519PublicKey.from_public_bytes(pub).verify(base64.b64decode(obj["signature"]),
+                                                       DOMAIN + emit(unsigned).encode())
+    except Exception:  # noqa: BLE001 - any failure is signature_invalid
+        return False
+    return True
+
+
+def shape(data: str) -> tuple[str | None, dict | None]:
+    """Checks 3 and 4 of Receiving (2 and 3 of Verifying)."""
+    try:
+        obj = parse(data)
+    except ValueError:
+        return "malformed", None
+    if not isinstance(obj, dict):
+        return "malformed", None
+    if emit(obj) != data:
+        return "not_canonical", None
+    if not record_ok(obj):
+        return "malformed", None
+    return None, obj
+
+
+def gateway(data: str, topic: str, configured: list[str], pins: dict[str, str]) -> tuple[str, dict | None]:
+    reason, obj = shape(data)
+    if reason:
+        return reason, None
+    if topic not in configured:
+        return "unknown_device", None
+    if obj["device_id"] != topic:
+        return "device_mismatch", None
+    if topic not in pins:
+        return "no_pinned_key", None
+    pub = base64.b64decode(pins[topic].removeprefix("ed25519:"))
+    if obj["key_identity"] != identity(pub):
+        return "key_mismatch", None
+    if not verifies(obj, pub):
+        return "signature_invalid", None
+    return "pass", obj
+
+
+def pair(obj: dict) -> tuple[int, int]:
+    return integer(obj["boot_generation"]), integer(obj["node_state_seq"])
+
+
+# ---------------------------------------------------------------------------
+# records
+# ---------------------------------------------------------------------------
+
+PIN_A = {DEVICE: "ed25519:" + b64(PUBS["A"])}
+PIN_B = {DEVICE: "ed25519:" + b64(PUBS["B"])}
+RECORDS: list[dict] = []
+
+
+def record_case(name: str, note: str, data: str, expected: str, topic: str = DEVICE,
+                configured: list[str] | None = None, pins: dict | None = None) -> None:
+    configured = [DEVICE, OTHER_DEVICE] if configured is None else configured
+    pins = PIN_A if pins is None else pins
+    guard_fixture(name, data)
+    got, _ = gateway(data, topic, configured, pins)
+    if got != expected:
+        raise SystemExit(f"generator: {name} judged {got}, declared {expected}")
+    RECORDS.append({"name": name, "note": note, "record": data, "topic_device": topic,
+                    "configured_devices": configured, "pinned_keys": pins, "expected": expected})
+
+
+def longest_nodes() -> list[dict]:
+    out = []
+    for i in range(MAX_NODES):
+        dev = f"n{i:02d}" + "x" * 45
+        out.append(node(dev, active=anchor(dev + " a"), pending=anchor(dev + " p"), last="reprovisioned"))
+    return out
+
+
+def raw_with(obj: dict, key: str, token: str) -> str:
+    """The canonical bytes of obj with one member's number token replaced, signed over as written."""
+    o = dict(obj)
+    o[key] = Number(token)
+    return emit(sign(o))
+
+
+def build_records() -> None:
+    record_case("valid", "A record of one node that passes checks 3 to 9.", rec(), "pass")
+    record_case("valid_no_nodes", "A runtime that holds no node publishes nodes [].", rec(nodes=[]), "pass")
+    held = anchor("r")
+    states = {
+        "registered": (node(active=None, pending=anchor("reg"), last="registered"),
+                       "a first registration: no active anchor, the registered one pending"),
+        "promoted": (node(active=held, last="promoted"), "the promoted anchor active, none pending"),
+        "superseded": (node(active=held, last="superseded"),
+                       "the promotion that superseded the earlier anchor: the new one active, none pending"),
+        "discarded": (node(active=held, pending=same_key(held, "cand 2"), last="discarded"),
+                      "a pending candidate replaced by a same-key candidate: the active anchor untouched"),
+        "revoked": (node(revoked=True, active=held, last="revoked"),
+                    "the active anchor retained as revoked, the pending candidate discarded"),
+        "reinstated": (node(active=None, pending=held, last="reinstated"),
+                       "the retained anchor back to pending, nothing active"),
+        "reprovisioned": (node(active=held, pending=anchor("r new key"), last="reprovisioned"),
+                          "a new-key anchor pending, the earlier anchor still active"),
+    }
+    if list(states) != TRANSITIONS:
+        raise SystemExit("generator: the transition fixtures are not the seven transitions")
+    for t, (n, state) in states.items():
+        record_case(f"transition_{t}", f"A node whose latest transition is {t}, in the state it leaves: {state}.",
+                    rec(nodes=[n]), "pass")
+    record_case("transition_null", "last_transition null is representable.", rec(nodes=[node(last=None)]), "pass")
+    record_case("revoked_with_retained", "A revoked node naming its retained revoked anchor in active.",
+                rec(nodes=[node(revoked=True, last="revoked")]), "pass")
+    record_case("active_and_pending", "A node with an active and a pending anchor.",
+                rec(nodes=[node(active=held, pending=same_key(held, "cand"), last="registered")]), "pass")
+    nodes64 = [node(f"node-{i:02d}") for i in range(MAX_NODES)]
+    record_case("nodes_64", "64 nodes, the bound.", rec(nodes=nodes64), "pass")
+    nodes65 = [node(f"node-{i:02d}") for i in range(MAX_NODES + 1)]
+    record_case("nodes_65", "65 nodes, over the bound: malformed, never truncated.", rec(nodes=nodes65), "malformed")
+    record_case("node_id_48", "A node device_id of 48 characters.", rec(nodes=[node("f" * 48)]), "pass")
+    record_case("node_id_49", "A node device_id of 49 characters.", rec(nodes=[node("f" * 49)]), "malformed")
+    record_case("node_id_pattern", "A node device_id outside its pattern.", rec(nodes=[node("fw/01")]), "malformed")
+    longest = rec(device="d" * 128, gen=MAX_INT, seq=MAX_INT, at=MAX_INT, nodes=longest_nodes())
+    if len(longest) != 32453:
+        raise SystemExit(f"generator: longest record is {len(longest)} bytes")
+    record_case("longest", "64 nodes, every member at its bound: 32453 bytes.", longest, "pass",
+                topic="d" * 128, configured=["d" * 128], pins={"d" * 128: "ed25519:" + b64(PUBS["A"])})
+    # not_canonical
+    canon = rec()
+    record_case("not_canonical_space", "The valid record with a space after its first colon.",
+                canon.replace(":", ": ", 1), "not_canonical")
+    obj = parse(canon)
+    reordered = "{" + ",".join(json.dumps(k) + ":" + emit(obj[k]) for k in sorted(obj, reverse=True)) + "}"
+    record_case("not_canonical_order", "The valid record with its members in descending order.",
+                reordered, "not_canonical")
+    # malformed
+    b = body()
+    record_case("malformed_v2", "v is 2.", raw_with(b, "v", "2"), "malformed")
+    record_case("malformed_exponent", "node_state_seq written 1e0: canonical bytes, malformed.",
+                raw_with(b, "node_state_seq", "1e0"), "malformed")
+    record_case("malformed_fraction", "boot_generation written 1.0.", raw_with(b, "boot_generation", "1.0"),
+                "malformed")
+    record_case("malformed_seq_zero", "node_state_seq 0, below 1.", raw_with(b, "node_state_seq", "0"), "malformed")
+    record_case("malformed_over_max", "issued_at_ms 2^53.", raw_with(b, "issued_at_ms", str(MAX_INT + 1)),
+                "malformed")
+    for k in ("v", "boot_generation", "node_state_seq", "issued_at_ms"):
+        record_case(f"malformed_negative_zero_{k}", f"{k} written -0: canonical bytes, a sign, malformed.",
+                    raw_with(b, k, "-0"), "malformed")
+    record_case("malformed_long_integer", "issued_at_ms a JSON integer token of 4301 digits, far above 2^53 - 1: "
+                "malformed, judged on the token.", raw_with(b, "issued_at_ms", "9" * 4301), "malformed")
+    v_string = dict(b)
+    v_string["v"] = "1"
+    record_case("malformed_v_string", "v the string \"1\", not the integer 1: malformed.", emit(sign(v_string)),
+                "malformed")
+    for shape, value in (("array", []), ("object", {})):
+        shaped = dict(b)
+        shaped["nodes"] = [dict(b["nodes"][0], last_transition=value)] + list(b["nodes"][1:])
+        record_case(f"malformed_last_transition_{shape}", f"A node's last_transition an empty {shape}, not a "
+                    "transition name or null: malformed.", emit(sign(shaped)), "malformed")
+    id_number = dict(b)
+    id_number["device_id"] = Number("12345")
+    record_case("malformed_device_id_number", "device_id the number 12345, not a string: malformed.",
+                emit(sign(id_number)), "malformed")
+    extra = dict(b)
+    extra["posture_seq"] = Number("1")
+    record_case("malformed_extra_member", "An unknown member.", emit(sign(extra)), "malformed")
+    missing = {k: v for k, v in b.items() if k != "issued_at_ms"}
+    record_case("malformed_missing_member", "issued_at_ms missing.", emit(sign(missing)), "malformed")
+    record_case("malformed_unsorted", "Nodes not in ascending order of device_id.",
+                rec(nodes=[node("fw-b"), node("fw-a")]), "malformed")
+    record_case("malformed_duplicate_node", "One node twice.", rec(nodes=[node("fw-a"), node("fw-a")]), "malformed")
+    record_case("malformed_revoked_pending", "A revoked node with a pending anchor.",
+                rec(nodes=[node(revoked=True, pending=anchor("p"), last="revoked")]), "malformed")
+    record_case("malformed_transition", "A transition outside the seven.",
+                rec(nodes=[node(last="approved")]), "malformed")
+    record_case("malformed_anchor_state", "An anchor object carrying a state member.",
+                rec(nodes=[node(active={**anchor("s"), "state": "active"})]), "malformed")
+    record_case("malformed_anchor_hash", "An anchor_epoch_id in upper-case hex.",
+                rec(nodes=[node(active={"anchor_epoch_id": "sha256:" + "A" * 64,
+                                        "key_epoch_id": epoch("k")})]), "malformed")
+    record_case("malformed_revoked_string", "revoked as the string \"false\".",
+                rec(nodes=[{**node(), "revoked": "false"}]), "malformed")
+    # checks 5 to 9
+    record_case("unknown_device", "The topic's device is not configured.",
+                rec(device="site-z-edge-09"), "unknown_device", topic="site-z-edge-09")
+    record_case("device_mismatch", "The record names another configured device than the topic's.",
+                rec(device=OTHER_DEVICE), "device_mismatch")
+    record_case("no_pinned_key", "No posture key is pinned for the device.", rec(), "no_pinned_key", pins={})
+    record_case("key_mismatch", "The record names key A; key B is pinned.", rec(), "key_mismatch", pins=PIN_B)
+    record_case("signature_other_key", "key_identity names A; B signed.", rec(signer="B"), "signature_invalid")
+    record_case("signature_posture_prefix", "Signed by A under ori.runtime_posture.v1.",
+                rec(domain=POSTURE_DOMAIN), "signature_invalid")
+    record_case("signature_report_prefix", "Signed by A under ori.alert_delivery.v1.",
+                rec(domain=REPORT_DOMAIN), "signature_invalid")
+
+
+# ---------------------------------------------------------------------------
+# gateway sequences
+# ---------------------------------------------------------------------------
+
+def gateway_sequence(name: str, note: str, records: list[str]) -> dict:
+    held: dict | None = None
+    held_bytes = None
+    events = []
+    for data in records:
+        guard_fixture(name, data)
+        got, obj = gateway(data, DEVICE, [DEVICE], PIN_A)
+        if got != "pass":
+            raise SystemExit(f"generator: {name} event refused {got}")
+        if held is None or pair(obj) > pair(held):
+            verdict = "accepted"
+            held, held_bytes = obj, data
+        elif pair(obj) == pair(held):
+            verdict = "replayed" if data == held_bytes else "conflict"
+        else:
+            verdict = "lower_tuple"
+        events.append({"record": data, "expected": verdict, "sent": verdict == "accepted"})
+    return {"name": name, "note": note, "topic_device": DEVICE, "configured_devices": [DEVICE],
+            "pinned_keys": PIN_A, "events": events}
+
+
+def build_gateway() -> list[dict]:
+    r1 = rec(gen=3, seq=1)
+    r2 = rec(gen=3, seq=2, at=T0 + 1000)
+    r2b = rec(gen=3, seq=2, at=T0 + 2000)
+    r3 = rec(gen=3, seq=3, at=T0 + 3000)
+    g4 = rec(gen=4, seq=1, at=T0 + 4000)
+    return [
+        gateway_sequence("orders", "accepted, replayed, conflict, lower_tuple, then a greater pair.",
+                         [r1, r2, r2, r2b, r2b, r1, r3]),
+        gateway_sequence("new_generation", "A new boot generation restarts the sequence at 1 and orders above.",
+                         [r3, g4, r2]),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# receiver sequences
+# ---------------------------------------------------------------------------
+
+def enrolment(key: str, device: str = DEVICE, owner: str = OWNER, revision: int = 1,
+              purpose: str = REPORT_SIGNING, revoked: bool = False) -> dict:
+    return {"key_identity": IDS[key], "public_key_b64": b64(PUBS[key]), "device_id": device,
+            "owner": owner, "revision": revision, "purpose": purpose, "revoked": revoked}
+
+
+def receive(data: str, owner: str, registry: list[dict], projections: dict[str, str]) -> str:
+    try:
+        obj = json.loads(data, parse_int=Number, parse_float=Number,
+                         object_pairs_hook=_no_duplicates)
+    except ValueError:
+        return "malformed"
+    if not isinstance(obj, dict):
+        return "malformed"
+    reason, obj = shape(data)
+    if reason:
+        return reason
+    dev, kid = obj["device_id"], obj["key_identity"]
+    held = [e for e in registry if e["device_id"] == dev and e["purpose"] == REPORT_SIGNING]
+    mine = [e for e in held if e["key_identity"] == kid]
+    if mine and mine[0]["owner"] != owner:
+        return "not_owned"
+    if not mine:
+        return "key_not_enrolled"
+    if mine[0]["revoked"]:
+        return "key_revoked"
+    if not verifies(obj, base64.b64decode(mine[0]["public_key_b64"])):
+        return "signature_invalid"
+    current = max(held, key=lambda e: e["revision"])
+    if current["key_identity"] != kid:
+        return "key_retired"
+    slot = f"{mine[0]['owner']} {dev}"
+    prior = projections.get(slot)
+    if prior is not None:
+        p = parse(prior)
+        if p["key_identity"] == kid and pair(obj) <= pair(p):
+            return "unchanged"
+    projections[slot] = data
+    return "projected"
+
+
+def _no_duplicates(pairs: list) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("duplicate member")
+        out[k] = v
+    return out
+
+
+def receiver_sequence(name: str, note: str, enrolments: list[dict], events: list[tuple]) -> dict:
+    registry = [dict(e) for e in enrolments]
+    projections: dict[str, str] = {}
+    out = []
+    for ev in events:
+        kind = ev[0]
+        if kind == "record":
+            _, data, owner, declared = ev
+            guard_fixture(name, data)
+            got = receive(data, owner, registry, projections)
+            if got != declared:
+                raise SystemExit(f"generator: {name} judged {got}, declared {declared}")
+            out.append({"type": "record", "record": data, "owner": owner, "expected": got,
+                        "projections": dict(projections)})
+        elif kind == "enrol":
+            registry.append(dict(ev[1]))
+            out.append({"type": "enrol", "enrolment": ev[1], "projections": dict(projections)})
+        else:
+            for e in registry:
+                if e["key_identity"] == ev[1]:
+                    e["revoked"] = True
+            out.append({"type": "revoke", "key_identity": ev[1], "projections": dict(projections)})
+    return {"name": name, "note": note, "enrolments": enrolments, "events": out}
+
+
+def build_receiver() -> list[dict]:
+    a1 = rec(gen=5, seq=10)
+    return [
+        receiver_sequence(
+            "enrolment_scope",
+            "One enrolment for report signing verifies node-state records; a key enrolled for another "
+            "device, or held under another purpose, is not enrolled; another owner's credential is not_owned.",
+            [enrolment("A"), enrolment("C", device=OTHER_DEVICE),
+             enrolment("D", revision=2, purpose="other_purpose")],
+            [("record", "[]", OWNER, "malformed"),
+             ("record", '{"v":1,"v":1}', OWNER, "malformed"),
+             ("record", a1.replace(":", ": ", 1), OWNER, "not_canonical"),
+             ("record", rec(gen=5, seq=10, nodes=[node("fw-b"), node("fw-a")]), OWNER, "malformed"),
+             ("record", a1, OTHER_OWNER, "not_owned"),
+             ("record", rec("C", gen=5, seq=11), OWNER, "key_not_enrolled"),
+             ("record", rec("D", gen=5, seq=11), OWNER, "key_not_enrolled"),
+             ("record", rec("A", signer="B", gen=5, seq=11), OWNER, "signature_invalid"),
+             ("record", a1, OWNER, "projected"),
+             ("record", a1, OWNER, "unchanged"),
+             ("record", rec(gen=5, seq=10, at=T0 + 5), OWNER, "unchanged"),
+             ("record", rec(gen=5, seq=9), OWNER, "unchanged"),
+             ("record", rec(gen=4, seq=99), OWNER, "unchanged"),
+             ("record", rec(gen=5, seq=11), OWNER, "projected"),
+             ("record", rec(gen=6, seq=1), OWNER, "projected")]),
+        receiver_sequence(
+            "replacement",
+            "A replacement retires key A: its record with a higher pair is key_retired and leaves the "
+            "projection; key B's record with a lower pair replaces the projection held under A.",
+            [enrolment("A")],
+            [("record", a1, OWNER, "projected"),
+             ("enrol", enrolment("B", revision=2)),
+             ("record", rec(gen=9, seq=1), OWNER, "key_retired"),
+             ("record", rec("B", gen=1, seq=1), OWNER, "projected"),
+             ("record", rec(gen=9, seq=2), OWNER, "key_retired"),
+             ("record", rec("B", gen=1, seq=1), OWNER, "unchanged"),
+             ("record", rec("B", gen=1, seq=2), OWNER, "projected")]),
+        receiver_sequence(
+            "revocation",
+            "A revoked key's records are key_revoked whatever their pair, and the projection held under "
+            "it is kept until a key enrolled later is projected.",
+            [enrolment("A")],
+            [("record", a1, OWNER, "projected"),
+             ("revoke", IDS["A"]),
+             ("record", rec(gen=9, seq=1), OWNER, "key_revoked"),
+             ("record", a1, OWNER, "key_revoked"),
+             ("enrol", enrolment("B", revision=2)),
+             ("record", rec("B", gen=1, seq=1), OWNER, "projected")]),
+        receiver_sequence(
+            "current_key_revoked",
+            "A revoked current key makes no earlier key current: the retired key's record is key_retired.",
+            [enrolment("A"), enrolment("B", revision=2, revoked=True)],
+            [("record", rec(gen=9, seq=1), OWNER, "key_retired"),
+             ("record", rec("B", gen=1, seq=1), OWNER, "key_revoked")]),
+        receiver_sequence(
+            "ownership",
+            "Each owner's projection is its own: a moved device's new key, enrolled to another owner, "
+            "projects for that owner, and the earlier owner's key is then retired.",
+            [enrolment("A")],
+            [("record", a1, OWNER, "projected"),
+             ("enrol", enrolment("B", owner=OTHER_OWNER, revision=2)),
+             ("record", rec("B", gen=1, seq=1), OTHER_OWNER, "projected"),
+             ("record", rec("B", gen=1, seq=2), OWNER, "not_owned"),
+             ("record", rec(gen=9, seq=1), OWNER, "key_retired")]),
+    ]
+
+
+def build() -> dict:
+    build_records()
+    return {
+        "contract": "node-state/v1",
+        "note": {
+            "test_keys": "Each seed is the SHA-256 of the ASCII label 'ori node-state/v1 <name> test key'. "
+                         "Test keys only.",
+            "records": "Exact record bytes, each with the verdict of Receiving checks 3 to 9; 'pass' passes "
+                       "check 9.",
+            "gateway_sequences": "Records that pass checks 3 to 9, in arrival order, with the verdict of "
+                                 "check 10 and whether the gateway sends the record.",
+            "receiver_sequences": "An enrolment registry under alert-delivery/v1 Key trust and events in order: "
+                                  "records with the forwarding credential's owner and the verdict of Verifying, "
+                                  "enrolments and revocations; 'projections' is the receiver's projection map "
+                                  "after each event, keyed '<owner> <device_id>'.",
+            "epochs": "anchor_epoch_id and key_epoch_id values are SHA-256 of labels, not derivations of real "
+                      "anchors.",
+        },
+        "test_keys": {n: {"seed_label": f"ori node-state/v1 {n} test key", "seed_hex": seed(n).hex(),
+                          "public_key_b64": b64(PUBS[n]), "key_identity": IDS[n]} for n in KEY_NAMES},
+        "records": RECORDS,
+        "gateway_sequences": build_gateway(),
+        "receiver_sequences": build_receiver(),
+    }
+
+
+def main(argv: list[str]) -> int:
+    text = json.dumps(build(), indent=2, ensure_ascii=False) + "\n"
+    if argv[1:] == ["--check"]:
+        if OUT.read_text(encoding="utf-8") != text:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(text, encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(RECORDS)} records")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
