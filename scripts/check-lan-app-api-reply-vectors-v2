@@ -1,0 +1,604 @@
+#!/usr/bin/env python3
+"""Check lan-app-api/reply-vectors-v2.json against lan-app-api/v2.md.
+
+Every verdict is recomputed here from the contract: the runtime pre-admission
+table, the migration table, the reply domain and the size bounds are read from
+lan-app-api/v2.md itself, and every signature component is verified with
+pyca/cryptography. This script shares no code with
+scripts/generate-lan-app-api-reply-vectors-v2, which signs Ed25519 with its own
+RFC 8032 code and ML-DSA with dilithium-py.
+
+It checks:
+
+- the corpus's SHA-256, so a regenerated corpus is a reviewed change here too;
+- every key set re-derived from its disclosed seed label;
+- every case decided by the table's steps in the table's order, under its
+  step's policy, against the corpus state with the case's overrides: both the
+  answer and the deciding step;
+- coverage: every row of the table decides at least one case, every refusal
+  reason is reached, each step S1 to S3 admits a reply, and the ordering
+  cases the text names are present;
+- sizes: the largest reply and relay rebuilt from their construction, their
+  lengths and digests, the figures the text states, and the bounds.
+
+`--mutations` corrupts the corpus, the text and the model in turn; every mutant
+must be refused, or the check is not checking what it claims.
+
+    python3 scripts/check-lan-app-api-reply-vectors-v2
+    python3 scripts/check-lan-app-api-reply-vectors-v2 --mutations
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import functools
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import (
+    MLDSA65PrivateKey,
+    MLDSA65PublicKey,
+    MLDSA87PrivateKey,
+    MLDSA87PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "lan-app-api" / "reply-vectors-v2.json"
+TEXT = ROOT / "lan-app-api" / "v2.md"
+CORPUS_SHA256 = "2137f635fa2bf52366130a58c75615a5ec4bd1ae4dca29c46cde0dabc6784f23"
+
+SUITE_PREFIX = b"ori.signature_suite.v1"
+# signature-suite/v1's algorithm table, in registry order, with raw signature lengths.
+ALGORITHMS = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+PUBLIC_LENGTHS = {"ed25519": 32, "ml-dsa-65": 1952, "ml-dsa-87": 2592}
+DER_PREFIX = bytes.fromhex("302a300506032b6570032100")
+MEMBERS = ("v", "site_id", "device_id", "identity_epoch", "proposal_id",
+           "authority_snapshot_digest", "reply", "client_nonce", "app_signatures")
+PROPOSAL_RE = re.compile(r"[A-Z0-9]{8}\Z")
+ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}\Z")
+DEVICE_RE = re.compile(r"[A-Za-z0-9._-]{1,128}\Z")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+B64_CHARS = re.compile(r"[A-Za-z0-9+/]*={0,2}\Z")
+
+
+class Failure(Exception):
+    pass
+
+
+class Refused(Exception):
+    def __init__(self, reason: str, check: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+        self.check = check
+
+
+# --- the contract, read from its text --------------------------------------------------
+
+def _flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def _section(text: str, heading: str) -> str:
+    match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.M | re.S)
+    if not match:
+        raise Failure(f"text: section {heading!r} not found")
+    return match.group(1)
+
+
+def _num(text: str) -> int:
+    return int(text.replace(",", ""))
+
+
+def model_from(text: str) -> dict:
+    table = []
+    for line in _section(text, "Runtime pre-admission").splitlines():
+        m = re.match(r"\| (\d+) \| `([a-z_]+)` \| (.+) \|$", line)
+        if m:
+            reasons = re.findall(r"`([a-z_]+)`", m.group(3))
+            table.append({"order": int(m.group(1)), "check": m.group(2), "reasons": reasons})
+    if [row["order"] for row in table] != list(range(1, len(table) + 1)):
+        raise Failure("text: the pre-admission table's order column is not 1..n")
+    steps = {}
+    for line in _section(text, "Migration").splitlines():
+        m = re.match(r"\| (S\d) \| [^|]+ \| ([^|]+) \| ([^|]+) \|$", line)
+        if m:
+            steps[m.group(1)] = {"accepted": re.findall(r"`([a-z0-9-]+)`", m.group(2)),
+                                 "required": re.findall(r"`([a-z0-9-]+)`", m.group(3))}
+    flat = _flat(text)
+    domain = re.search(r"Its \*\*message\*\* is the ASCII bytes `([^`]+)`", flat)
+    purpose = re.search(r"The \*\*purpose\*\* is `([a-z_]+)`", flat)
+    http = re.search(r"refuses a reply body longer than ([\d,]+) bytes as `malformed`", flat)
+    reply = re.search(r"every bounded member at its bound, is ([\d,]+) bytes", flat)
+    relay = re.search(r"`auth` at their longest, is ([\d,]+) bytes, under the ([\d,]+) bytes", flat)
+    if not (domain and purpose and http and reply and relay):
+        raise Failure("text: the domain, purpose, body bound or size figures are not stated as expected")
+    return {"table": table, "steps": steps, "domain": domain.group(1), "purpose": purpose.group(1),
+            "http_bound": _num(http.group(1)), "reply_bytes": _num(reply.group(1)),
+            "relay_bytes": _num(relay.group(1)), "relay_bound": _num(relay.group(2))}
+
+
+# --- cryptography ----------------------------------------------------------------------
+
+def verify(alg: str, public: bytes, signature: bytes, data: bytes) -> bool:
+    try:
+        if alg == "ed25519":
+            Ed25519PublicKey.from_public_bytes(public).verify(signature, data)
+        elif alg == "ml-dsa-65":
+            MLDSA65PublicKey.from_public_bytes(public).verify(signature, data, b"")
+        elif alg == "ml-dsa-87":
+            MLDSA87PublicKey.from_public_bytes(public).verify(signature, data, b"")
+        else:
+            return False
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+@functools.cache
+def derive(label: str) -> str:
+    seed = hashlib.sha256(b"ori.lan_app_api.v2.vectors\x00" + label.encode()).digest()
+    ident = label.split("/", 1)[1]
+    if ident == "ed25519":
+        raw = Ed25519PrivateKey.from_private_bytes(seed).public_key().public_bytes(
+            Encoding.Raw, PublicFormat.Raw)
+    elif ident == "ml-dsa-65":
+        raw = MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    elif ident == "ml-dsa-87":
+        raw = MLDSA87PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+    else:
+        raise Failure(f"no derivation for {label}")
+    return base64.b64encode(raw).decode()
+
+
+def canonical_b64(text: object, length: int | None = None) -> bytes | None:
+    if not isinstance(text, str) or not B64_CHARS.match(text) or len(text) % 4:
+        return None
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except binascii.Error:
+        return None
+    if base64.b64encode(raw).decode() != text:
+        return None
+    if length is not None and len(raw) != length:
+        return None
+    return raw
+
+
+def canonical_json(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+# --- the runtime's decision ------------------------------------------------------------
+
+def decide(relay: dict, state: dict, policy: dict, model: dict) -> tuple[str, str]:
+    """Return (answer, deciding check) for one relayed reply."""
+    rows = model["table"]
+
+    def checker(row: dict):
+        return CHECKS[row["check"]]
+
+    ctx = {"relay": relay, "state": state, "policy": policy, "model": model}
+    try:
+        for row in rows:
+            checker(row)(ctx, row)
+    except Refused as refused:
+        return refused.reason, refused.check
+    return ("eligible" if relay["reply"]["reply"] == "yes" else "refusal"), "admitted"
+
+
+def _reason(row: dict, which: int = 0) -> str:
+    if which >= len(row["reasons"]):
+        raise Failure(f"model: row {row['check']} has no reason {which}")
+    return row["reasons"][which]
+
+
+def c_shape(ctx: dict, row: dict) -> None:
+    reply, spki = ctx["relay"]["reply"], ctx["relay"]["app_spki_b64"]
+    ok = (isinstance(reply, dict) and set(reply) == set(MEMBERS)
+          and reply["v"] == 2 and type(reply["v"]) is int
+          and isinstance(reply["site_id"], str) and ID_RE.match(reply["site_id"])
+          and isinstance(reply["device_id"], str) and DEVICE_RE.match(reply["device_id"])
+          and canonical_b64(reply["identity_epoch"], 16) is not None
+          and isinstance(reply["proposal_id"], str) and PROPOSAL_RE.match(reply["proposal_id"])
+          and isinstance(reply["authority_snapshot_digest"], str)
+          and DIGEST_RE.match(reply["authority_snapshot_digest"])
+          and reply["reply"] in ("yes", "no")
+          and canonical_b64(reply["client_nonce"], 16) is not None)
+    der = canonical_b64(spki, 44)
+    if not ok or der is None or not der.startswith(DER_PREFIX):
+        raise Refused(_reason(row), row["check"])
+
+
+def _set(ctx: dict) -> list[str]:
+    return ctx["relay"]["reply"]["app_signatures"]
+
+
+def c_set(ctx: dict, row: dict) -> None:
+    sigs = ctx["relay"]["reply"]["app_signatures"]
+    malformed, unknown = _reason(row, 0), _reason(row, 1)
+    # Rule 1: a non-empty list of strings.
+    if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+        raise Refused(malformed, row["check"])
+    # Rule 2: a colon, and a defined identifier before the first one; reported as unknown_algorithm.
+    for s in sigs:
+        if ":" not in s or s.split(":", 1)[0] not in ALGORITHMS:
+            raise Refused(unknown, row["check"])
+    # Rule 3: canonical standard padded base64.
+    for s in sigs:
+        if canonical_b64(s.split(":", 1)[1]) is None:
+            raise Refused(malformed, row["check"])
+    # Rule 4: the identifier's length.
+    for s in sigs:
+        ident, text = s.split(":", 1)
+        if len(base64.b64decode(text)) != ALGORITHMS[ident]:
+            raise Refused(malformed, row["check"])
+    idents = [s.split(":", 1)[0] for s in sigs]
+    # Rule 5: no identifier twice. Rule 6: registry order.
+    if len(set(idents)) != len(idents):
+        raise Refused(malformed, row["check"])
+    order = list(ALGORITHMS)
+    if idents != sorted(idents, key=order.index):
+        raise Refused(malformed, row["check"])
+
+
+def _idents(ctx: dict) -> list[str]:
+    return [s.split(":", 1)[0] for s in _set(ctx)]
+
+
+def c_accepted(ctx: dict, row: dict) -> None:
+    if any(i not in ctx["policy"]["accepted"] for i in _idents(ctx)):
+        raise Refused(_reason(row), row["check"])
+
+
+def c_required(ctx: dict, row: dict) -> None:
+    if any(i not in _idents(ctx) for i in ctx["policy"]["required"]):
+        raise Refused(_reason(row), row["check"])
+
+
+def c_active_key(ctx: dict, row: dict) -> None:
+    state = ctx["state"]
+    if not state["registry_available"]:
+        raise Refused(_reason(row), row["check"])
+    key = base64.b64decode(ctx["relay"]["app_spki_b64"])[len(DER_PREFIX):]
+    for cred in state["credentials"]:
+        if cred["status"] == "active" and base64.b64decode(cred["signing_keys"]["ed25519"]) == key:
+            ctx["credential"] = cred
+            return
+    raise Refused(_reason(row), row["check"])
+
+
+def c_signer(ctx: dict, row: dict) -> None:
+    if any(i not in ctx["credential"]["signing_keys"] for i in _idents(ctx)):
+        raise Refused(_reason(row), row["check"])
+
+
+def c_signatures(ctx: dict, row: dict) -> None:
+    reply = ctx["relay"]["reply"]
+    body = {k: v for k, v in reply.items() if k != "app_signatures"}
+    message = ctx["model"]["domain"].encode() + b"\x00" + canonical_json(body)
+    suite = ",".join(_idents(ctx)).encode()
+    data = SUITE_PREFIX + b"\x00" + suite + b"\x00" + message
+    keys = ctx["credential"]["signing_keys"]
+    results = []
+    for s in _set(ctx):
+        ident, text = s.split(":", 1)
+        public = base64.b64decode(keys[ident])
+        if len(public) != PUBLIC_LENGTHS[ident]:
+            raise Failure(f"state: {ident} key of the wrong length")
+        results.append(verify(ident, public, base64.b64decode(text), data))
+    if not all(results):
+        raise Refused(_reason(row), row["check"])
+
+
+def c_site_device(ctx: dict, row: dict) -> None:
+    reply, state = ctx["relay"]["reply"], ctx["state"]
+    if reply["site_id"] != state["site_id"] or reply["device_id"] != state["device_id"]:
+        raise Refused(_reason(row), row["check"])
+
+
+def c_epoch(ctx: dict, row: dict) -> None:
+    if ctx["relay"]["reply"]["identity_epoch"] != ctx["state"]["identity_epoch"]:
+        raise Refused(_reason(row), row["check"])
+
+
+def _proposal(ctx: dict) -> dict | None:
+    for p in ctx["state"]["open_proposals"]:
+        if p["proposal_id"] == ctx["relay"]["reply"]["proposal_id"]:
+            return p
+    return None
+
+
+def c_proposal(ctx: dict, row: dict) -> None:
+    if _proposal(ctx) is None:
+        raise Refused(_reason(row), row["check"])
+
+
+def c_snapshot(ctx: dict, row: dict) -> None:
+    if _proposal(ctx)["authority_snapshot_digest"] != ctx["relay"]["reply"]["authority_snapshot_digest"]:
+        raise Refused(_reason(row), row["check"])
+
+
+def c_cutoff(ctx: dict, row: dict) -> None:
+    if ctx["credential"]["sequence"] > _proposal(ctx)["cutoff_sequence"]:
+        raise Refused(_reason(row), row["check"])
+
+
+CHECKS = {
+    "runtime_shape": c_shape,
+    "runtime_signature_set": c_set,
+    "runtime_accepted_algorithms": c_accepted,
+    "runtime_required_components": c_required,
+    "runtime_active_key": c_active_key,
+    "runtime_signer_key": c_signer,
+    "runtime_app_signatures": c_signatures,
+    "runtime_site_device": c_site_device,
+    "runtime_epoch": c_epoch,
+    "runtime_proposal_id": c_proposal,
+    "runtime_snapshot_digest": c_snapshot,
+    "runtime_cutoff": c_cutoff,
+}
+# What the text must say of each row: the reasons, in its order. A row the text
+# renames, reorders, adds or drops fails here before any case is decided.
+EXPECTED_TABLE = [
+    ("runtime_shape", ["malformed"]),
+    ("runtime_signature_set", ["malformed_signature_set", "unknown_algorithm"]),
+    ("runtime_accepted_algorithms", ["algorithm_not_accepted"]),
+    ("runtime_required_components", ["missing_required_component"]),
+    ("runtime_active_key", ["credential_unavailable"]),
+    ("runtime_signer_key", ["unknown_signer"]),
+    ("runtime_app_signatures", ["bad_signature"]),
+    ("runtime_site_device", ["proposal_mismatch"]),
+    ("runtime_epoch", ["credential_unavailable"]),
+    ("runtime_proposal_id", ["proposal_mismatch"]),
+    ("runtime_snapshot_digest", ["proposal_mismatch"]),
+    ("runtime_cutoff", ["credential_unavailable"]),
+]
+EXPECTED_STEPS = {
+    "S1": (["ed25519", "ml-dsa-65"], ["ed25519"]),
+    "S2": (["ed25519", "ml-dsa-65"], ["ed25519"]),
+    "S3": (["ed25519", "ml-dsa-65"], ["ed25519", "ml-dsa-65"]),
+}
+# Ordering cases lan-app-api/v2's Golden Vectors section names, by what decides them.
+ORDERING = {
+    "set_malformed_before_inactive_key": "runtime_signature_set",
+    "not_accepted_before_inactive_key": "runtime_accepted_algorithms",
+    "missing_before_inactive_key": "runtime_required_components",
+    "unenrolled_key_bad_signatures": "runtime_active_key",
+    "unknown_signer_before_bad_signature": "runtime_signer_key",
+    "set_unknown_before_length": "runtime_signature_set",
+    "component_lifted_from_dual_set": "runtime_app_signatures",
+    "v1_domain_signature": "runtime_app_signatures",
+    "bare_message_signature": "runtime_app_signatures",
+    "v1_form_reply": "runtime_shape",
+    "bob_ml_dsa_component": "runtime_signer_key",
+}
+
+
+# --- the check -------------------------------------------------------------------------
+
+def compact(value: object) -> bytes:
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def check(corpus: dict, model: dict, raw: bytes | None = None) -> None:
+    if raw is not None and hashlib.sha256(raw).hexdigest() != CORPUS_SHA256:
+        raise Failure("corpus: SHA-256 differs from the one recorded here")
+    if [(r["check"], r["reasons"]) for r in model["table"]] != EXPECTED_TABLE:
+        raise Failure("text: the pre-admission table is not the one this checker holds")
+    if {k: (v["accepted"], v["required"]) for k, v in model["steps"].items()} != EXPECTED_STEPS:
+        raise Failure("text: the migration table is not the one this checker holds")
+    if corpus.get("contract") != "lan-app-api/v2":
+        raise Failure("corpus: contract")
+    if corpus.get("domain") != model["domain"] or model["domain"] != "ori.lan.reply.v2":
+        raise Failure("corpus: domain differs from the text")
+    if corpus.get("purpose") != model["purpose"]:
+        raise Failure("corpus: purpose differs from the text")
+    for step, pol in corpus["steps"].items():
+        text_pol = model["steps"].get(step)
+        if text_pol is None or pol["accepted"] != text_pol["accepted"] or pol["required"] != text_pol["required"]:
+            raise Failure(f"corpus: policy {step} differs from the text")
+    for label, keys in corpus["key_sets"].items():
+        for ident, value in keys.items():
+            if derive(f"{label}/{ident}") != value:
+                raise Failure(f"corpus: key {label}/{ident} does not derive from its seed")
+
+    decided_checks, reasons, admitted_steps, names = set(), set(), set(), set()
+    for case in corpus["cases"]:
+        name = case["name"]
+        if name in names:
+            raise Failure(f"corpus: duplicate case {name}")
+        names.add(name)
+        state = dict(corpus["state"])
+        state.update(case.get("state", {}))
+        # lan-app-api/v2 Migration: S3 only once every active LAN credential holds ML-DSA-65.
+        if case["step"] == "S3" and any(c["status"] == "active" and "ml-dsa-65" not in c["signing_keys"]
+                                        for c in state["credentials"]):
+            raise Failure(f"case {name}: S3 on a registry with an active Ed25519-only credential")
+        answer, decided = decide(case["relay"], state, corpus["steps"][case["step"]], model)
+        if (answer, decided) != (case["expect"], case["check"]):
+            raise Failure(f"case {name}: decided {answer} at {decided}, corpus says "
+                          f"{case['expect']} at {case['check']}")
+        decided_checks.add(decided)
+        reasons.add(answer)
+        if answer == "eligible":
+            admitted_steps.add(case["step"])
+
+    missing = {c for c, _ in EXPECTED_TABLE} - decided_checks
+    if missing:
+        raise Failure(f"coverage: no case decided by {sorted(missing)}")
+    all_reasons = {r for _, rs in EXPECTED_TABLE for r in rs} | {"eligible", "refusal"}
+    if all_reasons - reasons:
+        raise Failure(f"coverage: no case reaches {sorted(all_reasons - reasons)}")
+    if admitted_steps != {"S1", "S2", "S3"}:
+        raise Failure(f"coverage: admitted at {sorted(admitted_steps)} only")
+    for name, decided in ORDERING.items():
+        found = [c for c in corpus["cases"] if c["name"] == name]
+        if not found or found[0]["check"] != decided:
+            raise Failure(f"coverage: ordering case {name} absent or not decided at {decided}")
+
+    sizes = corpus["sizes"]
+    if (sizes["http_bound"], sizes["relay_bound"]) != (model["http_bound"], model["relay_bound"]):
+        raise Failure("sizes: bounds differ from the text")
+    largest = [c for c in corpus["cases"] if c["name"] == sizes["largest_reply"]["case"]]
+    if not largest or largest[0]["expect"] != "eligible":
+        raise Failure("sizes: the largest reply is not an accepted case")
+    reply = largest[0]["relay"]["reply"]
+    if len(reply["site_id"]) != 64 or len(reply["device_id"]) != 128 or len(reply["app_signatures"]) != 2:
+        raise Failure("sizes: the largest reply does not hold every bounded member at its bound")
+    body = compact(reply)
+    if (len(body), hashlib.sha256(body).hexdigest()) != (sizes["largest_reply"]["bytes"],
+                                                         sizes["largest_reply"]["sha256"]):
+        raise Failure("sizes: largest reply length or digest")
+    if len(body) != model["reply_bytes"]:
+        raise Failure(f"sizes: the text states {model['reply_bytes']}, the reply is {len(body)}")
+    padded = dict(reply)
+    padded["app_signatures"] = reply["app_signatures"] + [""]
+    padded["app_signatures"][-1] = "x" * (model["http_bound"] - len(compact(padded)))
+    pbody = compact(padded)
+    if len(pbody) != model["http_bound"] or hashlib.sha256(pbody).hexdigest() != sizes["largest_relay"]["body_sha256"]:
+        raise Failure("sizes: the padded body is not the construction")
+    relay = dict(padded)
+    relay["message_type"] = "lan_customer_reply"
+    relay["app_spki_b64"] = largest[0]["relay"]["app_spki_b64"]
+    auth = sizes["largest_relay"]["auth"]
+    if auth["signed_at_ms"] != 2**53 - 1 or not re.fullmatch(r"hmac-sha256:[0-9a-f]{64}", auth["signature"]):
+        raise Failure("sizes: the relay's auth is not at its longest")
+    relay["auth"] = auth
+    rbytes = compact(relay)
+    if (len(rbytes), hashlib.sha256(rbytes).hexdigest()) != (sizes["largest_relay"]["bytes"],
+                                                             sizes["largest_relay"]["sha256"]):
+        raise Failure("sizes: largest relay length or digest")
+    if len(rbytes) != model["relay_bytes"] or len(rbytes) > model["relay_bound"]:
+        raise Failure(f"sizes: the text states {model['relay_bytes']}, the relay is {len(rbytes)}")
+
+
+# --- mutations -------------------------------------------------------------------------
+
+def mutants(corpus: dict, text: str):
+    def case_named(c: dict, name: str) -> dict:
+        return next(x for x in c["cases"] if x["name"] == name)
+
+    # Every case's answer moved to another reason, and its deciding step moved.
+    for i, case in enumerate(corpus["cases"]):
+        c = copy.deepcopy(corpus)
+        c["cases"][i]["expect"] = "bad_signature" if case["expect"] != "bad_signature" else "malformed"
+        yield f"case {case['name']}: answer changed", c, text
+        c = copy.deepcopy(corpus)
+        c["cases"][i]["check"] = "runtime_cutoff" if case["check"] != "runtime_cutoff" else "runtime_shape"
+        yield f"case {case['name']}: deciding step changed", c, text
+    # A component corrupted in each admitted case.
+    for i, case in enumerate(corpus["cases"]):
+        if case["expect"] in ("eligible", "refusal"):
+            for j in range(len(case["relay"]["reply"]["app_signatures"])):
+                c = copy.deepcopy(corpus)
+                sig = c["cases"][i]["relay"]["reply"]["app_signatures"][j]
+                ident, b = sig.split(":", 1)
+                raw = bytearray(base64.b64decode(b))
+                raw[0] ^= 1
+                corrupted = f"{ident}:{base64.b64encode(bytes(raw)).decode()}"
+                c["cases"][i]["relay"]["reply"]["app_signatures"][j] = corrupted
+                yield f"case {case['name']}: component {j} corrupted", c, text
+    c = copy.deepcopy(corpus)
+    c["key_sets"]["alice"]["ed25519"] = c["key_sets"]["bob"]["ed25519"]
+    yield "key set not derived from its seed", c, text
+    c = copy.deepcopy(corpus)
+    c["steps"]["S3"]["required"] = ["ed25519"]
+    yield "corpus S3 policy weakened", c, text
+    c = copy.deepcopy(corpus)
+    c["cases"] = [x for x in c["cases"] if x["check"] != "runtime_signer_key"]
+    yield "coverage: unknown_signer cases dropped", c, text
+    c = copy.deepcopy(corpus)
+    c["cases"] = [x for x in c["cases"] if x["name"] != "unenrolled_key_bad_signatures"]
+    yield "coverage: an ordering case dropped", c, text
+    c = copy.deepcopy(corpus)
+    case_named(c, "largest_reply")["relay"]["reply"]["site_id"] = "site-a"
+    yield "sizes: largest reply not at its bounds", c, text
+    c = copy.deepcopy(corpus)
+    c["sizes"]["largest_relay"]["bytes"] -= 1
+    yield "sizes: relay length", c, text
+    c = copy.deepcopy(corpus)
+    late = next(x for x in case_named(c, "s3_alice_both")["state"]["credentials"]
+                if x["credential_id"] == "cred-late")
+    del late["signing_keys"]["ml-dsa-65"]
+    yield "S3 state: an unrelated active credential without ML-DSA-65", c, text
+    c = copy.deepcopy(corpus)
+    c["domain"] = "ori.lan.reply.v1"
+    yield "corpus domain", c, text
+
+    # The text.
+    swaps = [
+        ("| 5 | `runtime_active_key` | `credential_unavailable` |\n| 6 | `runtime_signer_key` | `unknown_signer` |",
+         "| 5 | `runtime_signer_key` | `unknown_signer` |\n| 6 | `runtime_active_key` | `credential_unavailable` |",
+         "text: steps 5 and 6 swapped"),
+        ("| 7 | `runtime_app_signatures` | `bad_signature` |", "| 7 | `runtime_app_signatures` | `unauthenticated` |",
+         "text: step 7 merged back into unauthenticated"),
+        ("| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` |",
+         "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519` |", "text: S3 requires Ed25519 alone"),
+        ("`ori.lan.reply.v2`, one NUL byte", "`ori.lan.reply.v1`, one NUL byte", "text: the v1 domain"),
+        ("longer than 8,192 bytes", "longer than 8,193 bytes", "text: the body bound"),
+        ("is 4,997 bytes", "is 4,996 bytes", "text: the largest reply figure"),
+        ("is 8,461 bytes", "is 8,460 bytes", "text: the largest relay figure"),
+    ]
+    for old, new, label in swaps:
+        # The text wraps freely, so an anchor matches across any run of whitespace.
+        pattern = re.compile(r"\s+".join(re.escape(word) for word in old.split()))
+        if not pattern.search(text):
+            raise Failure(f"mutation anchor missing: {label}")
+        yield label, corpus, pattern.sub(lambda _m, new=new: new, text, count=1)
+
+    # The model: the decision itself, with one rule relaxed.
+    yield "model: active-key check skipped", corpus, None
+
+
+def run_mutations(corpus: dict, text: str) -> int:
+    killed = total = 0
+    for label, c, t in mutants(corpus, text):
+        total += 1
+        try:
+            if t is None:
+                saved = CHECKS["runtime_active_key"]
+                CHECKS["runtime_active_key"] = lambda ctx, row: ctx.__setitem__(
+                    "credential", ctx["state"]["credentials"][0])
+                try:
+                    check(c, model_from(text))
+                finally:
+                    CHECKS["runtime_active_key"] = saved
+            else:
+                check(c, model_from(t))
+        except Failure:
+            killed += 1
+            continue
+        print(f"SURVIVED: {label}", file=sys.stderr)
+    print(f"mutations: {killed}/{total} refused")
+    return 0 if killed == total else 1
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    raw = CORPUS.read_bytes()
+    corpus = json.loads(raw)
+    text = TEXT.read_text(encoding="utf-8")
+    try:
+        check(corpus, model_from(text), raw)
+    except Failure as failure:
+        print(f"FAIL: {failure}", file=sys.stderr)
+        return 1
+    print(f"{CORPUS.relative_to(ROOT)}: {len(corpus['cases'])} cases agree with lan-app-api/v2")
+    if argv == ["--mutations"]:
+        return run_mutations(corpus, text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
