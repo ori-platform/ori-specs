@@ -580,7 +580,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-api | v2 | `draft` | `amendable` | — |
 | gateway-cloud-hop | v1 | `draft` | `amendable` | — |
 | gateway-config | v1 | `draft` | `frozen` | conservative-baseline, gateway `a2e462d`, 2026-06-09; audit complete |
-| gateway-config | v2 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit pending |
+| gateway-config | v2 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
 | gateway-config | v3 | `draft` | `amendable` | — |
 | gateway-evidence-carriage | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
 | gateway-evidence-carriage | v2 | `draft` | `amendable` | — |
