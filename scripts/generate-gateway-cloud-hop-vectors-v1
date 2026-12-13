@@ -10,7 +10,8 @@ Writes gateway-cloud-hop/vectors/gateway-cloud-hop-v1.json:
 - requests: exact request lines, header lists and bodies, each with its HMAC
   input and Authorization header and the receiver's verdict at checks 1 to 6
   of Order, for the receiver clock, held credentials and held nonces the case
-  names: its check, HTTP status, reason and the exact response body;
+  names, and for a node-state record the enrolments it holds: its check, HTTP
+  status, reason and the exact response body;
 - responses: a response to a request of known body digest, with the gateway's
   class, stored or not_stored, and whether its Retry-After sets the next send's
   delay;
@@ -29,17 +30,21 @@ Usage: generate-gateway-cloud-hop-vectors-v1 [--check]
 
 from __future__ import annotations
 
+import base64
 import copy
 import decimal
 import hashlib
 import hmac
+import itertools
 import json
 import pathlib
 import re
 import sys
 
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "gateway-cloud-hop" / "vectors" / "gateway-cloud-hop-v1.json"
@@ -48,7 +53,9 @@ METHOD = "POST"
 PATH_SITE_HEALTH = "/v1/gateway/site-health"
 PATH_WEEKLY = "/v1/gateway/weekly-reports"
 PATH_TIER_C = "/v1/gateway/tier-c-decisions"
-KIND_BY_PATH = {PATH_SITE_HEALTH: "site_health", PATH_WEEKLY: "weekly_report", PATH_TIER_C: "tier_c_decisions"}
+PATH_NODE_STATE = "/v1/gateway/node-state"
+KIND_BY_PATH = {PATH_SITE_HEALTH: "site_health", PATH_WEEKLY: "weekly_report", PATH_TIER_C: "tier_c_decisions",
+                PATH_NODE_STATE: "node_state"}
 HOST = "cloud.example"
 MAX_REQUEST_LINE = 1024
 MAX_HEADERS = 32
@@ -290,6 +297,38 @@ WEEKLY_OBJ = {"customer_name": "Example Customer", "site_name": "Example Site", 
                                  "policy_status": "ok"},
               "sensor_series_count": 2, "sensor_row_count": 336, "action_count": 4, "tier_c_decision_count": 2}
 WEEKLY = go_json(WEEKLY_OBJ)
+
+
+# A node-state/v1 record of one node, signed under the prefix of that contract's Signature by a test key: the
+# body of the node_state kind, exactly the record's canonical bytes.
+NS_DOMAIN = b"ori.node_state.v1\x00"
+SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+NS_KEY_LABEL = "ori gateway-cloud-hop/v1 node-state test key"
+NS_KEY = Ed25519PrivateKey.from_private_bytes(hashlib.sha256(NS_KEY_LABEL.encode("ascii")).digest())
+NS_PUB = NS_KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+NS_KEY_IDENTITY = "sha256:" + hashlib.sha256(SPKI_PREFIX + NS_PUB).hexdigest()
+
+
+def epoch(tag: str) -> str:
+    return "sha256:" + hashlib.sha256(f"ori gateway-cloud-hop/v1 {tag}".encode("ascii")).hexdigest()
+
+
+def node_state_record() -> bytes:
+    unsigned = {"boot_generation": 7, "device_id": DEVICE_A, "issued_at_ms": NOW_MS - 3_000,
+                "key_identity": NS_KEY_IDENTITY, "node_state_seq": 3,
+                "nodes": [{"active": {"anchor_epoch_id": epoch("anchor"), "key_epoch_id": epoch("key epoch")},
+                           "device_id": "ori-fw-7c9f2b3a", "last_transition": "promoted", "pending": None,
+                           "revoked": False}], "v": 1}
+    sig = NS_KEY.sign(NS_DOMAIN + canonical(unsigned))
+    return canonical({**unsigned, "signature": base64.b64encode(sig).decode("ascii")})
+
+
+NODE_STATE = node_state_record()
+# The receiver's registry for the node_state cases: the record's key enrolled for its device, for report signing,
+# to the site client A's credential is registered to, at revision 1, not revoked; no record projected yet.
+NS_ENROLMENTS = [{"device_id": DEVICE_A, "key_identity": NS_KEY_IDENTITY,
+                  "public_key_b64": base64.b64encode(NS_PUB).decode("ascii"), "owner_client_id": CLIENT_A,
+                  "revision": 1, "revoked": False}]
 assert WEEKLY != canonical(WEEKLY_OBJ)
 
 
@@ -389,10 +428,94 @@ def tier_c_shape(obj: dict) -> bool:
     return len({it["device_id"] for it in items}) == 1
 
 
-def check6(kind: str, body: bytes) -> str | None:
+NS_TRANSITIONS = {"registered", "promoted", "superseded", "discarded", "revoked", "reinstated", "reprovisioned"}
+NS_RECORD = {"v", "device_id", "key_identity", "boot_generation", "node_state_seq", "issued_at_ms", "nodes",
+             "signature"}
+NS_NODE = {"device_id", "revoked", "active", "pending", "last_transition"}
+HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+
+
+def ns_int(v: object) -> bool:
+    return type(v) is int and 1 <= v <= MAX_INT
+
+
+def ns_anchor(a: object) -> bool:
+    return a is None or (isinstance(a, dict) and set(a) == {"anchor_epoch_id", "key_epoch_id"}
+                         and all(isinstance(a[k], str) and HASH_RE.fullmatch(a[k]) for k in a))
+
+
+def ns_record_form(obj: dict) -> bool:
+    """node-state/v1 Receiving check 4: the object is a record."""
+    if set(obj) != NS_RECORD or type(obj["v"]) is not int or obj["v"] != 1:
+        return False
+    if not (isinstance(obj["device_id"], str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", obj["device_id"])):
+        return False
+    if not (isinstance(obj["key_identity"], str) and HASH_RE.fullmatch(obj["key_identity"])):
+        return False
+    if not all(ns_int(obj[k]) for k in ("boot_generation", "node_state_seq", "issued_at_ms")):
+        return False
+    sig = obj["signature"]
+    if not isinstance(sig, str) or not re.fullmatch(r"[A-Za-z0-9+/]{86}==", sig) \
+            or base64.b64encode(base64.b64decode(sig)).decode("ascii") != sig:
+        return False
+    nodes = obj["nodes"]
+    if not isinstance(nodes, list) or len(nodes) > 64:
+        return False
+    ids = []
+    for n in nodes:
+        if not isinstance(n, dict) or set(n) != NS_NODE:
+            return False
+        if not (isinstance(n["device_id"], str) and re.fullmatch(r"[A-Za-z0-9._-]{1,48}", n["device_id"])):
+            return False
+        if not isinstance(n["revoked"], bool) or not ns_anchor(n["active"]) or not ns_anchor(n["pending"]):
+            return False
+        if n["last_transition"] is not None and n["last_transition"] not in NS_TRANSITIONS:
+            return False
+        if n["revoked"] and n["pending"] is not None:
+            return False
+        ids.append(n["device_id"].encode("ascii"))
+    return all(a < b for a, b in itertools.pairwise(ids))
+
+
+def ns_verify(obj: dict, owner: str, enrolments: list) -> str:
+    """node-state/v1 Verifying checks 4 to 8, against the case's registry and no projection held."""
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    mine = [e for e in enrolments if e["device_id"] == obj["device_id"] and e["key_identity"] == obj["key_identity"]]
+    if mine and mine[0]["owner_client_id"] != owner:
+        return "not_owned"
+    if not mine:
+        return "key_not_enrolled"
+    if mine[0]["revoked"]:
+        return "key_revoked"
+    unsigned = {k: v for k, v in obj.items() if k != "signature"}
+    try:
+        Ed25519PublicKey.from_public_bytes(base64.b64decode(mine[0]["public_key_b64"])).verify(
+            base64.b64decode(obj["signature"]), NS_DOMAIN + canonical(unsigned))
+    except InvalidSignature:
+        return "signature_invalid"
+    top = max(e["revision"] for e in enrolments if e["device_id"] == obj["device_id"])
+    if mine[0]["revision"] != top:
+        return "key_retired"
+    return "projected"
+
+
+NS_STORED = ("projected", "unchanged")
+
+
+def check6(kind: str, body: bytes, ctx: dict | None = None) -> str | None:
     obj = parse_object(body)
     if obj is None:
         return "malformed"
+    if kind == "node_state":
+        # This corpus writes no number with a fraction or an exponent in a node-state body (canonical() refuses
+        # one), so the object's canonical bytes are its canonical serialisation.
+        if canonical(obj) != body:
+            return "not_canonical"
+        if not ns_record_form(obj):
+            return "malformed"
+        verdict = ns_verify(obj, (ctx or {}).get("client_id", ""), (ctx or {}).get("node_state_enrolments", []))
+        return None if verdict in NS_STORED else verdict
     if kind != "tier_c_decisions":
         return None
     if not tier_c_shape(obj):
@@ -458,7 +581,8 @@ def failing_checks(req: dict, ctx: dict) -> tuple[list[int], str | None]:
             fails.append(5)
     reason = None
     if target in KIND_BY_PATH:
-        reason = check6(KIND_BY_PATH[target], body)
+        reason = check6(KIND_BY_PATH[target], body, {"client_id": h[H_CLIENT],
+                                                     "node_state_enrolments": ctx.get("node_state_enrolments", [])})
         if reason:
             fails.append(6)
     return fails, reason
@@ -500,12 +624,12 @@ def build_request(tag: str, *, body: bytes = TIER_C, path: str = PATH_TIER_C, si
     headers += [list(p) for p in extra]
     line = request_line or f"{METHOD} {path} HTTP/1.1"
     # The recorded HMAC input is the receiver's: over the request target, and only for a target that is one of
-    # the three paths of *Kinds*. A request signed for another path records the receiver's input, not the signed
+    # the four paths of *Kinds*. A request signed for another path records the receiver's input, not the signed
     # one, so its Authorization header does not verify against it.
     parts = line.split(" ")
     target = parts[1] if len(parts) == 3 else None
     received = None
-    if data is not None and target in (PATH_SITE_HEALTH, PATH_WEEKLY, PATH_TIER_C):
+    if data is not None and target in KIND_BY_PATH:
         received = hmac_input(tv[H_CLIENT], tv[H_KEY], int(tv[H_SENT]), tv[H_NONCE], tv[H_DIGEST], target)
     return {"request_line": line, "headers": headers, "body": body, "hmac_input": received}
 
@@ -524,9 +648,11 @@ REQUEST_CASES: list[dict] = []
 
 
 def rq(name: str, note: str, req: dict, check: int | None, *, also: tuple = (), held_nonces: tuple = (),
-       now_ms: int = NOW_MS, extra_credentials: tuple = ()) -> None:
+       now_ms: int = NOW_MS, extra_credentials: tuple = (), enrolments: list | None = None) -> None:
     ctx = {"now_ms": now_ms, "held_credentials": copy.deepcopy(CREDENTIALS) + [dict(c) for c in extra_credentials],
            "held_nonces": [list(t) for t in held_nonces]}
+    if enrolments is not None:
+        ctx["node_state_enrolments"] = copy.deepcopy(enrolments)
     fails, reason6 = failing_checks(req, ctx)
     expected = ([check] if check else []) + list(also)
     assert fails == expected, (name, fails, expected)
@@ -565,6 +691,11 @@ def requests_accepted() -> None:
        "form is required. The receiver judges only that it is one JSON object.", build_request("accepted_weekly_report", body=WEEKLY, path=PATH_WEEKLY), None)
     rq("accepted_tier_c_decisions", "One page of two rows of one device, as the canonical bytes of {v, items}.",
        build_request("accepted_tier_c_decisions"), None)
+    rq("accepted_node_state", "One node-state/v1 record of one node, exactly its canonical bytes, signed under "
+       "the prefix ori.node_state.v1 by a key the receiver holds enrolled for the record's device, for report "
+       "signing, to the site client A's credential is registered to, at its highest revision and not revoked, with "
+       "no record projected: it passes checks 1 to 7 of node-state/v1 Verifying and is projected, so stored.",
+       build_request("accepted_node_state", body=NODE_STATE, path=PATH_NODE_STATE), None, enrolments=NS_ENROLMENTS)
     rq("accepted_tier_c_one_row", "A page of one row, the least items allows.",
        build_request("accepted_tier_c_one_row", body=tier_c_body(ROW_2)), None)
     rq("accepted_client_b", "The second client, under its own secret.",
@@ -655,10 +786,10 @@ def requests_refused() -> None:
     rq("check2_content_type_parameter", "Content-Type application/json with a charset parameter: the media type "
        "takes no parameters.", build_request("check2_content_type_parameter",
                                              over={H_CT: "application/json; charset=utf-8"}), 2)
-    rq("check2_query", "The request target is the kind's path with a query: not exactly one of the three paths. "
+    rq("check2_query", "The request target is the kind's path with a query: not exactly one of the four paths. "
        "No path of Kinds is the target, so no HMAC input over it is judged.",
        build_request("check2_query", request_line=f"{METHOD} {PATH_TIER_C}?page=1 HTTP/1.1"), 2)
-    rq("check2_path_unknown", "The request target /v1/gateway/action-log, which is none of the three paths.",
+    rq("check2_path_unknown", "The request target /v1/gateway/action-log, which is none of the four paths.",
        build_request("check2_path_unknown", request_line=f"{METHOD} /v1/gateway/action-log HTTP/1.1"), 2)
     rq("check2_method_put", "The method PUT on the exact path; the HMAC input names POST, as it always does.",
        build_request("check2_method_put", request_line=f"PUT {PATH_TIER_C} HTTP/1.1"), 2)
@@ -705,9 +836,14 @@ def requests_refused() -> None:
     rq("check4_hmac_flipped", "The right HMAC with its last hexadecimal character changed.",
        build_request("check4_hmac_flipped", over={H_AUTH: auth[:-1] + ("0" if auth[-1] != "0" else "1")}), 4)
     rq("check4_signed_for_other_path", "A tier_c_decisions page signed for /v1/gateway/tier-c-decisions and sent "
-       "to /v1/gateway/site-health. The target is one of the three paths and the body is one JSON object, so only "
+       "to /v1/gateway/site-health. The target is one of the four paths and the body is one JSON object, so only "
        "the HMAC, whose input binds the request target, refuses it.",
        build_request("check4_signed_for_other_path", path=PATH_SITE_HEALTH, sign_path=PATH_TIER_C), 4)
+    rq("check4_node_state_signed_for_other_path", "A node-state record signed for /v1/gateway/node-state and sent "
+       "to /v1/gateway/site-health. The target is one of the four paths and the body is one JSON object, so only "
+       "the HMAC, whose input binds the request target, refuses it.",
+       build_request("check4_node_state_signed_for_other_path", body=NODE_STATE, path=PATH_SITE_HEALTH,
+                     sign_path=PATH_NODE_STATE), 4, enrolments=NS_ENROLMENTS)
     rq("check4_hmac_raw_secret_key", "An HMAC keyed with the secret's 32 decoded bytes rather than its 64-character "
        "UTF-8 text.", build_request("check4_hmac_raw_secret_key", over={H_AUTH: AUTH_PREFIX + hmac.new(
            bytes.fromhex(SECRETS["gateway-site-a"]), hmac_input(
@@ -826,6 +962,17 @@ def requests_refused() -> None:
                                                              sign_with="gateway-site-a"), 3, also=(4,))
     rq("precedence_4_over_5", "An invalid HMAC on a request one past the skew bound: check 4 is first.",
        build_request("precedence_4_over_5", sent=NOW_MS - SKEW_MS - 1, sign_with="gateway-site-b"), 4, also=(5,))
+    # Check 6: node_state, checks 1 to 3 of node-state/v1 Verifying.
+    ns = "check6_node_state_"
+    rq(ns + "not_json", "A node_state body that is not JSON: check 1 of node-state/v1 Verifying, malformed.",
+       build_request(ns + "not_json", body=b"node state", path=PATH_NODE_STATE), 6, enrolments=NS_ENROLMENTS)
+    rq(ns + "not_canonical", "The record of accepted_node_state, indented: it parses to the same record, but is not "
+       "its canonical bytes: check 2, not_canonical.",
+       build_request(ns + "not_canonical", body=json.dumps(json.loads(NODE_STATE), indent=1, sort_keys=True).encode(),
+                     path=PATH_NODE_STATE), 6, enrolments=NS_ENROLMENTS)
+    rq(ns + "not_a_record", "A canonical object that is not a record: the tier_c_decisions page of "
+       "accepted_tier_c_decisions sent as node_state: check 3, malformed.",
+       build_request(ns + "not_a_record", body=TIER_C, path=PATH_NODE_STATE), 6, enrolments=NS_ENROLMENTS)
     rq("precedence_5_over_6", "A stale request whose tier_c_decisions body is not canonical: check 5 is first, "
        "and its response is unauthenticated.",
        build_request("precedence_5_over_6", body=pretty, sent=NOW_MS + SKEW_MS + 1), 5, also=(6,))
@@ -913,6 +1060,10 @@ def responses_corpus() -> None:
        resp_body("refused", "malformed"), "not_stored", row="400 refused malformed")
     rs("row_400_refused_not_canonical", "An authenticated 400 from check 6, not_canonical.", 400,
        resp_body("refused", "not_canonical"), "not_stored", row="400 refused not_canonical")
+    for r in ("not_owned", "key_not_enrolled", "key_revoked", "signature_invalid", "key_retired"):
+        rs(f"row_400_refused_{r}", f"An authenticated 400 from check 6 for node_state, {r}: the record fails "
+           "node-state/v1 Verifying at that check.", 400, resp_body("refused", r), "not_stored",
+           row=f"400 refused {r}")
     rs("row_401_refused", "Transport authentication failed at check 3, 4 or 5: the unauthenticated form.", 401,
        resp_body("refused", bdigest=None), "not_stored", row="401 refused \"\"")
     rs("row_429_retry_later", "A rate limit, with Retry-After 30: the next send waits 30 s.", 429,
@@ -1152,7 +1303,7 @@ BASE_DOC = {
     },
 }
 ENV_KEYS = ("endpoint_env", "client_id_env", "secret_env")
-KIND_KEYS = ("site_health", "weekly_report", "tier_c_decisions")
+KIND_KEYS = ("site_health", "weekly_report", "tier_c_decisions", "node_state")
 # Each variable rule 5 names outside the section, with its default when absent (None: no default, names nothing).
 SHARED_WITH = ((("gateway", "auth", "shared_secret_env"), "GATEWAY_SHARED_SECRET"),
                (("gateway", "auth", "previous_shared_secret_env"), ""),
@@ -1259,9 +1410,11 @@ def config_corpus() -> None:
     cf("accepted_base", "Enabled, three distinct well-formed names, none shared with another credential's "
        "variable, and every kind at its default, true.", ch_set(), None)
     cf("accepted_one_kind", "Only tier_c_decisions enabled: one kind is enough.",
-       ch_set(site_health=False, weekly_report=False), None)
-    cf("accepted_kinds_explicit", "All three kind switches written true.",
-       ch_set(site_health=True, weekly_report=True, tier_c_decisions=True), None)
+       ch_set(site_health=False, weekly_report=False, node_state=False), None)
+    cf("accepted_only_node_state", "Only node_state enabled, by its default, the other three false: it is a kind "
+       "rule 4 counts.", ch_set(site_health=False, weekly_report=False, tier_c_decisions=False), None)
+    cf("accepted_kinds_explicit", "All four kind switches written true.",
+       ch_set(site_health=True, weekly_report=True, tier_c_decisions=True, node_state=True), None)
     cf("accepted_section_absent", "No cloud_hop section: the hop is disabled by default.",
        at(("cloud_hop",), ABSENT), None)
     cf("accepted_section_null", "cloud_hop: null. A cloud_hop that is null is absent, so the hop is disabled and "
@@ -1270,10 +1423,10 @@ def config_corpus() -> None:
        "other keys are not validated.", ch_set(enabled=ABSENT, endpoint_env="BAD NAME"), None)
     cf("accepted_disabled_garbage", "Disabled: the other keys are not validated, whatever their type or form.",
        ch_set(enabled=False, endpoint_env=123, client_id_env=None, secret_env="ORI_GATEWAY_SHARED_SECRET",
-              site_health="yes", weekly_report=None, tier_c_decisions=0), None)
+              site_health="yes", weekly_report=None, tier_c_decisions=0, node_state="no"), None)
     cf("accepted_disabled_bad_names_no_kind", "Disabled with an empty endpoint_env, a name holding `=` and every "
        "kind false: not validated.", ch_set(enabled=False, endpoint_env="", client_id_env="A=B", site_health=False,
-                                           weekly_report=False, tier_c_decisions=False), None)
+                                           weekly_report=False, tier_c_decisions=False, node_state=False), None)
     cf("accepted_lowercase_dotted_names", "Names in lower case with dots and hyphens: the rules impose no pattern "
        "beyond White_Space and `=`.", ch_set(endpoint_env="ori.cloud-endpoint", client_id_env="ori.cloud-client",
                                             secret_env="ori.cloud-secret"), None)
@@ -1300,6 +1453,8 @@ def config_corpus() -> None:
        "judged whenever the section is present.", ch_set(enabled="false", endpoint_env=123), "type_mismatch")
     for k in KIND_KEYS:
         cf(f"rule1_{k}_string", f"{k} the string \"true\", not a boolean.", ch_set(**{k: "true"}), "type_mismatch")
+    cf("rule1_node_state_null", "node_state an explicit null, no value of either type.",
+       ch_set(node_state=None), "type_mismatch")
     cf("rule1_tier_c_decisions_integer", "tier_c_decisions the integer 1, not a boolean.",
        ch_set(tier_c_decisions=1), "type_mismatch")
     cf("rule1_site_health_null", "site_health an explicit null: no value of the boolean type, and not absent.",
@@ -1329,13 +1484,14 @@ def config_corpus() -> None:
     cf("rule3_line_feed", "endpoint_env with an interior line feed.", ch_set(endpoint_env="ORI_CLOUD\nENDPOINT"),
        "env_name_malformed")
     cf("precedence_rule3_over_rule4", "endpoint_env holds a space and every kind is false: rule 3 precedes rule 4.",
-       ch_set(endpoint_env="ORI CLOUD", site_health=False, weekly_report=False, tier_c_decisions=False),
+       ch_set(endpoint_env="ORI CLOUD", site_health=False, weekly_report=False, tier_c_decisions=False,
+              node_state=False),
        "env_name_malformed")
     # Rule 4.
-    cf("rule4_all_kinds_false", "site_health, weekly_report and tier_c_decisions all false.",
-       ch_set(site_health=False, weekly_report=False, tier_c_decisions=False), "no_kind_enabled")
+    cf("rule4_all_kinds_false", "site_health, weekly_report, tier_c_decisions and node_state all false.",
+       ch_set(site_health=False, weekly_report=False, tier_c_decisions=False, node_state=False), "no_kind_enabled")
     cf("precedence_rule4_over_rule5", "Every kind false and secret_env names endpoint_env's variable: rule 4 "
-       "precedes rule 5.", ch_set(site_health=False, weekly_report=False, tier_c_decisions=False,
+       "precedes rule 5.", ch_set(site_health=False, weekly_report=False, tier_c_decisions=False, node_state=False,
                                   secret_env="ORI_CLOUD_HOP_ENDPOINT"), "no_kind_enabled")
     # Rule 5.
     cf("rule5_secret_is_endpoint_env", "secret_env names the same variable as this section's endpoint_env.",
@@ -1406,7 +1562,10 @@ def build() -> dict:
                          "input as hex wherever every required header is present once and X-Ori-Hop-Sent-At-Ms "
                          "carries an integer's own spelling, and the receiver's verdict at checks 1 to 6 of Order. "
                          "`receiver` gives the receiver's clock, the (client_id, key_id) credentials it holds, and "
-                         "the (client_id, key_id, nonce) triples already reserved. A verdict names its check (null "
+                         "the (client_id, key_id, nonce) triples already reserved, and, for a case that sends a node-state "
+                         "record, `node_state_enrolments`: the keys it holds enrolled under alert-delivery/v1 Key "
+                         "trust, each with its device, public key, the client whose credential's site is its owner, "
+                         "revision and whether it is revoked, with no record projected. A verdict names its check (null "
                          "when every check passes), HTTP status, whether the response is authenticated, and the "
                          "exact response body; a refusal names its reason, empty at checks 1 to 5. An accepted "
                          "request's response is the one a receiver that commits durably sends. A case that fails "
