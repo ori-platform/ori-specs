@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check runtime-config-signing/v2's install negotiation corpus against the contract.
+
+The corpus is hand-authored: `Accept` headers the provisioning backend reads, with the document
+it must serve, and `2xx` responses the installer reads, with whether it installs them. This
+script recomputes every expectation from the rules of the contract's `ori-config-install`
+section and refuses the corpus on any disagreement. It also checks that every outcome has a
+case.
+
+    python3 scripts/check-runtime-config-install-negotiation-v2 [--mutations]
+
+It is a reader of the corpus against the contract, not a second implementation. Exits non-zero
+on the first unmet requirement.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+VECTORS = ROOT / "runtime-config-signing" / "vectors" / "install-negotiation-v2.json"
+CONTRACT = ROOT / "runtime-config-signing" / "v2.md"
+V2_TYPE = "application/vnd.ori.runtime-config.v2+yaml"
+
+# The sentences the recomputation below encodes, each beside its inversion. A pin guards an edit
+# to its own sentence; it cannot detect a contradicting sentence added elsewhere, so contract
+# review remains necessary.
+NORMATIVE_CLAUSES = (
+    ("`application/vnd.ori.runtime-config.v2+yaml` is the **v2 type**",
+     "`application/vnd.ori.runtime-config.v2+json` is the **v2 type**"),
+    (("`Accept` lists the v2 type when one of its media ranges is that type and subtype, compared "
+      "case-insensitively, alone or followed by one weight, `OWS \";\" OWS \"q=\" qvalue` under RFC 9110 "
+      "§12.4.2 with `q` compared case-insensitively, whose value is above zero. A range with any other "
+      "parameter, a quoted weight, whitespace around `=`, or an empty parameter after `;` does not list "
+      "it. A wildcard range does not list it."),
+     ("`Accept` lists the v2 type when one of its media ranges has that type and subtype, compared "
+      "case-insensitively, whatever its parameters. A wildcard range lists it.")),
+    (("The backend serves a v2 document only when `Accept` lists the v2 type, and the legacy "
+      "document otherwise, except as the next rule states."),
+     ("The backend serves a v2 document whenever it holds one, and the legacy document "
+      "otherwise, except as the next rule states.")),
+    (("Once the backend has served a device a v2 document, it serves that device v2 whenever "
+      "`Accept` lists the v2 type, and otherwise answers `409`"),
+     ("Once the backend has served a device a v2 document, it serves that device v2 whenever "
+      "`Accept` lists the v2 type, and otherwise serves the legacy document")),
+    ("`reason`, `\"runtime_config_v2_required\"`", "`reason`, `\"conflict\"`"),
+    ("The installer writes no file, as for every response that is not `2xx`.",
+     "The installer keeps the file it holds, as for every response that is not `2xx`."),
+    ("It prints `message` only from a body of exactly that form, and otherwise reports the status alone.",
+     "It prints whatever body it receives."),
+    (("It refuses the response and writes no file when `Content-Type` is absent or present more than "
+      "once, names a type it did not list, or carries any parameter but a single `charset` with the "
+      "value `utf-8`, compared case-insensitively."),
+     ("It refuses the response and writes no file when `Content-Type` names a type it did not "
+      "list.")),
+    (("It parses `Content-Type` under RFC 9110: whitespace is only spaces and tabs, and none stands around "
+      "`=`; a field it cannot parse is refused."),
+     ("It parses `Content-Type` leniently: any whitespace is ignored, around `=` as elsewhere.")),
+)
+
+BACKEND_OUTCOMES = ["legacy", "either", "v2", "conflict"]
+INSTALLER_OUTCOMES = ["v2", "legacy", "refused", "conflict_message", "conflict_status_only"]
+CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Line boundaries a control-character check misses: one line holds none of them.
+LINE_BREAKS = re.compile("[\u2028\u2029\x85\x0b\x0c\r\n]")
+TOKEN = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
+QVALUE = re.compile(r"\A(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\Z")
+# RFC 9110 section 12.4.2: the v2 type alone, or with exactly one OWS ";" OWS "q=" weight; no quoted form,
+# no whitespace around "=" (section 5.6.6), no other or empty parameter.
+# re.ASCII: case-insensitive over ASCII only, so U+0130 and U+0131 never match "i"; \A and \Z: a trailing
+# newline is not the end of the range.
+V2_RANGE = re.compile(r"\Aapplication/vnd\.ori\.runtime-config\.v2\+yaml(?:[ \t]*;[ \t]*[qQ]=([^\s;,]*))?\Z",
+                      re.IGNORECASE | re.ASCII)
+
+
+class Failure(Exception):
+    pass
+
+
+def fail(message: str) -> None:
+    raise Failure(message)
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def check_text(text: str) -> None:
+    flat = _flat(text)
+    for sentence, _ in NORMATIVE_CLAUSES:
+        if _flat(sentence) not in flat:
+            fail(f"runtime-config-signing/v2.md no longer says: {sentence!r}. The pin guards this "
+                 "sentence only; review the contract for any rule stated elsewhere")
+
+
+def text_mutations(text: str) -> int:
+    """Each pinned sentence inverted must be refused."""
+    for sentence, inverted in NORMATIVE_CLAUSES:
+        flat = _flat(text)
+        edited = flat.replace(_flat(sentence), _flat(inverted), 1)
+        if edited == flat:
+            print(f"text mutant matches nothing: {sentence[:60]!r}", file=sys.stderr)
+            return 1
+        try:
+            check_text(edited)
+        except Failure:
+            continue
+        print(f"text mutant accepted: {inverted[:60]!r}", file=sys.stderr)
+        return 1
+    print(f"{len(NORMATIVE_CLAUSES)} inverted contract sentences refused")
+    return 0
+
+
+def split_unquoted(value: str, separator: str) -> list[str] | None:
+    """Split at each separator outside an RFC 9110 quoted-string; None for an unterminated one."""
+    parts, current, quoted, escaped = [], [], False, False
+    for char in value:
+        if escaped:
+            escaped = False
+        elif quoted and char == "\\":
+            escaped = True
+        elif char == '"':
+            quoted = not quoted
+        elif char == separator and not quoted:
+            parts.append("".join(current))
+            current = []
+            continue
+        current.append(char)
+    if quoted or escaped:
+        return None
+    parts.append("".join(current))
+    return parts
+
+
+def parameter_value(raw: str) -> str | None:
+    """A token, or a quoted-string with each quoted-pair decoded (RFC 9110 section 5.6.4)."""
+    if TOKEN.match(raw):
+        return raw
+    if len(raw) < 2 or raw[0] != '"' or raw[-1] != '"':
+        return None
+    decoded, escaped = [], False
+    for char in raw[1:-1]:
+        if escaped:
+            decoded.append(char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            return None
+        else:
+            decoded.append(char)
+    return None if escaped else "".join(decoded)
+
+
+def media(value: str) -> tuple[str, list[tuple[str, str]]] | None:
+    """Split `type/subtype *(; name=value)` into the lowered type and its decoded parameters."""
+    pieces = split_unquoted(value, ";")
+    if pieces is None:
+        return None
+    # OWS is spaces and tabs only (RFC 9110 section 5.6.3), and no whitespace stands around "=" (section 5.6.6).
+    parts = [part.strip(" \t") for part in pieces]
+    kind = parts[0].lower()
+    halves = kind.split("/")
+    if len(halves) != 2 or not all(TOKEN.match(half) for half in halves):
+        return None
+    params = []
+    for part in parts[1:]:
+        name, sep, raw = part.partition("=")
+        name = name.lower()
+        value = parameter_value(raw)
+        if not sep or not TOKEN.match(name) or value is None:
+            return None
+        params.append((name, value))
+    return kind, params
+
+
+def media_ranges(header: str) -> list[str]:
+    """The comma-separated members of a header, commas inside a quoted-string kept; none if malformed."""
+    return split_unquoted(header, ",") or []
+
+
+def lists_v2(accept: str | None) -> bool:
+    """A range lists the v2 type only as the type alone or with one RFC 9110 weight above zero."""
+    if accept is None:
+        return False
+    for item in media_ranges(accept):
+        match = V2_RANGE.match(item.strip(" \t"))
+        if match is None:
+            continue
+        weight = match.group(1)
+        if weight is not None and (not QVALUE.match(weight) or float(weight) <= 0):
+            continue
+        return True
+    return False
+
+
+def backend(case: dict) -> str:
+    asked = lists_v2(case["accept"])
+    if case["served_v2_before"]:
+        return "v2" if asked else "conflict"
+    return "either" if asked else "legacy"
+
+
+def conflict_body(body: object) -> bool:
+    """The 409 body the installer may print from: exactly `reason` and a one-line `message`."""
+    return (
+        isinstance(body, dict)
+        and set(body) == {"reason", "message"}
+        and body["reason"] == "runtime_config_v2_required"
+        and isinstance(body["message"], str)
+        and not CONTROL.search(body["message"])
+        and not LINE_BREAKS.search(body["message"])
+    )
+
+
+def installer(case: dict, listed: set[str]) -> str:
+    if case["status"] == 409:
+        return "conflict_message" if conflict_body(case.get("body")) else "conflict_status_only"
+    if not 200 <= case["status"] <= 299:
+        return "refused"
+    fields = case["content_type_fields"]
+    if len(fields) != 1:
+        return "refused"
+    parsed = media(fields[0])
+    if parsed is None or parsed[0] not in listed:
+        return "refused"
+    if parsed[1] and (len(parsed[1]) > 1 or parsed[1][0][0] != "charset"
+                      or parsed[1][0][1].lower() != "utf-8"):
+        return "refused"
+    return "v2" if parsed[0] == V2_TYPE else "legacy"
+
+
+def main() -> int:
+    text = CONTRACT.read_text(encoding="utf-8")
+    try:
+        check_text(text)
+        data = json.loads(VECTORS.read_text(encoding="utf-8"))
+        if data.get("contract") != "runtime-config-signing/v2" or data.get("version") != 1:
+            fail("install-negotiation-v2.json: contract header does not match")
+        if data.get("v2_type") != V2_TYPE:
+            fail("install-negotiation-v2.json: v2_type is not the contract's")
+        listed = {media(item)[0] for item in media_ranges(data["installer_accept"])}
+        if V2_TYPE not in listed:
+            fail("installer_accept does not list the v2 type, so the installer rule does not apply")
+        names: set[str] = set()
+        seen_backend: set[str] = set()
+        seen_installer: set[str] = set()
+        for group, decide, outcomes, seen in (
+            ("backend_cases", backend, BACKEND_OUTCOMES, seen_backend),
+            ("installer_cases", lambda case: installer(case, listed), INSTALLER_OUTCOMES, seen_installer),
+        ):
+            for case in data[group]:
+                name = case["name"]
+                if name in names:
+                    fail(f"duplicate case name {name}")
+                names.add(name)
+                if case["expect"] not in outcomes:
+                    fail(f"{name}: unknown outcome {case['expect']!r}")
+                outcome = decide(case)
+                if outcome != case["expect"]:
+                    fail(f"{name}: expected {case['expect']} but the contract gives {outcome}")
+                seen.add(outcome)
+        missing = [f"backend {o}" for o in BACKEND_OUTCOMES if o not in seen_backend]
+        missing += [f"installer {o}" for o in INSTALLER_OUTCOMES if o not in seen_installer]
+        if missing:
+            fail("corpus does not cover: " + ", ".join(missing))
+    except Failure as failure:
+        print(f"check-runtime-config-install-negotiation-v2: {failure}", file=sys.stderr)
+        return 1
+    print(f"check-runtime-config-install-negotiation-v2: corpus agrees with the contract "
+          f"({len(names)} cases)")
+    if "--mutations" in sys.argv[1:]:
+        return text_mutations(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
