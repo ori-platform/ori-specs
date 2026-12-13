@@ -313,14 +313,22 @@ def epoch(tag: str) -> str:
     return "sha256:" + hashlib.sha256(f"ori gateway-cloud-hop/v1 {tag}".encode("ascii")).hexdigest()
 
 
-def node_state_record() -> bytes:
+def node_state_record(member: str | None = None, token: str | None = None) -> bytes:
+    """The record; with member and token, that integer member written as token in place of its value, the record
+    then signed over those bytes, so that only the member's spelling or range is wrong."""
     unsigned = {"boot_generation": 7, "device_id": DEVICE_A, "issued_at_ms": NOW_MS - 3_000,
                 "key_identity": NS_KEY_IDENTITY, "node_state_seq": 3,
                 "nodes": [{"active": {"anchor_epoch_id": epoch("anchor"), "key_epoch_id": epoch("key epoch")},
                            "device_id": "ori-fw-7c9f2b3a", "last_transition": "promoted", "pending": None,
                            "revoked": False}], "v": 1}
-    sig = NS_KEY.sign(NS_DOMAIN + canonical(unsigned))
-    return canonical({**unsigned, "signature": base64.b64encode(sig).decode("ascii")})
+    def respelt(b: bytes) -> bytes:
+        if member is None:
+            return b
+        old = f'"{member}":{unsigned[member]}'.encode("ascii")
+        assert b.count(old) == 1, member
+        return b.replace(old, f'"{member}":{token}'.encode("ascii"))
+    sig = NS_KEY.sign(NS_DOMAIN + respelt(canonical(unsigned)))
+    return respelt(canonical({**unsigned, "signature": base64.b64encode(sig).decode("ascii")}))
 
 
 NODE_STATE = node_state_record()
@@ -370,11 +378,12 @@ def no_constant(name: str) -> object:
 
 def parse_object(body: bytes) -> dict | None:
     """Order's "one JSON object": UTF-8 bytes that parse as exactly one RFC 8259 value, an object, with only
-    whitespace after it, and no object at any depth naming a member twice, names compared after unescaping. A
-    number with a fraction or an exponent is kept as its exact decimal value. None otherwise."""
+    whitespace after it, and no object at any depth naming a member twice, names compared after unescaping. Every
+    number is kept as its exact decimal value, never as a Python int, which cannot hold every integer token.
+    None otherwise."""
     try:
         obj = json.loads(body.decode("utf-8"), object_pairs_hook=no_duplicates, parse_float=decimal.Decimal,
-                         parse_constant=no_constant)
+                         parse_int=decimal.Decimal, parse_constant=no_constant)
     except (UnicodeDecodeError, ValueError, DuplicateMember):
         return None
     return obj if isinstance(obj, dict) else None
@@ -387,7 +396,7 @@ def is_integer(v: object) -> bool:
     if isinstance(v, float):
         v = decimal.Decimal(v)
     if isinstance(v, decimal.Decimal):
-        if not v.is_finite() or v != v.to_integral_value():
+        if not v.is_finite() or v != v.to_integral_value() or not -MAX_INT <= v <= MAX_INT:
             return False
         v = int(v)
     return isinstance(v, int) and -MAX_INT <= v <= MAX_INT
@@ -435,8 +444,37 @@ NS_NODE = {"device_id", "revoked", "active", "pending", "last_transition"}
 HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
 
 
+class Token(str):
+    """A node-state number token kept exactly as written: node-state/v1 canonical bytes never respell one."""
+
+
+def ns_parse(body: bytes) -> dict | None:
+    """parse_object for a node_state body, with every number kept as its token."""
+    try:
+        obj = json.loads(body.decode("utf-8"), object_pairs_hook=no_duplicates, parse_float=Token,
+                         parse_int=Token, parse_constant=no_constant)
+    except (UnicodeDecodeError, ValueError, DuplicateMember):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def ns_canonical(v: object) -> bytes:
+    """canonical() with each Token written as its token."""
+    def text(x: object) -> str:
+        if isinstance(x, Token):
+            return str(x)
+        if isinstance(x, list):
+            return "[" + ",".join(text(y) for y in x) + "]"
+        if isinstance(x, dict):
+            return "{" + ",".join(canonical_text(k) + ":" + text(x[k])
+                                  for k in sorted(x, key=lambda k: [ord(c) for c in k])) + "}"
+        return canonical_text(x)
+    return text(v).encode("utf-8")
+
+
 def ns_int(v: object) -> bool:
-    return type(v) is int and 1 <= v <= MAX_INT
+    """node-state/v1 Integers, on the token: no sign, fraction, exponent or leading zero, from 1 to 2^53 - 1."""
+    return isinstance(v, Token) and re.fullmatch(r"[1-9][0-9]{0,15}", v) is not None and int(v) <= MAX_INT
 
 
 def ns_anchor(a: object) -> bool:
@@ -446,7 +484,7 @@ def ns_anchor(a: object) -> bool:
 
 def ns_record_form(obj: dict) -> bool:
     """node-state/v1 Receiving check 4: the object is a record."""
-    if set(obj) != NS_RECORD or type(obj["v"]) is not int or obj["v"] != 1:
+    if set(obj) != NS_RECORD or obj["v"] != Token("1"):
         return False
     if not (isinstance(obj["device_id"], str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", obj["device_id"])):
         return False
@@ -491,7 +529,7 @@ def ns_verify(obj: dict, owner: str, enrolments: list) -> str:
     unsigned = {k: v for k, v in obj.items() if k != "signature"}
     try:
         Ed25519PublicKey.from_public_bytes(base64.b64decode(mine[0]["public_key_b64"])).verify(
-            base64.b64decode(obj["signature"]), NS_DOMAIN + canonical(unsigned))
+            base64.b64decode(obj["signature"]), NS_DOMAIN + ns_canonical(unsigned))
     except InvalidSignature:
         return "signature_invalid"
     top = max(e["revision"] for e in enrolments if e["device_id"] == obj["device_id"])
@@ -504,18 +542,19 @@ NS_STORED = ("projected", "unchanged")
 
 
 def check6(kind: str, body: bytes, ctx: dict | None = None) -> str | None:
-    obj = parse_object(body)
-    if obj is None:
-        return "malformed"
     if kind == "node_state":
-        # This corpus writes no number with a fraction or an exponent in a node-state body (canonical() refuses
-        # one), so the object's canonical bytes are its canonical serialisation.
-        if canonical(obj) != body:
+        obj = ns_parse(body)
+        if obj is None:
+            return "malformed"
+        if ns_canonical(obj) != body:
             return "not_canonical"
         if not ns_record_form(obj):
             return "malformed"
         verdict = ns_verify(obj, (ctx or {}).get("client_id", ""), (ctx or {}).get("node_state_enrolments", []))
         return None if verdict in NS_STORED else verdict
+    obj = parse_object(body)
+    if obj is None:
+        return "malformed"
     if kind != "tier_c_decisions":
         return None
     if not tier_c_shape(obj):
@@ -975,6 +1014,15 @@ def requests_refused() -> None:
     rq(ns + "not_a_record", "A canonical object that is not a record: the tier_c_decisions page of "
        "accepted_tier_c_decisions sent as node_state: check 3, malformed.",
        build_request(ns + "not_a_record", body=TIER_C, path=PATH_NODE_STATE), 6, enrolments=NS_ENROLMENTS)
+    for m in ("v", "boot_generation", "node_state_seq", "issued_at_ms"):
+        rq(ns + "negative_zero_" + m, f"The record of accepted_node_state with {m} written -0 and signed over those "
+           "bytes, which are canonical: an integer with a sign, check 3, malformed.",
+           build_request(ns + "negative_zero_" + m, body=node_state_record(m, "-0"), path=PATH_NODE_STATE), 6,
+           enrolments=NS_ENROLMENTS)
+    rq(ns + "long_integer", "The record of accepted_node_state with issued_at_ms a JSON integer token of 4301 digits, "
+       "signed over those bytes, which are canonical: above 2^53 - 1, check 3, malformed.",
+       build_request(ns + "long_integer", body=node_state_record("issued_at_ms", "9" * 4301), path=PATH_NODE_STATE),
+       6, enrolments=NS_ENROLMENTS)
     rq("precedence_5_over_6", "A stale request whose tier_c_decisions body is not canonical: check 5 is first, "
        "and its response is unauthenticated.",
        build_request("precedence_5_over_6", body=pretty, sent=NOW_MS + SKEW_MS + 1), 5, also=(6,))
