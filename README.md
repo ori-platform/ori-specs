@@ -34,6 +34,7 @@ whole contract.
 | Commissioned safety binding (signature suite) | [commissioned-safety-binding/v3.md](commissioned-safety-binding/v3.md) | `draft` | none recorded | `amendable` |
 | Data at rest | [data-at-rest/v1.md](data-at-rest/v1.md) | `draft` | none recorded | `amendable` |
 | Device configuration | [device-configuration/v1.md](device-configuration/v1.md) | `draft` | none recorded | `amendable` |
+| Device key registration | [device-key-registration/v1.md](device-key-registration/v1.md) | `draft` | none recorded | `amendable` |
 | Device policy | [device-policy/v1.md](device-policy/v1.md) | `draft` | consumer (runtime) `shipped` in v0.9.0-beta.2, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Device policy | [device-policy/v2.md](device-policy/v2.md) | `draft` | consumer (runtime) `shipped` in v2.1.0, `unassessed` | `frozen` (2026-07-24), audit `complete` |
 | Device policy | [device-policy/v3.md](device-policy/v3.md) | `draft` | none recorded | `amendable` |

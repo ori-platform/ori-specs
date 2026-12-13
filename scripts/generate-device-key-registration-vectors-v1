@@ -1,0 +1,568 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate device-key-registration/v1 vectors.
+
+Writes device-key-registration/vectors/device-key-registration-v1.json: cases
+for POST /devices/{device_id}/keypair at ori-cloud, each with the state
+ori-cloud holds for the device before the request, the request (credential,
+path, Content-Type and the exact body), ori-cloud's clock, the expected status
+and response object, and the state held after it.
+
+Every case is judged by this generator's own judge, which applies the five
+steps of Order in turn; the generator stops if the verdict a case declares is
+not the one the judge reaches, including which step wins when a case fails
+more than one.
+
+The keys are test values only: each is the Ed25519 public key whose 32-byte
+seed is the SHA-256 of a published ASCII label. The contract states no point
+check; two cases hold values that are not ordinary public keys to show it.
+Standard library only; no clocks, no randomness.
+
+Usage: generate-device-key-registration-vectors-v1 [--check]
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "device-key-registration" / "vectors" / "device-key-registration-v1.json"
+
+METHOD = "POST"
+PATH_TEMPLATE = "/devices/{device_id}/keypair"
+MAX_BODY = 4096
+T0 = 1_787_000_000_000  # an ori-cloud clock reading; every time below is an offset from it
+
+DEVICE = "edge-01"
+OTHER_DEVICE = "edge-02"
+ABSENT_DEVICE = "edge-99"
+
+CREDENTIALS = ("valid", "unknown", "revoked", "missing", "duplicate")
+HEX64_RE = re.compile(r"[0-9a-f]{64}\Z")
+MEMBERS = ("identity_pubkey_hex", "evidence_anchor_hex")
+
+
+# --- Ed25519 public keys (RFC 8032 section 5.1.5), standard library only ------------------------------
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+GY = 4 * pow(5, P - 2, P) % P
+
+
+def _recover_x(y: int, sign: int) -> int:
+    xx = (y * y - 1) * pow(D * y * y + 1, P - 2, P) % P
+    x = pow(xx, (P + 3) // 8, P)
+    if (x * x - xx) % P:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    assert (x * x - xx) % P == 0
+    return P - x if x & 1 != sign else x
+
+
+G = (_recover_x(GY, 0), GY, 1, _recover_x(GY, 0) * GY % P)
+
+
+def _add(a: tuple, b: tuple) -> tuple:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % P
+    bb = (y1 + x1) * (y2 + x2) % P
+    cc = 2 * t1 * t2 * D % P
+    dd = 2 * z1 * z2 % P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % P, g * h % P, f * g % P, e * h % P)
+
+
+def _mul(s: int, pt: tuple) -> tuple:
+    q = (0, 1, 1, 0)
+    while s:
+        if s & 1:
+            q = _add(q, pt)
+        pt = _add(pt, pt)
+        s >>= 1
+    return q
+
+
+def _encode(pt: tuple) -> bytes:
+    x, y, z, _ = pt
+    zi = pow(z, P - 2, P)
+    x, y = x * zi % P, y * zi % P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def ed25519_public(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _encode(_mul(a, G))
+
+
+# RFC 8032 section 7.1, TEST 1: the derivation above reproduces the published public key.
+assert ed25519_public(bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")).hex() == (
+    "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+
+
+def label(name: str) -> str:
+    return f"ori device-key-registration/v1 {name} test key"
+
+
+def test_key(name: str) -> str:
+    return ed25519_public(hashlib.sha256(label(name).encode("ascii")).digest()).hex()
+
+
+KEY_NAMES = ("identity-a", "identity-b", "anchor-a", "anchor-b")
+KEYS = {n: test_key(n) for n in KEY_NAMES}
+ID_A, ID_B, AN_A, AN_B = (KEYS[n] for n in KEY_NAMES)
+assert len(set(KEYS.values())) == len(KEYS)
+assert all(HEX64_RE.match(k) for k in KEYS.values())
+
+
+# --- the judge ------------------------------------------------------------------------------------------
+class Malformed(Exception):
+    pass
+
+
+def _pairs(pairs: list) -> dict:
+    names = [k for k, _ in pairs]
+    if len(set(names)) != len(names):
+        raise Malformed("a member is named twice")
+    return dict(pairs)
+
+
+def _no_constant(name: str):
+    raise Malformed(f"{name} is not JSON")
+
+
+def parse_body(content_types: list, raw: bytes) -> dict:
+    """Step 3, Form: return the members, or raise Malformed."""
+    if len(content_types) != 1 or content_types[0].strip(" \t").lower() != "application/json":
+        raise Malformed("Content-Type")
+    if len(raw) > MAX_BODY:
+        raise Malformed("body over 4096 bytes")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Malformed("not UTF-8")
+    if text.startswith("\ufeff"):
+        raise Malformed("byte order mark")
+    try:
+        doc = json.loads(text, object_pairs_hook=_pairs, parse_constant=_no_constant)
+    except json.JSONDecodeError:
+        raise Malformed("not JSON")
+    if not isinstance(doc, dict):
+        raise Malformed("not a JSON object")
+    for k in doc:
+        if k not in MEMBERS:
+            raise Malformed("unknown member")
+    if "identity_pubkey_hex" not in doc:
+        raise Malformed("identity_pubkey_hex missing")
+    for k, v in doc.items():
+        if not isinstance(v, str) or not HEX64_RE.match(v):
+            raise Malformed(f"{k} not 64 lowercase hex")
+    return doc
+
+
+def lenient_members(raw: bytes) -> dict | None:
+    """The table's members a malformed body still names in their form, for the step-4 probe; None if none."""
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    got = {k: v for k, v in doc.items() if k in MEMBERS and isinstance(v, str) and HEX64_RE.match(v)}
+    return got if "identity_pubkey_hex" in got else None
+
+
+def content_types_of(req: dict) -> list:
+    if "content_types" in req:
+        return req["content_types"]
+    return [] if req["content_type"] is None else [req["content_type"]]
+
+
+def judge(held: dict | None, req: dict, raw: bytes, now_ms: int) -> tuple[list, int, dict, dict | None]:
+    """Apply Order; return (failing steps, status, response, held_after). Every failing step is listed."""
+    fails: list = []
+    verdict = None
+    if req["credential"] != "valid":
+        fails.append(1)
+        verdict = verdict or (401, {"error": "unauthenticated"})
+    if req["credential_device_id"] is not None and req["path_device_id"] != req["credential_device_id"]:
+        fails.append(2)
+        verdict = verdict or (403, {"error": "device_mismatch"})
+    try:
+        doc = parse_body(content_types_of(req), raw)
+        probe = doc
+    except Malformed:
+        doc = None
+        probe = lenient_members(raw)
+        fails.append(3)
+        verdict = verdict or (400, {"error": "malformed"})
+    # A request refused earlier is still probed at step 4, on the members it names, to declare precedence.
+    if probe is not None and held is not None:
+        doc_ = probe
+        if doc_["identity_pubkey_hex"] != held["identity_pubkey_hex"]:
+            fails.append(4)
+            verdict = verdict or (409, {"error": "identity_key_conflict"})
+        elif ("evidence_anchor_hex" in doc_ and held["evidence_anchor_hex"] is not None
+              and doc_["evidence_anchor_hex"] != held["evidence_anchor_hex"]):
+            fails.append(4)
+            verdict = verdict or (409, {"error": "evidence_anchor_conflict"})
+    if verdict is not None:
+        return fails, verdict[0], verdict[1], copy.deepcopy(held)
+    after = copy.deepcopy(held) or {"identity_pubkey_hex": doc["identity_pubkey_hex"], "evidence_anchor_hex": None,
+                                    "registered_at_ms": now_ms}
+    if after["evidence_anchor_hex"] is None and "evidence_anchor_hex" in doc:
+        after["evidence_anchor_hex"] = doc["evidence_anchor_hex"]
+    response = {"device_id": req["path_device_id"], **after}
+    return fails, 200, response, after
+
+
+# --- cases ---------------------------------------------------------------------------------------------
+def held(identity: str, anchor: str | None, at: int) -> dict:
+    return {"identity_pubkey_hex": identity, "evidence_anchor_hex": anchor, "registered_at_ms": at}
+
+
+def obj(identity: str | None = None, anchor: str | None = None) -> str:
+    members = []
+    if identity is not None:
+        members.append(f'"identity_pubkey_hex":"{identity}"')
+    if anchor is not None:
+        members.append(f'"evidence_anchor_hex":"{anchor}"')
+    return "{" + ",".join(members) + "}"
+
+
+def padded(text: str, size: int) -> str:
+    """The object followed by JSON whitespace, to exactly `size` bytes."""
+    assert len(text.encode("utf-8")) <= size
+    return text + " " * (size - len(text.encode("utf-8")))
+
+
+HELD_A = held(ID_A, None, T0)
+HELD_AA = held(ID_A, AN_A, T0)
+NOW = T0 + 86_400_000
+CASES: list = []
+
+
+def case(name: str, note: str, held_before: dict | None, body: str | bytes, *, credential: str = "valid",
+         credential_device_id: str | None = DEVICE, path_device_id: str = DEVICE,
+         content_type: str | None | list = "application/json", now_ms: int = NOW, status: int,
+         error: str | None = None, held_after: object = "unchanged", precedence: list | None = None) -> None:
+    assert credential in CREDENTIALS
+    if credential in ("unknown", "missing"):
+        assert credential_device_id is None
+    raw = body if isinstance(body, bytes) else body.encode("utf-8")
+    try:
+        text: str | None = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    request = {"credential": credential, "credential_device_id": credential_device_id,
+               "path_device_id": path_device_id}
+    if isinstance(content_type, list):
+        assert len(content_type) > 1
+        request["content_types"] = content_type
+    else:
+        request["content_type"] = content_type
+    request["body"] = text
+    if text is None:
+        request["body_hex"] = raw.hex()
+    fails, got_status, got_response, got_after = judge(held_before, request, raw, now_ms)
+    assert got_status == status, (name, got_status, status)
+    if error is not None:
+        assert got_response == {"error": error}, (name, got_response)
+    else:
+        assert status == 200, name
+    if held_after == "unchanged":
+        held_after = copy.deepcopy(held_before)
+    assert got_after == held_after, (name, got_after, held_after)
+    if status != 200:
+        assert got_after == held_before, name  # a refused request changes nothing
+    # The generator's own precedence self-check; precedence is not written to the corpus, whose checker
+    # judges each step itself.
+    if len(fails) > 1:
+        assert precedence is not None and precedence == [fails[0], fails[1:]], (name, fails, precedence)
+    else:
+        assert precedence is None, (name, fails)
+    entry = {"name": name, "note": note, "held_before": held_before, "request": request, "now_ms": now_ms,
+             "expect": {"status": got_status, "response": got_response}, "held_after": got_after}
+    assert name not in {c["name"] for c in CASES}, name
+    CASES.append(entry)
+
+
+# 200: registration and its repeats
+case("first_registration_identity_only",
+     "Nothing held; the identity key alone is held, with registered_at_ms ori-cloud's clock and a null anchor.",
+     None, obj(ID_A), now_ms=T0, status=200, held_after=HELD_A)
+case("first_registration_with_anchor",
+     "Nothing held, so an anchor arrives without a held identity: both members are held together, "
+     "registered_at_ms ori-cloud's clock.",
+     None, obj(ID_A, AN_A), now_ms=T0, status=200, held_after=HELD_AA)
+case("first_registration_anchor_first_member_order",
+     "Member order is free: the anchor written before the identity key registers both.",
+     None, f'{{"evidence_anchor_hex":"{AN_A}","identity_pubkey_hex":"{ID_A}"}}', now_ms=T0, status=200,
+     held_after=HELD_AA)
+case("idempotent_repeat_identity_only",
+     "The same identity key again, a day later: 200, nothing changes, and registered_at_ms is the earlier time, "
+     "not now_ms.", HELD_A, obj(ID_A), status=200)
+case("idempotent_repeat_with_anchor",
+     "Both members repeated, equal to those held: 200, nothing changes, registered_at_ms the earlier time.",
+     HELD_AA, obj(ID_A, AN_A), status=200)
+case("anchor_arrives_later",
+     "The identity key is held without an anchor; a later request repeats it and adds the anchor: the anchor is "
+     "held, registered_at_ms stays the time the identity key was first held.",
+     HELD_A, obj(ID_A, AN_A), status=200, held_after=HELD_AA)
+case("repeat_identity_omitting_held_anchor",
+     "An anchor is held; the request repeats the identity key and leaves the anchor out: 200, the held anchor is "
+     "kept and the response shows it.", HELD_AA, obj(ID_A), status=200)
+case("escaped_member_name_once",
+     "A member name written with an escape (\\u0069dentity_pubkey_hex) names identity_pubkey_hex once.",
+     None, f'{{"\\u0069dentity_pubkey_hex":"{ID_A}"}}', now_ms=T0, status=200, held_after=HELD_A)
+case("whitespace_around_members",
+     "JSON whitespace between tokens is part of one JSON object.",
+     None, f'{{\n  "identity_pubkey_hex" : "{ID_A}" ,\n  "evidence_anchor_hex" : "{AN_A}"\n}}\n', now_ms=T0,
+     status=200, held_after=HELD_AA)
+case("body_exactly_4096_bytes",
+     "A 4096-byte body, the object followed by JSON whitespace, is within the limit.",
+     None, padded(obj(ID_A), MAX_BODY), now_ms=T0, status=200, held_after=HELD_A)
+case("content_type_other_case",
+     "Content-Type is compared without regard to case.",
+     None, obj(ID_A), content_type="Application/JSON", now_ms=T0, status=200, held_after=HELD_A)
+
+# 401
+case("unauthenticated_missing", "No bearer credential.", HELD_A, obj(ID_A), credential="missing",
+     credential_device_id=None, status=401, error="unauthenticated")
+case("unauthenticated_unknown", "A bearer credential ori-cloud never issued.", HELD_A, obj(ID_A),
+     credential="unknown", credential_device_id=None, status=401, error="unauthenticated")
+case("unauthenticated_revoked", "A credential issued for this device and since revoked.", HELD_A, obj(ID_A),
+     credential="revoked", status=401, error="unauthenticated")
+case("unauthenticated_over_device_mismatch",
+     "A revoked credential issued for edge-01, path naming edge-02: authentication fails first.",
+     None, obj(ID_A), credential="revoked", path_device_id=OTHER_DEVICE, status=401, error="unauthenticated",
+     precedence=[1, [2]])
+case("unauthenticated_over_malformed",
+     "No credential and a body that is not JSON: authentication fails first.",
+     HELD_A, "not json", credential="missing", credential_device_id=None, status=401, error="unauthenticated",
+     precedence=[1, [3]])
+
+# 403
+case("device_mismatch_other_device",
+     "A valid credential for edge-01, path naming edge-02, another device ori-cloud knows.",
+     HELD_A, obj(ID_A), path_device_id=OTHER_DEVICE, status=403, error="device_mismatch")
+case("device_mismatch_absent_device",
+     "A valid credential for edge-01, path naming edge-99, which names no device: still 403.",
+     HELD_A, obj(ID_A), path_device_id=ABSENT_DEVICE, status=403, error="device_mismatch")
+case("device_mismatch_case",
+     "The path's device identifier is compared byte for byte: EDGE-01 is not edge-01.",
+     HELD_A, obj(ID_A), path_device_id=DEVICE.upper(), status=403, error="device_mismatch")
+case("device_mismatch_over_malformed",
+     "Path naming another device and a body that is not JSON: the device check fails first.",
+     HELD_A, "not json", path_device_id=OTHER_DEVICE, status=403, error="device_mismatch", precedence=[2, [3]])
+
+# 400
+LONG_OVER = padded(obj(ID_A), MAX_BODY + 1)
+for name, note, body, kw in (
+    ("malformed_not_json", "The body is not JSON.", "not json", {}),
+    ("malformed_empty_body", "An empty body is not a JSON object.", "", {}),
+    ("malformed_array", "A JSON array holding the object is not one JSON object.", "[" + obj(ID_A) + "]", {}),
+    ("malformed_string", "A JSON string is not a JSON object.", json.dumps(ID_A), {}),
+    ("malformed_two_objects", "Two objects in a row are not exactly one JSON object.", obj(ID_A) + obj(ID_A), {}),
+    ("malformed_trailing_text", "Text after the object: not exactly one JSON object.", obj(ID_A) + " x", {}),
+    ("malformed_duplicate_member", "identity_pubkey_hex named twice, the same value both times.",
+     f'{{"identity_pubkey_hex":"{ID_A}","identity_pubkey_hex":"{ID_A}"}}', {}),
+    ("malformed_duplicate_by_escape",
+     "identity_pubkey_hex named twice, once written with an escape (\\u0069dentity_pubkey_hex).",
+     f'{{"identity_pubkey_hex":"{ID_A}","\\u0069dentity_pubkey_hex":"{ID_A}"}}', {}),
+    ("malformed_duplicate_anchor", "evidence_anchor_hex named twice.",
+     f'{{"identity_pubkey_hex":"{ID_A}","evidence_anchor_hex":"{AN_A}","evidence_anchor_hex":"{AN_A}"}}', {}),
+    ("malformed_unknown_member", "A member not in the table.",
+     f'{{"identity_pubkey_hex":"{ID_A}","registered_at_ms":1}}', {}),
+    ("malformed_empty_object", "An empty object lacks identity_pubkey_hex.", "{}", {}),
+    ("malformed_missing_identity", "The anchor alone, without identity_pubkey_hex.", obj(None, AN_A), {}),
+    ("malformed_null_anchor", "null is not a value of evidence_anchor_hex.",
+     f'{{"identity_pubkey_hex":"{ID_A}","evidence_anchor_hex":null}}', {}),
+    ("malformed_null_identity", "null is not a value of identity_pubkey_hex.", '{"identity_pubkey_hex":null}', {}),
+    ("malformed_identity_number", "identity_pubkey_hex is not a JSON string.", '{"identity_pubkey_hex":1}', {}),
+    ("malformed_identity_array", "identity_pubkey_hex is an array holding the key, not a string.",
+     f'{{"identity_pubkey_hex":["{ID_A}"]}}', {}),
+    ("malformed_anchor_boolean", "evidence_anchor_hex is not a JSON string.",
+     f'{{"identity_pubkey_hex":"{ID_A}","evidence_anchor_hex":true}}', {}),
+    ("malformed_identity_uppercase", "Uppercase hexadecimal is not lowercase.", obj(ID_A.upper()), {}),
+    ("malformed_identity_mixed_case", "One uppercase hexadecimal character.",
+     obj(ID_A[:-1] + ID_A[-1].upper() if ID_A[-1] in "abcdef" else "A" + ID_A[1:]), {}),
+    ("malformed_anchor_uppercase", "An uppercase anchor.", obj(ID_A, AN_A.upper()), {}),
+    ("malformed_identity_63", "63 hexadecimal characters.", obj(ID_A[:63]), {}),
+    ("malformed_identity_65", "65 hexadecimal characters.", obj(ID_A + "0"), {}),
+    ("malformed_anchor_63", "A 63-character anchor.", obj(ID_A, AN_A[:63]), {}),
+    ("malformed_anchor_65", "A 65-character anchor.", obj(ID_A, AN_A + "0"), {}),
+    ("malformed_identity_empty", "An empty string.", obj(""), {}),
+    ("malformed_identity_non_hex", "64 characters, one of them g, not hexadecimal.", obj("g" + ID_A[1:]), {}),
+    ("malformed_identity_0x_prefix", "A 0x prefix: 66 characters, x not hexadecimal.", obj("0x" + ID_A), {}),
+    ("malformed_body_4097_bytes", "A 4097-byte body: the object followed by JSON whitespace, over the limit.",
+     LONG_OVER, {}),
+    ("malformed_invalid_utf8",
+     ("The byte 0xff in place of the key's last character: the body is not UTF-8 (the value then also fails its "
+     "form, the same step)."),
+     b'{"identity_pubkey_hex":"' + ID_A[:63].encode("ascii") + b'\xff"}', {}),
+    ("malformed_content_type_missing", "No Content-Type.", obj(ID_A), {"content_type": None}),
+    ("malformed_content_type_text", "Content-Type text/plain.", obj(ID_A), {"content_type": "text/plain"}),
+    ("malformed_content_type_json_suffix", "Content-Type application/problem+json is not application/json.",
+     obj(ID_A), {"content_type": "application/problem+json"}),
+    ("malformed_content_type_parameter", "Content-Type with a parameter.", obj(ID_A),
+     {"content_type": "application/json; charset=utf-8"}),
+):
+    case(name, note, None, body, now_ms=T0, status=400, error="malformed", held_after=None, **kw)
+
+case("malformed_over_identity_conflict",
+     "Another identity key and an unknown member: the form fails before the no-overwrite check.",
+     HELD_A, f'{{"identity_pubkey_hex":"{ID_B}","note":"x"}}', status=400, error="malformed", precedence=[3, [4]])
+case("malformed_over_identity_conflict_content_type",
+     "Another identity key sent with a wrong Content-Type: the form fails first.",
+     HELD_A, obj(ID_B), content_type="text/plain", status=400, error="malformed", precedence=[3, [4]])
+
+# 409
+case("identity_key_conflict",
+     "Another identity key than the one held, no anchor sent.",
+     HELD_A, obj(ID_B), status=409, error="identity_key_conflict")
+case("identity_key_conflict_anchor_held_equal",
+     "Another identity key, with the anchor equal to the one held: identity_key_conflict.",
+     HELD_AA, obj(ID_B, AN_A), status=409, error="identity_key_conflict")
+case("identity_key_conflict_over_anchor_conflict",
+     "Both the identity key and the anchor differ from those held: identity_key_conflict wins.",
+     HELD_AA, obj(ID_B, AN_B), status=409, error="identity_key_conflict")
+case("identity_conflict_adding_anchor_changes_nothing",
+     "No anchor is held; the request adds one while its identity key conflicts. Members are stored together or "
+     "not at all, so the anchor is not held: held_after equals held_before.",
+     HELD_A, obj(ID_B, AN_A), status=409, error="identity_key_conflict")
+case("evidence_anchor_conflict",
+     "The identity key repeated, another anchor than the one held.",
+     HELD_AA, obj(ID_A, AN_B), status=409, error="evidence_anchor_conflict")
+case("evidence_anchor_conflict_later_still",
+     "A repeat of the conflicting request a day later: still refused, still nothing changes.",
+     HELD_AA, obj(ID_A, AN_B), now_ms=NOW + 86_400_000, status=409, error="evidence_anchor_conflict")
+
+# Content-Type spacing, parameters and repetition
+case("content_type_trailing_space",
+     "Spaces and tabs at either end of the Content-Type value are removed before comparison.",
+     None, obj(ID_A), content_type="application/json ", now_ms=T0, status=200, held_after=HELD_A)
+case("content_type_leading_tab",
+     "A leading tab is removed before comparison.",
+     None, obj(ID_A), content_type="\tapplication/json", now_ms=T0, status=200, held_after=HELD_A)
+case("content_type_spaces_and_tabs_both_ends",
+     "Spaces and tabs at both ends are removed before comparison.",
+     None, obj(ID_A), content_type=" \t application/json \t", now_ms=T0, status=200, held_after=HELD_A)
+for name, note, ct in (
+    ("malformed_content_type_empty_parameters", "A `;` with no parameter is another value.", "application/json;"),
+    ("malformed_content_type_space_semicolon", "A `;` with no parameter after a space is another value.",
+     "application/json ;"),
+    ("malformed_content_type_empty", "An empty Content-Type value.", ""),
+):
+    case(name, note, None, obj(ID_A), content_type=ct, now_ms=T0, status=400, error="malformed", held_after=None)
+case("malformed_content_type_two_fields",
+     "Two Content-Type fields, each application/json: not exactly one Content-Type field.",
+     None, obj(ID_A), content_type=["application/json", "application/json"], now_ms=T0, status=400,
+     error="malformed", held_after=None)
+
+# Authorization repeated
+case("unauthenticated_two_authorization_fields",
+     "Two Authorization fields, each carrying the device's valid credential: not exactly one, so 401.",
+     HELD_A, obj(ID_A), credential="duplicate", status=401, error="unauthenticated")
+
+# the path segment as received
+case("device_mismatch_percent_encoded",
+     "The path segment edge%2D01 is the credential's device identifier edge-01 with one character "
+     "percent-encoded. It is compared as received, never decoded, so it is not edge-01: 403, nothing changes.",
+     HELD_A, obj(ID_A), path_device_id="edge%2D01", status=403, error="device_mismatch")
+
+# byte order mark
+case("malformed_byte_order_mark",
+     "A body beginning with the UTF-8 byte order mark EF BB BF.",
+     None, "﻿" + obj(ID_A), now_ms=T0, status=400, error="malformed", held_after=None)
+
+# escapes in values
+ESCAPED_ID_A = "".join(f"\\u{ord(c):04x}" if c in "abcdef" else c for c in ID_A)
+assert ESCAPED_ID_A != ID_A and json.loads(f'"{ESCAPED_ID_A}"') == ID_A
+case("escaped_value_held_decoded",
+     "identity_pubkey_hex written with each of its letters as a \\u escape: it decodes to 64 lowercase hex "
+     "characters, so it is accepted and held as the decoded string.",
+     None, '{"identity_pubkey_hex":"' + ESCAPED_ID_A + '"}', now_ms=T0, status=200, held_after=HELD_A)
+case("escaped_value_repeat_idempotent",
+     "The held identity key repeated in its escaped spelling: the decoded string equals the one held, so the "
+     "repeat is idempotent and registered_at_ms is the earlier time.",
+     HELD_A, '{"identity_pubkey_hex":"' + ESCAPED_ID_A + '"}', status=200)
+case("escaped_anchor_held_decoded",
+     "The anchor written with its first character as a \\u escape arrives later; it is held decoded.",
+     HELD_A, f'{{"identity_pubkey_hex":"{ID_A}","evidence_anchor_hex":"\\u{ord(AN_A[0]):04x}{AN_A[1:]}"}}',
+     status=200, held_after=HELD_AA)
+case("malformed_escaped_value_uppercase",
+     "A \\u0041 escape decodes to uppercase A, so the decoded value is not lowercase hexadecimal.",
+     None, f'{{"identity_pubkey_hex":"\\u0041{ID_A[1:]}"}}', now_ms=T0, status=400, error="malformed",
+     held_after=None)
+
+# no point check
+NOT_POINT = "f" * 64  # y = 2**255 - 1 with the sign bit cleared is not below p: no Ed25519 point encodes so
+NEUTRAL = "01" + "00" * 31  # the encoding of the neutral element, a small-order point
+case("identity_not_a_point_held",
+     "64 f characters: in its form, though no Ed25519 point is encoded so. The form is the whole check, so it is "
+     "held.", None, obj(NOT_POINT), now_ms=T0, status=200, held_after=held(NOT_POINT, None, T0))
+case("anchor_small_order_point_held",
+     "An anchor encoding the neutral element, a small-order point: in its form, so it is held.",
+     None, obj(ID_A, NEUTRAL), now_ms=T0, status=200, held_after=held(ID_A, NEUTRAL, T0))
+
+
+# --- output --------------------------------------------------------------------------------------------
+def build() -> dict:
+    return {
+        "contract": "device-key-registration/v1",
+        "description": {
+            "test_keys": ("Each key is the Ed25519 public key (RFC 8032) whose 32-byte seed is the SHA-256 of the "
+                          "ASCII label `ori device-key-registration/v1 <name> test key`, written as 64 lowercase "
+                          "hexadecimal characters. Test keys only."),
+            "cases": ("Each case: `held_before`, what ori-cloud holds for the device the credential was issued for "
+                      "(identity_pubkey_hex, evidence_anchor_hex or null, registered_at_ms), or null when it holds "
+                      "nothing; `request`, with `credential` one of valid, unknown, revoked, missing (no "
+                      "Authorization field) or duplicate (two Authorization fields, each carrying the device's "
+                      "valid credential), `credential_device_id` the device the credential was issued for (null "
+                      "when the credential is unknown or missing), `path_device_id` the path's {device_id} exactly "
+                      "as received, never percent-decoded, `content_type` the one Content-Type field's value "
+                      "(null when there is none) or, when the request carries more than one Content-Type field, "
+                      "`content_types` in its place, listing each field's value in order, and `body` the exact "
+                      "body text, or null with "
+                      "`body_hex` when the body is not UTF-8; `now_ms`, ori-cloud's clock; `expect`, the HTTP "
+                      "status and the response object; `held_after`, what ori-cloud holds after the request."),
+        },
+        "endpoint": {"method": METHOD, "path": PATH_TEMPLATE, "request_content_type": "application/json",
+                     "max_body_bytes": MAX_BODY},
+        "test_keys": [{"name": n, "label": label(n), "public_key_hex": KEYS[n]} for n in KEY_NAMES],
+        "cases": CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main(argv: list[str]) -> int:
+    data = render()
+    if argv[1:] == ["--check"]:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} ({len(CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
