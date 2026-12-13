@@ -12,8 +12,8 @@ Writes gateway-cloud-hop/vectors/gateway-cloud-hop-v1.json:
   of Order, for the receiver clock, held credentials and held nonces the case
   names: its check, HTTP status, reason and the exact response body;
 - responses: a response to a request of known body digest, with the gateway's
-  class, stored or not_stored, and the step of the classing order that decides
-  it;
+  class, stored or not_stored, and whether its Retry-After sets the next send's
+  delay;
 - rows: admitted tier_c_decision_log items, with the row the gateway sends or
   not_sent;
 - config: the gateway-config/v3 cloud_hop load rules 1 to 5, the removed
@@ -86,7 +86,13 @@ DEVICE_B = "site-a-edge-02"
 PRINTABLE_RE = re.compile(r"[\x20-\x7e]{1,128}")
 KEY_ID_RE = re.compile(r"hkdf-sha256:[0-9a-f]{32}")
 SENT_RE = re.compile(r"[1-9][0-9]*")
-DIGITS_RE = re.compile(r"0|[1-9][0-9]*")
+
+
+def sent_in_form(v: str) -> bool:
+    """X-Ori-Hop-Sent-At-Ms in its form: a decimal integer from 1 to 9007199254740991, no sign, no leading zero."""
+    return SENT_RE.fullmatch(v) is not None and 1 <= int(v) <= MAX_INT
+
+
 NONCE_RE = re.compile(r"[0-9a-f]{32}")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 AUTH_RE = re.compile(r"Ori-Hop-HMAC hmac-sha256:([0-9a-f]{64})")
@@ -358,7 +364,7 @@ def failing_checks(req: dict, ctx: dict) -> tuple[list[int], str | None]:
     h = {k: one.get(k, "") for k in (H_CT, *REQUIRED)}
     parts = req["request_line"].split(" ")
     target = parts[1] if len(parts) == 3 else None
-    sent_ok = SENT_RE.fullmatch(h[H_SENT]) is not None and 1 <= int(h[H_SENT]) <= MAX_INT
+    sent_ok = sent_in_form(h[H_SENT])
     # A request line not of three parts holds no method or target, so check 2 judges only the headers.
     line_ok = len(parts) != 3 or (parts[0] == METHOD and target in KIND_BY_PATH)
     forms = (line_ok
@@ -369,7 +375,8 @@ def failing_checks(req: dict, ctx: dict) -> tuple[list[int], str | None]:
     if not forms or h[H_DIGEST] != digest(body):
         fails.append(2)
     has = {k: k in one for k in REQUIRED}
-    sent = int(h[H_SENT]) if has[H_SENT] and DIGITS_RE.fullmatch(h[H_SENT]) else None
+    # A sent_at_ms exists only where the header is in its form: otherwise there is no HMAC input and no freshness.
+    sent = int(h[H_SENT]) if has[H_SENT] and sent_in_form(h[H_SENT]) else None
     held = [[c["client_id"], c["key_id"]] for c in ctx["held_credentials"]]
     if has[H_CLIENT] and has[H_KEY] and [h[H_CLIENT], h[H_KEY]] not in held:
         fails.append(3)
@@ -415,7 +422,7 @@ def build_request(tag: str, *, body: bytes = TIER_C, path: str = PATH_TIER_C, si
     data = None
     required_lower = {k.lower() for k in REQUIRED}
     single = not (set(drop) & set(REQUIRED)) and not any(n.lower() in required_lower for n, _ in extra)
-    if single and DIGITS_RE.fullmatch(tv[H_SENT]):
+    if single and sent_in_form(tv[H_SENT]):
         data = hmac_input(tv[H_CLIENT], tv[H_KEY], int(tv[H_SENT]), tv[H_NONCE], tv[H_DIGEST], sign_path or path)
     if over and H_AUTH in over:
         values[H_AUTH] = over[H_AUTH]
@@ -601,6 +608,11 @@ def requests_refused() -> None:
     rq("check2_sent_leading_zero", "X-Ori-Hop-Sent-At-Ms with a leading zero: no integer's own spelling, so "
        "neither the HMAC input nor freshness has a sent_at_ms, and Authorization is a fixed well-formed value.",
        build_request("check2_sent_leading_zero", over={H_SENT: "0" + str(NOW_MS - 2_000), H_AUTH: ZERO_AUTH}), 2)
+    rq("check2_sent_zero", "X-Ori-Hop-Sent-At-Ms 0, below 1: not in its form, so the request has no HMAC input "
+       "and no sent_at_ms for freshness, and Authorization is a fixed well-formed value.",
+       build_request("check2_sent_zero", sent=0), 2)
+    rq("check2_sent_over_max", "X-Ori-Hop-Sent-At-Ms 9007199254740992, one past the range: not in its form, so no "
+       "HMAC input and no freshness.", build_request("check2_sent_over_max", sent=MAX_INT + 1), 2)
     rq("check2_authorization_missing", "No Authorization header: no HMAC input exists, and neither check 4 nor "
        "check 5 judged on it.", build_request("check2_authorization_missing", drop=(H_AUTH,)), 2)
     rq("check2_nonce_twice", "X-Ori-Hop-Nonce twice, once in other case: names compared without regard to case "
@@ -758,43 +770,48 @@ def requests_refused() -> None:
 
 
 # --- responses ------------------------------------------------------------------------------------------------
-# The authenticated form's rows: (status, outcome) and the reasons each names. The rows whose reason is "" at 400
-# and 401 are the unauthenticated form's, and a three-member response is classed before any row is read.
-ROW_REASONS = {(200, "stored"): ("",), (400, "refused"): ("malformed", "not_canonical"),
-               (429, "retry_later"): ("",), (503, "retry_later"): ("",)}
 REQ_DIGEST = digest(TIER_C)
 OTHER_DIGEST = digest(tier_c_body(ROW_1))
+MAX_RESPONSE = 4096
+MAX_RETRY_AFTER_S = 3600
 RESPONSE_CASES: list[dict] = []
 
 
-def classify(body: str, status: int, request_digest: str) -> tuple[str, int, str]:
-    """Response: the class and the step of the classing order that decides it, with its name."""
-    if len(body.encode("utf-8")) > 4096:
-        return "not_stored", 1, "does_not_parse"
+def second_form(body: str) -> dict | None:
+    """The response at most 4096 bytes and one JSON object of the second form, by its members and their types,
+    with `v` the integer 1 (no fraction or exponent) and body_digest in its form; None otherwise."""
+    if len(body.encode("utf-8")) > MAX_RESPONSE:
+        return None
     try:
         obj = json.loads(body, object_pairs_hook=no_duplicates, parse_constant=no_constant)
     except (ValueError, DuplicateMember):
-        return "not_stored", 1, "does_not_parse"
-    if not isinstance(obj, dict):
-        return "not_stored", 1, "does_not_parse"
+        return None
+    if not isinstance(obj, dict) or set(obj) != {"v", "outcome", "reason", "body_digest"}:
+        return None
+    if type(obj["v"]) is not int or obj["v"] != 1 or not isinstance(obj["outcome"], str) \
+            or not isinstance(obj["reason"], str) or not isinstance(obj["body_digest"], str) \
+            or not DIGEST_RE.fullmatch(obj["body_digest"]):
+        return None
+    return obj
 
-    def typed(o: dict) -> bool:
-        # `v` is the integer 1, with no fraction or exponent: a float 1.0 or a string "1" is another type.
-        return (type(o.get("v")) is int and o["v"] == 1 and isinstance(o.get("outcome"), str)
-                and isinstance(o.get("reason"), str))
-    if set(obj) == {"v", "outcome", "reason"} and typed(obj):
-        return "not_stored", 2, "unauthenticated"
-    if set(obj) != {"v", "outcome", "reason", "body_digest"} or not typed(obj) \
-            or not isinstance(obj["body_digest"], str) or not DIGEST_RE.fullmatch(obj["body_digest"]):
-        return "not_stored", 1, "does_not_parse"
-    if obj["body_digest"] != request_digest:
-        return "not_stored", 3, "another_digest"
-    pair = (status, obj["outcome"])
-    if pair not in ROW_REASONS:
-        return "not_stored", 4, "unpaired"
-    if obj["reason"] not in ROW_REASONS[pair]:
-        return "not_stored", 5, "does_not_parse"
-    return ("stored" if pair == (200, "stored") else "not_stored"), 6, "row"
+
+def classify(body: str, status: int, request_digest: str) -> str:
+    """Response: stored only when every condition holds; not_stored otherwise."""
+    obj = second_form(body)
+    ok = (obj is not None and obj["body_digest"] == request_digest and status == 200
+          and obj["outcome"] == "stored" and obj["reason"] == "")
+    return "stored" if ok else "not_stored"
+
+
+def retry_after(body: str, status: int, headers: dict, request_digest: str) -> int | None:
+    """The delay a Retry-After header sets on the next send, capped at 3600 s; None when it sets none."""
+    values = [v for k, v in headers.items() if k.lower() == "retry-after"]
+    obj = second_form(body)
+    if (status not in (429, 503) or obj is None or obj["outcome"] != "retry_later" or obj["reason"] != ""
+            or obj["body_digest"] != request_digest or len(values) != 1
+            or not re.fullmatch(r"[0-9]+", values[0])):
+        return None
+    return min(int(values[0]), MAX_RETRY_AFTER_S)
 
 
 def resp_body(outcome: str, reason: str = "", bdigest: str | None = REQ_DIGEST, **extra: object) -> str:
@@ -804,13 +821,17 @@ def resp_body(outcome: str, reason: str = "", bdigest: str | None = REQ_DIGEST, 
     return canonical(obj).decode("utf-8")
 
 
-def rs(name: str, note: str, status: int, body: str, cls: str, step: int, *, row: str | None = None,
-       headers: dict | None = None) -> None:
-    got = classify(body, status, REQ_DIGEST)
-    assert got[:2] == (cls, step), (name, got, cls, step)
+def rs(name: str, note: str, status: int, body: str, cls: str, *, row: str | None = None,
+       headers: dict | None = None, delay_s: int | None = None) -> None:
+    hdrs = {"Content-Type": "application/json", **(headers or {})}
+    assert classify(body, status, REQ_DIGEST) == cls, name
+    got_delay = retry_after(body, status, hdrs, REQ_DIGEST)
+    assert got_delay == delay_s, (name, got_delay, delay_s)
     case: dict = {"name": name, "note": note, "request_digest": REQ_DIGEST, "response": {
-        "status": status, "headers": {"Content-Type": "application/json", **(headers or {})}, "body": body},
-        "class": cls, "step": step, "classed_as": got[2]}
+        "status": status, "headers": hdrs, "body": body}, "class": cls,
+        "retry_after_honoured": delay_s is not None}
+    if delay_s is not None:
+        case["delay_s"] = delay_s
     if row is not None:
         case["row"] = row
     RESPONSE_CASES.append(case)
@@ -818,116 +839,103 @@ def rs(name: str, note: str, status: int, body: str, cls: str, step: int, *, row
 
 def responses_corpus() -> None:
     # Each row of the table.
-    rs("row_200_stored", "ori-cloud holds the body's content durably.", 200, resp_body("stored"), "stored", 6,
-       row="200 stored")
-    rs("row_400_refused_unauthenticated", "A 400 from check 1 or 2: the unauthenticated form, exactly v, outcome "
-       "refused and an empty reason, with no body_digest.", 400, resp_body("refused", bdigest=None), "not_stored", 2,
-       row="400 refused \"\"")
+    rs("row_200_stored", "ori-cloud holds the body's content durably: every condition holds.", 200,
+       resp_body("stored"), "stored", row="200 stored")
+    rs("row_400_refused_unauthenticated", "A 400 from check 1 or 2: the unauthenticated form, with no body_digest.",
+       400, resp_body("refused", bdigest=None), "not_stored", row="400 refused \"\"")
     rs("row_400_refused_malformed", "An authenticated 400 from check 6, naming the request's digest.", 400,
-       resp_body("refused", "malformed"), "not_stored", 6, row="400 refused malformed")
-    rs("row_400_refused_not_canonical", "An authenticated 400 from check 6, not_canonical, naming the request's "
-       "digest.", 400, resp_body("refused", "not_canonical"), "not_stored", 6, row="400 refused not_canonical")
+       resp_body("refused", "malformed"), "not_stored", row="400 refused malformed")
+    rs("row_400_refused_not_canonical", "An authenticated 400 from check 6, not_canonical.", 400,
+       resp_body("refused", "not_canonical"), "not_stored", row="400 refused not_canonical")
     rs("row_401_refused", "Transport authentication failed at check 3, 4 or 5: the unauthenticated form.", 401,
-       resp_body("refused", bdigest=None), "not_stored", 2, row="401 refused \"\"")
-    rs("row_429_retry_later", "A rate limit, with Retry-After.", 429, resp_body("retry_later"), "not_stored", 6,
-       row="429 retry_later", headers={"Retry-After": "30"})
-    rs("row_503_retry_later", "The receiver cannot commit durably.", 503, resp_body("retry_later"), "not_stored", 6,
-       row="503 retry_later")
+       resp_body("refused", bdigest=None), "not_stored", row="401 refused \"\"")
+    rs("row_429_retry_later", "A rate limit, with Retry-After 30: the next send waits 30 s.", 429,
+       resp_body("retry_later"), "not_stored", row="429 retry_later", headers={"Retry-After": "30"}, delay_s=30)
+    rs("row_503_retry_later", "The receiver cannot commit durably, with no Retry-After: back-off alone.", 503,
+       resp_body("retry_later"), "not_stored", row="503 retry_later")
     rs("row_200_stored_parsed_not_bytes", "200 stored with whitespace and its members out of order: judged by its "
        "members and their types, not by its bytes.", 200,
-       '{"v": 1, "body_digest": "' + REQ_DIGEST + '", "reason": "", "outcome": "stored"}', "stored", 6,
+       '{"v": 1, "body_digest": "' + REQ_DIGEST + '", "reason": "", "outcome": "stored"}', "stored",
        row="200 stored")
-    # Another digest.
-    rs("another_digest_stored", "200 stored naming another body's digest.", 200,
-       resp_body("stored", bdigest=OTHER_DIGEST), "not_stored", 3)
-    rs("another_digest_400_malformed", "An authenticated 400 malformed naming another body's digest.", 400,
-       resp_body("refused", "malformed", OTHER_DIGEST), "not_stored", 3)
-    # Does not parse: form and types.
+    full = resp_body("stored")
+    full += " " * (MAX_RESPONSE - len(full.encode()))
+    rs("row_200_stored_4096_bytes", "200 stored padded with trailing spaces to exactly 4096 bytes: within the bound.",
+       200, full, "stored", row="200 stored")
+    # Each condition broken alone, on an otherwise stored response.
+    rs("not_stored_over_4096_bytes", "200 stored padded to 4097 bytes.", 200, full + " ", "not_stored")
+    rs("not_stored_truncated", "A 200 body cut short: not one JSON object.", 200, resp_body("stored")[:-1],
+       "not_stored")
+    rs("not_stored_empty", "A 200 with an empty body.", 200, "", "not_stored")
+    rs("not_stored_text", "A 200 with a body that is not JSON.", 200, "OK", "not_stored")
+    rs("not_stored_not_object", "A 200 whose body is a JSON array holding the stored response.", 200,
+       "[" + resp_body("stored") + "]", "not_stored")
+    rs("not_stored_trailing_data", "200 stored followed by `{}`: not one JSON object.", 200,
+       resp_body("stored") + "{}", "not_stored")
+    rs("not_stored_member_twice", "200 stored naming `reason` twice.", 200,
+       resp_body("stored")[:-1] + ',"reason":""}', "not_stored")
+    rs("not_stored_extra_member", "200 stored with a fifth member: not the second form's members.", 200,
+       resp_body("stored", held=True), "not_stored")
+    rs("not_stored_member_absent", "200 with body_digest, reason and v but no outcome.", 200,
+       canonical({"body_digest": REQ_DIGEST, "reason": "", "v": 1}).decode(), "not_stored")
+    rs("not_stored_first_form", "A 200 of exactly v, outcome stored and an empty reason: the first form, with no "
+       "body_digest, is never stored.", 200, resp_body("stored", bdigest=None), "not_stored")
     for name, note, o, r, v in (
-        ("does_not_parse_v_string", "200 stored with v the string \"1\".", '"stored"', '""', '"1"'),
-        ("does_not_parse_v_fraction", "200 stored with v written 1.0: not the integer 1 written with no fraction.",
+        ("not_stored_v_string", "200 stored with v the string \"1\".", '"stored"', '""', '"1"'),
+        ("not_stored_v_fraction", "200 stored with v written 1.0: not the integer 1 written with no fraction.",
          '"stored"', '""', "1.0"),
-        ("does_not_parse_reason_null", "200 stored with reason null, not a string.", '"stored"', "null", "1"),
-        ("does_not_parse_outcome_null", "200 with outcome null, not a string.", "null", '""', "1"),
+        ("not_stored_v_exponent", "200 stored with v written 1e0.", '"stored"', '""', "1e0"),
+        ("not_stored_v_2", "200 stored with v 2.", '"stored"', '""', "2"),
+        ("not_stored_reason_null", "200 stored with reason null, not a string.", '"stored"', "null", "1"),
+        ("not_stored_outcome_null", "200 with outcome null, not a string.", "null", '""', "1"),
     ):
-        rs(name, note, 200, f'{{"body_digest":"{REQ_DIGEST}","outcome":{o},"reason":{r},"v":{v}}}', "not_stored",
-           1)
-    rs("does_not_parse_unauthenticated_reason_null", "A 401 of three members whose reason is null, not a string.",
-       401, '{"outcome":"refused","reason":null,"v":1}', "not_stored", 1)
-    rs("does_not_parse_unauthenticated_v_fraction", "A 400 of three members with v written 1.0.", 400,
-       '{"outcome":"refused","reason":"","v":1.0}', "not_stored", 1)
-    over = resp_body("stored")
-    over += " " * (4097 - len(over.encode()))
-    rs("does_not_parse_over_4096_bytes", "200 stored naming the request's digest, padded with trailing spaces to "
-       "4097 bytes: a body over 4096 bytes does not parse.", 200, over, "not_stored", 1)
-    rs("row_200_stored_4096_bytes", "The same response padded to exactly 4096 bytes: within the bound.", 200,
-       over[:-1], "stored", 6, row="200 stored")
-    rs("does_not_parse_truncated", "A 200 body cut short.", 200, resp_body("stored")[:-1], "not_stored", 1)
-    rs("does_not_parse_empty", "A 200 with an empty body.", 200, "", "not_stored", 1)
-    rs("does_not_parse_text", "A 200 with a body that is not JSON.", 200, "OK", "not_stored", 1)
-    rs("does_not_parse_not_object", "A 200 whose body is a JSON array holding the response object.", 200,
-       "[" + resp_body("stored") + "]", "not_stored", 1)
-    rs("does_not_parse_extra_member", "200 stored with a fifth member: neither form's members.", 200,
-       resp_body("stored", held=True), "not_stored", 1)
-    rs("does_not_parse_outcome_absent", "200 with body_digest, reason and v but no outcome: neither form's "
-       "members.", 200, canonical({"body_digest": REQ_DIGEST, "reason": "", "v": 1}).decode(), "not_stored", 1)
-    rs("does_not_parse_digest_number", "200 stored whose body_digest is a number, not a string.", 200,
-       '{"body_digest":1,"outcome":"stored","reason":"","v":1}', "not_stored", 1)
-    # Does not parse: a reason its row does not name (step 5).
-    rs("reason_not_named_200_stored", "200 stored with reason malformed: the stored row names only an empty "
-       "reason.", 200, resp_body("stored", "malformed"), "not_stored", 5)
-    rs("reason_not_named_400_refused", "400 refused, naming the request's digest, with reason not_owned, which no "
-       "row names.", 400, resp_body("refused", "not_owned"), "not_stored", 5)
-    rs("reason_not_named_429", "429 retry_later with reason rate_limited: its row names only an empty reason.",
-       429, resp_body("retry_later", "rate_limited"), "not_stored", 5, headers={"Retry-After": "30"})
-    rs("reason_not_named_503", "503 retry_later with reason malformed.", 503, resp_body("retry_later", "malformed"),
-       "not_stored", 5)
-    # Unpaired.
-    rs("unpaired_200_refused", "200 with outcome refused: the table pairs 200 with no refused row.", 200,
-       resp_body("refused", "malformed"), "not_stored", 4)
-    rs("unpaired_200_retry_later", "200 with outcome retry_later.", 200, resp_body("retry_later"), "not_stored", 4)
-    rs("unpaired_201_stored", "201 with outcome stored: a status the table does not hold.", 201,
-       resp_body("stored"), "not_stored", 4)
-    rs("unpaired_400_stored", "400 with outcome stored, naming the request's digest.", 400, resp_body("stored"),
-       "not_stored", 4)
-    rs("unpaired_429_stored", "429 with outcome stored.", 429, resp_body("stored"), "not_stored", 4)
-    rs("unpaired_500_retry_later", "500 with outcome retry_later: a status the table does not hold.", 500,
-       resp_body("retry_later"), "not_stored", 4)
-    rs("unpaired_200_outcome_unknown", "200 with outcome duplicate, a string no row names: the table pairs 200 "
-       "with no row of that outcome.", 200, resp_body("duplicate"), "not_stored", 4)
-    rs("does_not_parse_v_2", "200 stored with v 2: v is the integer 1.", 200,
-       canonical({"body_digest": REQ_DIGEST, "outcome": "stored", "reason": "", "v": 2}).decode(), "not_stored", 1)
-    rs("does_not_parse_unauthenticated_v_2", "A 401 of three members with v 2: no form, so not unauthenticated "
-       "either.", 401, canonical({"outcome": "refused", "reason": "", "v": 2}).decode(), "not_stored", 1)
-    rs("does_not_parse_digest_upper", "200 stored naming the request's digest in upper-case hexadecimal: "
-       "body_digest's form is checked at step 1.", 200,
-       resp_body("stored", bdigest="sha256:" + REQ_DIGEST[7:].upper()), "not_stored", 1)
-    rs("does_not_parse_digest_short", "200 stored with a body_digest of 63 hexadecimal characters.", 200,
-       resp_body("stored", bdigest=REQ_DIGEST[:-1]), "not_stored", 1)
-    rs("reason_not_named_400_refused_empty", "An authenticated-form 400 refused with an empty reason, naming the "
-       "request's digest: the 400 row with an empty reason is the unauthenticated form's, and the authenticated "
-       "400 row names only malformed and not_canonical.", 400, resp_body("refused"), "not_stored", 5)
-    rs("unpaired_401_authenticated", "An authenticated-form 401 refused, naming the request's digest: the 401 row "
-       "is the unauthenticated form's, so no authenticated row pairs 401 with refused.", 401, resp_body("refused"),
-       "not_stored", 4)
-    # The order of the classes.
-    rs("order_does_not_parse_over_another_digest", "200 stored with v the string \"1\" and another body's digest: "
-       "the form is classed first.", 200,
-       '{"body_digest":"' + OTHER_DIGEST + '","outcome":"stored","reason":"","v":"1"}', "not_stored", 1)
-    rs("order_another_digest_over_unpaired", "200 refused naming another body's digest: another digest is "
-       "classed before unpaired.", 200, resp_body("refused", "malformed", OTHER_DIGEST), "not_stored", 3)
-    rs("order_unpaired_over_reason", "200 retry_later with reason rate_limited: unpaired is classed before the "
-       "reason.", 200, resp_body("retry_later", "rate_limited"), "not_stored", 4)
-    # Unauthenticated.
-    rs("unauthenticated_200_stored", "A 200 of exactly v, outcome stored and an empty reason: a form is told by its "
-       "members alone, so it is the unauthenticated form, whatever its status and values.", 200,
-       resp_body("stored", bdigest=None), "not_stored", 2)
-    rs("unauthenticated_400_reason_malformed", "A 400 of three members with reason malformed: the unauthenticated "
-       "form, whatever its values.", 400, resp_body("refused", "malformed", bdigest=None), "not_stored", 2)
-    rs("unauthenticated_429_retry_later", "A 429 retry_later of three members: the unauthenticated form, whatever "
-       "its status.", 429, resp_body("retry_later", bdigest=None), "not_stored", 2, headers={"Retry-After": "30"})
-    rs("unauthenticated_parsed_not_bytes", "A 401 in the unauthenticated form with whitespace and members out of "
-       "order: judged by its members.", 401, '{ "v": 1, "reason": "", "outcome": "refused" }', "not_stored", 2)
+        rs(name, note, 200, f'{{"body_digest":"{REQ_DIGEST}","outcome":{o},"reason":{r},"v":{v}}}', "not_stored")
+    rs("not_stored_digest_number", "200 stored whose body_digest is a number.", 200,
+       '{"body_digest":1,"outcome":"stored","reason":"","v":1}', "not_stored")
+    rs("not_stored_digest_upper", "200 stored naming the request's digest in upper-case hexadecimal: not in its "
+       "form.", 200, resp_body("stored", bdigest="sha256:" + REQ_DIGEST[7:].upper()), "not_stored")
+    rs("not_stored_digest_short", "200 stored with a body_digest of 63 hexadecimal characters.", 200,
+       resp_body("stored", bdigest=REQ_DIGEST[:-1]), "not_stored")
+    rs("not_stored_another_digest", "200 stored naming another body's digest.", 200,
+       resp_body("stored", bdigest=OTHER_DIGEST), "not_stored")
+    rs("not_stored_status_201", "201 with outcome stored.", 201, resp_body("stored"), "not_stored")
+    rs("not_stored_status_202", "202 with outcome stored.", 202, resp_body("stored"), "not_stored")
+    rs("not_stored_status_400", "400 with outcome stored, naming the request's digest.", 400, resp_body("stored"),
+       "not_stored")
+    rs("not_stored_status_429", "429 with outcome stored.", 429, resp_body("stored"), "not_stored")
+    rs("not_stored_outcome_retry_later", "200 with outcome retry_later.", 200, resp_body("retry_later"),
+       "not_stored")
+    rs("not_stored_outcome_refused", "200 with outcome refused and an empty reason.", 200, resp_body("refused"),
+       "not_stored")
+    rs("not_stored_outcome_unknown", "200 with outcome duplicate, a string no row names.", 200,
+       resp_body("duplicate"), "not_stored")
+    rs("not_stored_reason_not_empty", "200 stored with reason malformed.", 200, resp_body("stored", "malformed"),
+       "not_stored")
+    # Retry-After.
+    rs("retry_after_503", "503 retry_later, naming the request's digest, with Retry-After 120: the next send waits "
+       "120 s.", 503, resp_body("retry_later"), "not_stored", headers={"Retry-After": "120"}, delay_s=120)
+    rs("retry_after_capped", "429 retry_later with Retry-After 86400: the delay is at most 3600 s.", 429,
+       resp_body("retry_later"), "not_stored", headers={"Retry-After": "86400"}, delay_s=MAX_RETRY_AFTER_S)
+    rs("retry_after_3600", "429 retry_later with Retry-After 3600, the cap itself.", 429, resp_body("retry_later"),
+       "not_stored", headers={"Retry-After": "3600"}, delay_s=MAX_RETRY_AFTER_S)
+    rs("retry_after_zero", "429 retry_later with Retry-After 0: no wait beyond it.", 429, resp_body("retry_later"),
+       "not_stored", headers={"Retry-After": "0"}, delay_s=0)
+    rs("retry_after_unauthenticated_429", "A 429 of the first form, outcome retry_later with no body_digest, and "
+       "Retry-After 30: not the second form, so the header sets no delay.", 429,
+       resp_body("retry_later", bdigest=None), "not_stored", headers={"Retry-After": "30"})
+    rs("retry_after_another_digest", "429 retry_later naming another body's digest, with Retry-After 30: the header "
+       "sets no delay.", 429, resp_body("retry_later", bdigest=OTHER_DIGEST), "not_stored",
+       headers={"Retry-After": "30"})
+    rs("retry_after_on_200_stored", "200 stored carrying Retry-After 30: stored, and the header sets nothing.", 200,
+       resp_body("stored"), "stored", headers={"Retry-After": "30"})
+    rs("retry_after_not_numeric", "429 retry_later with Retry-After soon: not a number of seconds.", 429,
+       resp_body("retry_later"), "not_stored", headers={"Retry-After": "soon"})
+    rs("retry_after_http_date", "503 retry_later with Retry-After as an HTTP date: not a number of seconds.", 503,
+       resp_body("retry_later"), "not_stored", headers={"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"})
+    rs("retry_after_reason_not_empty", "429 retry_later with reason rate_limited and Retry-After 30: its reason is "
+       "not \"\", so the header sets no delay.", 429, resp_body("retry_later", "rate_limited"), "not_stored",
+       headers={"Retry-After": "30"})
+    rs("retry_after_outcome_refused", "429 refused, naming the request's digest, with Retry-After 30: its outcome "
+       "is not retry_later.", 429, resp_body("refused"), "not_stored", headers={"Retry-After": "30"})
 
 
 # --- rows -----------------------------------------------------------------------------------------------------
@@ -974,7 +982,11 @@ def reduce_row(it: dict, requested: str) -> dict | None:
             return None
     if it["device_id"] != requested:
         return None
-    return {m: as_written(it[m]) for m in ROW_MEMBERS}
+    row = {m: as_written(it[m]) for m in ROW_MEMBERS}
+    # An item over the body bound is not sent: a single reduced row whose page body would exceed 65536 bytes.
+    if len(canonical({"items": [row], "v": 1})) > MAX_BODY:
+        return None
+    return row
 
 
 def rw(name: str, note: str, it: dict, expected: dict | None, why: str | None = None,
@@ -1042,6 +1054,11 @@ def rows_corpus() -> None:
        item(operator_response_received_at_ms=-MAX_INT - 1), None, "integer_out_of_range")
     rw("not_sent_device_not_requested", "An item naming another device of gateway.device_ids than the one the "
        "export was requested for.", item(device_id=DEVICE_B), None, "device_not_requested")
+    base_len = len(canonical({"items": [row_obj(proposed_action="")], "v": 1}))
+    long_action = "a" * (MAX_BODY + 1 - base_len)
+    rw("not_sent_over_body_bound", f"An item whose proposed_action is {len(long_action)} characters: the page body "
+       "of its single reduced row would be 65537 bytes, over the body bound, so it is not sent.",
+       item(proposed_action=long_action), None, "over_body_bound")
     rw("not_sent_device_case_differs", "An item whose device_id differs from the requested device only in case: "
        "compared byte for byte, not the requested device.", item(device_id=DEVICE_A.upper()), None,
        "device_not_requested")
@@ -1276,13 +1293,12 @@ def config_corpus() -> None:
        "alert_delivery.secret_env's variable: it counts whether or not its section is enabled.",
        both(at(("alert_delivery", "enabled"), False), ch_set(secret_env="ORI_ALERT_DELIVERY_SECRET")),
        "secret_env_shared")
-    cf("accepted_shared_secret_env_not_string", "gateway.auth.shared_secret_env holds a number, and secret_env is "
-       "GATEWAY_SHARED_SECRET, that key's default: a key holding no string names nothing, and no default stands in "
-       "for it, so rule 5 does not refuse. Only the cloud_hop rules are judged here.",
-       both(at(("gateway", "auth", "shared_secret_env"), 123), ch_set(secret_env="GATEWAY_SHARED_SECRET")), None)
-    cf("accepted_evidence_secret_env_list", "evidence.secret_env holds a list whose one element is secret_env's "
-       "name: it holds no string, so it names nothing. Only the cloud_hop rules are judged here.",
-       both(at(("evidence", "secret_env"), ["ORI_CLOUD_HOP_SECRET"])), None)
+    cf("accepted_evidence_disabled_secret_env_number", "evidence disabled, so its keys are not validated, and "
+       "evidence.secret_env holds a number: a key holding no string names nothing, so rule 5 does not refuse.",
+       both(at(("evidence", "enabled"), False), at(("evidence", "secret_env"), 123)), None)
+    cf("accepted_evidence_disabled_secret_env_list", "evidence disabled, and evidence.secret_env holds a list whose "
+       "one element is secret_env's name: it holds no string, so it names nothing.",
+       both(at(("evidence", "enabled"), False), at(("evidence", "secret_env"), ["ORI_CLOUD_HOP_SECRET"])), None)
     # The removed reporting key.
     cf("weekly_report_cloud_removed", "reporting.weekly_report.delivery.cloud set, with cloud_hop otherwise valid: "
        "the removed key is refused at load.",
@@ -1326,18 +1342,19 @@ def build() -> dict:
                          "exact response body; a refusal names its reason, empty at checks 1 to 5. An accepted "
                          "request's response is the one a receiver that commits durably sends. A case that fails "
                          "more than one check declares `precedence`."),
-            "responses": ("A response to a request whose body digest is `request_digest`, with the gateway's class, "
-                          "stored or not_stored, the step of Response's classing order that decides it, its name "
-                          "(`does_not_parse` at steps 1 and 5, `unauthenticated`, `another_digest`, `unpaired`, or "
-                          "`row` at step 6), and the table row a case on one names. A form is told by its members "
-                          "alone, so any three-member response of the right types is unauthenticated."),
+            "responses": ("A response, with its status, headers and exact body, to a request whose body digest is "
+                          "`request_digest`, with the gateway's class: stored only when every condition of Response "
+                          "holds, not_stored otherwise; `retry_after_honoured`, true when its Retry-After sets the "
+                          "delay of the next send, with `delay_s`, that delay capped at 3600 s; and the table row a "
+                          "case on one names. Each case named not_stored_* breaks one condition of the stored rule alone."),
             "rows": ("tier_c_decision_log items as admitted under gateway-api/v2, each for the device the export "
                      "was requested for, with the row the gateway sends and its canonical bytes, or not_sent with "
-                     "the one way it fails: member_absent, member_type, null_not_allowed, integer_out_of_range or "
-                     "device_not_requested."),
+                     "the one way it fails: member_absent, member_type, null_not_allowed, integer_out_of_range, "
+                     "device_not_requested or over_body_bound."),
             "config": ("gateway-config/v3 documents, judged under the cloud_hop load rules 1 to 5 and the removed "
-                       "reporting.weekly_report.delivery.cloud key. A refused case names the rule; an accepted "
-                       "case says whether the hop is enabled and which kinds it sends."),
+                       "reporting.weekly_report.delivery.cloud key. `valid` is the verdict of those rules only, "
+                       "never of another section's. A refused case names the rule; an accepted case says whether "
+                       "the hop is enabled and which kinds it sends."),
         },
         "endpoint": {"method": METHOD, "paths": KIND_BY_PATH, "request_content_type": CONTENT_TYPE,
                      "max_request_line_bytes": MAX_REQUEST_LINE, "max_headers": MAX_HEADERS,
