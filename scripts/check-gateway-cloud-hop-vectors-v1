@@ -65,8 +65,23 @@ PATHS = {
     "/v1/gateway/weekly-reports": "weekly_report",
     "/v1/gateway/tier-c-decisions": "tier_c_decisions",
     "/v1/gateway/node-state": "node_state",
+    "/v1/gateway/site-binding": "site_binding",
+    "/v1/gateway/time-assertion": "time_assertion",
 }
+# The four kinds with a configuration switch; site_binding and time_assertion have none.
 KINDS = ["site_health", "weekly_report", "tier_c_decisions", "node_state"]
+REQUEST_KINDS = KINDS + ["site_binding", "time_assertion"]
+# site_binding and time_assertion: the body each section defines, and the 409 each is refused with after it.
+LAN_BODY = {"site_binding": ["gateway_id", "gateway_spki_sha256", "v"], "time_assertion": ["nonce", "v"]}
+LAN_409 = {"site_binding": "binding_conflict", "time_assertion": "not_bound"}
+GATEWAY_ID_MAX = 128
+NONCE_BYTES = 16
+B64_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+# The members a 200 answer of each adds, and the body bound of a site_binding answer.
+ANSWER_ADDS = {"site_binding": ["revocations", "revocations_complete"], "time_assertion": ["time_assertion_b64"]}
+MAX_SITE_BINDING_RESPONSE = 32768
+MAX_REVOCATIONS = 256
+CUSTOMER_ID_MAX_BYTES = 64
 METHOD = "POST"
 KEY_ID_PREFIX = "hkdf-sha256:"
 KEY_ID_SALT = b"ori.gateway_cloud_sync_key_id.v1"
@@ -140,6 +155,8 @@ AUTH_ROWS = [
     (200, "stored", ("",)),
     (400, "refused", ("malformed", "not_canonical")),
     (400, "refused", ("not_owned", "key_not_enrolled", "key_revoked", "signature_invalid", "key_retired")),
+    (409, "refused", ("binding_conflict",)),
+    (409, "refused", ("not_bound",)),
     (429, "retry_later", ("",)),
     (503, "retry_later", ("",)),
 ]
@@ -625,6 +642,102 @@ def reduce_row(item: dict, requested: str):
 
 
 # ---------------------------------------------------------------------------
+# site_binding and time_assertion bodies at check 6, and the bindings held.
+# ---------------------------------------------------------------------------
+
+def b64_fault(s: str, nbytes=None, canonical_only=False):
+    """None when s is padded RFC 4648 Base64 (of nbytes bytes, and canonical, when asked), else what breaks."""
+    if any(c not in B64_ALPHABET and c != "=" for c in s):
+        return "alphabet"
+    data = s.rstrip("=")
+    if len(s) % 4 or "=" in data or len(s) - len(data) > 2:
+        return "padding"
+    try:
+        raw = base64.b64decode(s, validate=True)
+    except ValueError:
+        return "padding"
+    if nbytes is not None and len(raw) != nbytes:
+        return "length"
+    if canonical_only and base64.b64encode(raw).decode("ascii") != s:
+        return "non-canonical"
+    return None
+
+
+def lan_body_faults(kind: str, o: dict) -> list[str]:
+    """Every way the object breaks the body its kind's section defines."""
+    faults = []
+    want = set(LAN_BODY[kind])
+    if want - set(o):
+        faults.append("member missing")
+    if set(o) - want:
+        faults.append("member extra")
+    if "v" in o:
+        if not isinstance(o["v"], Num):
+            faults.append("v type")
+        elif not is_one(o["v"]):
+            faults.append("v value")
+    if kind == "site_binding":
+        if "gateway_id" in o:
+            g = o["gateway_id"]
+            if not isinstance(g, str):
+                faults.append("gateway_id type")
+            elif not 1 <= len(g) <= GATEWAY_ID_MAX:
+                faults.append("gateway_id length")
+            elif any(not 0x20 <= ord(c) <= 0x7E for c in g):
+                faults.append("gateway_id character")
+        if "gateway_spki_sha256" in o:
+            d = o["gateway_spki_sha256"]
+            if not isinstance(d, str):
+                faults.append("gateway_spki_sha256 type")
+            elif not HEADER_FORMS[H_DIGEST](d):
+                faults.append("gateway_spki_sha256 form")
+    elif "nonce" in o:
+        n = o["nonce"]
+        if not isinstance(n, str):
+            faults.append("nonce type")
+        else:
+            f = b64_fault(n, NONCE_BYTES, canonical_only=True)
+            if f:
+                faults.append("nonce " + f)
+    return faults
+
+
+def judge_lan_body(kind: str, body: bytes):
+    """(reason or None, faults): malformed when not one object or the shape breaks, then not_canonical."""
+    try:
+        o = parse_one_object(body)
+    except NotOneObject:
+        return "malformed", ["not one object"]
+    faults = lan_body_faults(kind, o)
+    if faults:
+        return "malformed", faults
+    if canonical(o) != body:
+        return "not_canonical", ["not canonical"]
+    return None, []
+
+
+BINDING_KEYS = {"client_id", "site_id", "gateway_id", "gateway_spki_sha256"}
+
+
+def held_bindings(rcv: dict) -> list:
+    """The receiver's bindings: one for each hop client that holds one, no gateway_id held twice."""
+    if "bindings" not in rcv:
+        raise Failure("a site_binding or time_assertion case names no receiver bindings")
+    bs = rcv["bindings"]
+    for b in bs:
+        if set(b) != BINDING_KEYS:
+            raise Failure(f"binding members {sorted(b)}")
+        if lan_body_faults("site_binding", {"gateway_id": b["gateway_id"],
+                                            "gateway_spki_sha256": b["gateway_spki_sha256"], "v": Num("1")}):
+            raise Failure(f"binding of {b['client_id']!r} is not in the form of a site_binding body")
+    if len({b["client_id"] for b in bs}) != len(bs):
+        raise Failure("bindings: a client holds two bindings")
+    if len({b["gateway_id"] for b in bs}) != len(bs):
+        raise Failure("bindings: two clients hold one gateway_id")
+    return bs
+
+
+# ---------------------------------------------------------------------------
 # Requests: checks 1 to 6, each judged on its own.
 # ---------------------------------------------------------------------------
 
@@ -721,7 +834,7 @@ def judge_request(case: dict, secrets: dict) -> dict:
 
     # HMAC input: every required header present once, and an integer's own spelling.
     sent_s, nonce, auth = one(headers, H_SENT), one(headers, H_NONCE), one(headers, H_AUTH)
-    # `path` is the request target, "one of the four paths of *Kinds*": with
+    # `path` is the request target, "one of the paths of *Kinds*": with
     # any other target there is no HMAC input for check 4 to judge.
     # *Vectors*: no HMAC input without exactly one of each required header, with
     # an X-Ori-Hop-Sent-At-Ms not in its form, or with a target none of the paths.
@@ -751,6 +864,7 @@ def judge_request(case: dict, secrets: dict) -> dict:
             fails[5] = ", ".join(f5)
 
     # 6. The body.
+    lan_faults: list[str] = []
     kind = PATHS.get(target)
     if kind is None:
         na.add(6)
@@ -762,6 +876,17 @@ def judge_request(case: dict, secrets: dict) -> dict:
         r, _d = judge_node_state(body, client, rcv.get("node_state_enrolments", []))
         if r:
             fails[6] = r
+    elif kind in LAN_BODY:
+        bs = held_bindings(rcv)
+        r, lan_faults = judge_lan_body(kind, body)
+        if r:
+            fails[6] = r
+        elif kind == "site_binding":
+            gid = parse_one_object(body)["gateway_id"]
+            if any(b["gateway_id"] == gid and b["client_id"] != client for b in bs):
+                fails[6] = LAN_409[kind]
+        elif not any(b["client_id"] == client for b in bs):
+            fails[6] = LAN_409[kind]
     else:
         try:
             parse_one_object(body)
@@ -769,27 +894,30 @@ def judge_request(case: dict, secrets: dict) -> dict:
             fails[6] = "malformed"
     return {"fails": fails, "na": na, "hmac_input": hin, "expected_auth": expected_auth,
             "kind": kind, "body": body, "digest": dg, "target": target, "key_id": key_id,
-            "client": client, "auth": auth, "sent": sent_s}
+            "client": client, "auth": auth, "sent": sent_s, "lan_faults": lan_faults}
 
 
 def expected_verdict(j: dict):
     fails = j["fails"]
     first = min(fails) if fails else None
     if first is None:
-        return {"outcome": "accepted", "check": None, "status": 200, "authenticated": True,
-                "body": {"body_digest": j["digest"], "outcome": "stored", "reason": "", "v": 1}}
+        # An accepted site_binding or time_assertion is answered with what its section adds: the case gives no body.
+        body = None if j["kind"] in LAN_BODY else {"body_digest": j["digest"], "outcome": "stored", "reason": "",
+                                                   "v": 1}
+        return {"outcome": "accepted", "check": None, "status": 200, "authenticated": True, "body": body}
     if first <= 5:
         return {"outcome": "refused", "check": first, "status": UNAUTH_STATUS[first], "authenticated": False,
                 "reason": "", "body": {"outcome": "refused", "reason": "", "v": 1}}
-    return {"outcome": "refused", "check": 6, "status": 400, "authenticated": True, "reason": fails[6],
+    return {"outcome": "refused", "check": 6, "status": 409 if fails[6] in LAN_409.values() else 400,
+            "authenticated": True, "reason": fails[6],
             "body": {"body_digest": j["digest"], "outcome": "refused", "reason": fails[6], "v": 1}}
 
 
 REQ_CASE_KEYS = {"name", "note", "receiver", "request", "verdict"}
 REQ_CASE_OPT = {"hmac_input_hex"}
 REQ_KEYS = {"request_line", "headers", "body_length", "body_sha256"}
-VERDICT_KEYS = {"outcome", "check", "status", "authenticated", "response_body"}
-VERDICT_OPT = {"reason", "precedence"}
+VERDICT_KEYS = {"outcome", "check", "status", "authenticated"}
+VERDICT_OPT = {"reason", "precedence", "response_body"}
 
 
 def check_request(case: dict, secrets: dict) -> list[str]:
@@ -821,7 +949,7 @@ def check_request(case: dict, secrets: dict) -> list[str]:
             errs.append(f"{p}: hmac_input_hex (sha256 "
                         f"{hashlib.sha256(case['hmac_input_hex'].encode()).hexdigest()[:12]}) given, but no HMAC input exists (a required header absent "
                         "or repeated, the sent-at header not an integer's own spelling, or a request target "
-                        "that is none of the four paths of *Kinds*)")
+                        "that is none of the paths of *Kinds*)")
     else:
         if case.get("hmac_input_hex") != j["hmac_input"].hex():
             got = case.get("hmac_input_hex")
@@ -849,12 +977,19 @@ def check_request(case: dict, secrets: dict) -> list[str]:
             errs.append(f"{p}: an accepted verdict names a reason")
     elif v.get("reason") != ev["reason"]:
         errs.append(f"{p}: verdict reason {v.get('reason')!r}, the text gives {ev['reason']!r}")
-    try:
-        rb = parse_one_object(v["response_body"].encode("utf-8"))
-        if not is_one(rb.get("v")) or dict(rb, v=1) != ev["body"]:
-            errs.append(f"{p}: response_body {v['response_body']}, the text gives members {ev['body']}")
-    except NotOneObject as e:
-        errs.append(f"{p}: response_body is not one JSON object: {e}")
+    if ev["body"] is None:
+        if "response_body" in v:
+            errs.append(f"{p}: an accepted {j['kind']} names a response_body; its answer carries what its section "
+                        "adds")
+    elif "response_body" not in v:
+        errs.append(f"{p}: no response_body")
+    else:
+        try:
+            rb = parse_one_object(v["response_body"].encode("utf-8"))
+            if not is_one(rb.get("v")) or dict(rb, v=1) != ev["body"]:
+                errs.append(f"{p}: response_body {v['response_body']}, the text gives members {ev['body']}")
+        except NotOneObject as e:
+            errs.append(f"{p}: response_body is not one JSON object: {e}")
     # Alone, or precedence.
     failing = set(j["fails"])
     prec = v.get("precedence")
@@ -901,12 +1036,80 @@ def response_form(body: bytes):
     return None, None
 
 
-def classify_response(status: int, body: bytes, request_digest: str) -> str:
-    """The one `stored` rule; everything else is not_stored."""
-    form, o = response_form(body)
-    if form == "second" and o["body_digest"] == request_digest and status == 200 \
-            and o["outcome"] == "stored" and o["reason"] == "":
-        return "stored"
+def response_bound(kind: str) -> int:
+    return MAX_SITE_BINDING_RESPONSE if kind == "site_binding" else MAX_RESPONSE_BODY
+
+
+def stored_name(kind: str) -> str:
+    """The class, and the outcome, a kind's answer is named when the stored rule holds."""
+    return "answered" if kind == "time_assertion" else "stored"
+
+
+def _integer_token(v) -> bool:
+    """An integer: a JSON number written with no fraction or exponent."""
+    return isinstance(v, Num) and re.fullmatch(r"-?(0|[1-9][0-9]*)", v.token) is not None
+
+
+def added_faults(kind: str, o: dict) -> list[str]:
+    """Every way a member its kind adds, where present, breaks the form its section gives."""
+    faults = []
+    if kind == "site_binding":
+        if "revocations" in o:
+            revs = o["revocations"]
+            if not isinstance(revs, list):
+                return ["revocations not an array"]
+            if len(revs) > MAX_REVOCATIONS:
+                faults.append("revocations over 256")
+            ids = []
+            for e in revs:
+                if not isinstance(e, dict) or set(e) != {"customer_id", "issued_before_ms"}:
+                    faults.append("revocation members")
+                    continue
+                cid, ms = e["customer_id"], e["issued_before_ms"]
+                if not isinstance(cid, str):
+                    faults.append("customer_id not a string")
+                else:
+                    if not 1 <= len(cid.encode("utf-8")) <= CUSTOMER_ID_MAX_BYTES:
+                        faults.append("customer_id length")
+                    ids.append(cid)
+                if not _integer_token(ms):
+                    faults.append("issued_before_ms not an integer")
+                elif not 1 <= ms.value <= MAX_SAFE:
+                    faults.append("issued_before_ms range")
+            for a, b in zip(ids, ids[1:]):
+                if a == b:  # str comparison is by code point
+                    faults.append("customer_id twice")
+                elif a > b:
+                    faults.append("revocations not sorted")
+        if "revocations_complete" in o and not isinstance(o["revocations_complete"], bool):
+            faults.append("revocations_complete not a boolean")
+    if kind == "time_assertion" and "time_assertion_b64" in o:
+        t = o["time_assertion_b64"]
+        if not isinstance(t, str):
+            faults.append("time_assertion_b64 not a string")
+        elif t == "":
+            faults.append("time_assertion_b64 empty")
+        elif b64_fault(t, canonical_only=True):
+            faults.append("time_assertion_b64 " + b64_fault(t, canonical_only=True))
+    return faults
+
+
+def classify_response(status: int, body: bytes, request_digest: str, kind: str) -> str:
+    """The one `stored` rule, for the kind's bound, members and outcome; everything else is not_stored."""
+    if len(body) > response_bound(kind):
+        return "not_stored"
+    try:
+        o = parse_one_object(body)
+    except NotOneObject:
+        return "not_stored"
+    if set(o) != {"v", "outcome", "reason", "body_digest"} | set(ANSWER_ADDS.get(kind, [])):
+        return "not_stored"
+    if not (is_one(o["v"]) and isinstance(o["outcome"], str) and isinstance(o["reason"], str)
+            and isinstance(o["body_digest"], str) and HEADER_FORMS[H_DIGEST](o["body_digest"])):
+        return "not_stored"
+    if o["body_digest"] == request_digest and status == 200 and o["outcome"] == stored_name(kind) \
+            and o["reason"] == "" and not added_faults(kind, o):
+        return stored_name(kind)
     return "not_stored"
 
 
@@ -922,19 +1125,22 @@ def retry_after(status: int, headers: dict, body: bytes, request_digest: str):
     return min(int(vals[0]), RETRY_AFTER_CAP_S)
 
 
-STORED_CONDITIONS = ["size", "form", "v", "digest_form", "digest_request", "status", "outcome", "reason"]
+STORED_CONDITIONS = ["size", "form", "v", "digest_form", "digest_request", "status", "outcome", "reason",
+                     "revocations", "revocations_complete", "time_assertion_b64"]
 
 
-def stored_conditions_broken(status: int, body: bytes, request_digest: str) -> set[str]:
-    """The conditions of the `stored` rule a response breaks, each judged on its own where it can be."""
+def stored_conditions_broken(status: int, body: bytes, request_digest: str, kind: str) -> set[str]:
+    """The conditions of the `stored` rule a response breaks, each judged on its own where it can be. A member its
+    kind adds is its own condition, judged where present; its absence breaks the form."""
     broken = set()
-    if len(body) > MAX_RESPONSE_BODY:
+    if len(body) > response_bound(kind):
         broken.add("size")
     try:
         o = parse_one_object(body)
     except NotOneObject:
         return broken | {"form"}
-    if set(o) != {"v", "outcome", "reason", "body_digest"} or not isinstance(o.get("outcome"), str) \
+    members = {"v", "outcome", "reason", "body_digest"} | set(ANSWER_ADDS.get(kind, []))
+    if set(o) != members or not isinstance(o.get("outcome"), str) \
             or not isinstance(o.get("reason"), str) or not isinstance(o.get("body_digest"), str):
         broken.add("form")
     if not is_one(o.get("v")):
@@ -947,10 +1153,13 @@ def stored_conditions_broken(status: int, body: bytes, request_digest: str) -> s
             broken.add("digest_request")
     if status != 200:
         broken.add("status")
-    if isinstance(o.get("outcome"), str) and o["outcome"] != "stored":
+    if isinstance(o.get("outcome"), str) and o["outcome"] != stored_name(kind):
         broken.add("outcome")
     if isinstance(o.get("reason"), str) and o["reason"] != "":
         broken.add("reason")
+    for f in added_faults(kind, o):
+        broken.add(next(m for m in ("revocations_complete", "time_assertion_b64", "revocations")
+                        if f.startswith(m) or m == "revocations"))
     return broken
 
 
@@ -982,7 +1191,7 @@ def table_row(status: int, body: bytes, request_digest: str):
     return None
 
 
-RESP_KEYS = {"name", "note", "request_digest", "response", "class"}
+RESP_KEYS = {"name", "note", "kind", "request_digest", "response", "class"}
 RESP_OPT = {"row", "retry_after_honoured", "delay_s"}
 
 
@@ -995,7 +1204,9 @@ def check_response(case: dict) -> list[str]:
         return [f"{p}: response members {sorted(r)}"]
     body = r["body"].encode("utf-8")
     errs = []
-    cl = classify_response(r["status"], body, case["request_digest"])
+    if case["kind"] not in REQUEST_KINDS:
+        return [f"{p}: kind {case['kind']!r} is none of *Kinds*"]
+    cl = classify_response(r["status"], body, case["request_digest"], case["kind"])
     if case["class"] != cl:
         errs.append(f"{p}: class {case['class']!r}, the text gives {cl!r}")
     row = table_row(r["status"], body, case["request_digest"])
@@ -1153,21 +1364,214 @@ def check_key_id(case: dict) -> list[str]:
 # Coverage: what *Vectors* promises.
 # ---------------------------------------------------------------------------
 
-def cross_path(case, secrets) -> bool:
+def cross_path(case, secrets):
+    """The other path of *Kinds* the request was signed for, or None."""
     j = judge_request(case, secrets)
     if j["hmac_input"] is None or j["key_id"] not in secrets or j["auth"] is None:
-        return False
+        return None
     hdr = case["request"]["headers"]
     for path in PATHS:
         if path == j["target"]:
             continue
         hin = hmac_input(j["client"], j["key_id"], int(j["sent"]), one(hdr, H_NONCE), j["digest"], path)
         if AUTH_PREFIX + hmac.new(secrets[j["key_id"]].encode(), hin, hashlib.sha256).hexdigest() == j["auth"]:
-            return True
-    return False
+            return path
+    return None
 
 
 BROKEN_CASE = (KeyError, TypeError, ValueError, AttributeError, IndexError, Failure, NotOneObject)
+
+
+def lan_requests_coverage(reqs, want, alone) -> None:
+    """*Vectors* for site_binding and time_assertion requests at check 6."""
+    six = [(c, j) for c, j in reqs if j["kind"] in LAN_BODY and alone(j, 6)]
+
+    def one_fault(k, pred):
+        return any(j["kind"] == k and j["fails"][6] == "malformed" and len(j["lan_faults"]) == 1
+                   and pred(j["lan_faults"][0], j) for _, j in six)
+
+    def gateway_id_len(j):
+        return len(parse_one_object(j["body"])["gateway_id"])
+
+    for k in LAN_BODY:
+        for fault, nm in (("not one object", "not one JSON object"), ("member missing", "a member missing"),
+                          ("member extra", "an extra member"), ("v value", "v not 1")):
+            want.append((f"requests: a {k} body with {nm}, malformed", one_fault(k, lambda f, j, x=fault: f == x)))
+        want.append((f"requests: a {k} body with a member of another type, malformed",
+                     one_fault(k, lambda f, j: f.endswith(" type"))))
+        want.append((f"requests: a {k} body holding its shape, not canonical",
+                     any(j["kind"] == k and j["fails"][6] == "not_canonical" for _, j in six)))
+    want.append(("requests: a site_binding gateway_id of 0 characters, malformed",
+                 one_fault("site_binding", lambda f, j: f == "gateway_id length" and gateway_id_len(j) == 0)))
+    want.append(("requests: a site_binding gateway_id of 129 characters, malformed",
+                 one_fault("site_binding", lambda f, j: f == "gateway_id length" and gateway_id_len(j) == 129)))
+    want.append(("requests: a site_binding gateway_id holding a character outside U+0020 to U+007E, malformed",
+                 one_fault("site_binding", lambda f, j: f == "gateway_id character")))
+    want.append(("requests: a site_binding gateway_spki_sha256 not in its form, malformed",
+                 one_fault("site_binding", lambda f, j: f == "gateway_spki_sha256 form")))
+    for fault in ("alphabet", "padding", "length", "non-canonical"):
+        want.append((f"requests: a time_assertion nonce whose Base64 breaks by {fault}, malformed",
+                     one_fault("time_assertion", lambda f, j, x=fault: f == "nonce " + x)))
+
+    def bound(c, client):
+        return next((b for b in c["receiver"]["bindings"] if b["client_id"] == client), None)
+
+    def holder(c, j):
+        gid = parse_one_object(j["body"])["gateway_id"]
+        return next(b for b in c["receiver"]["bindings"] if b["gateway_id"] == gid)
+
+    conflicts = [(c, j) for c, j in six if j["fails"][6] == "binding_conflict"]
+    want.append(("requests: a site_binding refused binding_conflict by a client holding no binding",
+                 any(bound(c, j["client"]) is None for c, j in conflicts)))
+    want.append(("requests: a site_binding refused binding_conflict, its holder at another site",
+                 any(bound(c, j["client"]) and holder(c, j)["site_id"] != bound(c, j["client"])["site_id"]
+                     for c, j in conflicts)))
+    want.append(("requests: a site_binding refused binding_conflict, its holder at the same site",
+                 any(bound(c, j["client"]) and holder(c, j)["site_id"] == bound(c, j["client"])["site_id"]
+                     for c, j in conflicts)))
+    acc = [(c, j) for c, j in reqs if j["kind"] in LAN_BODY and not j["fails"]]
+    want.append(("requests: a site_binding accepted while other clients hold bindings",
+                 any(j["kind"] == "site_binding" and any(b["client_id"] != j["client"]
+                                                         for b in c["receiver"]["bindings"]) for c, j in acc)))
+    want.append(("requests: a site_binding accepted, replacing another gateway_id the client held",
+                 any(j["kind"] == "site_binding" and bound(c, j["client"])
+                     and bound(c, j["client"])["gateway_id"] != parse_one_object(j["body"])["gateway_id"]
+                     for c, j in acc)))
+    want.append(("requests: a site_binding accepted for the gateway_id the client itself holds",
+                 any(j["kind"] == "site_binding" and bound(c, j["client"])
+                     and bound(c, j["client"])["gateway_id"] == parse_one_object(j["body"])["gateway_id"]
+                     for c, j in acc)))
+    want.append(("requests: a site_binding accepted whose gateway_id starts or ends with U+0020",
+                 any(j["kind"] == "site_binding" and " " in (parse_one_object(j["body"])["gateway_id"][0],
+                                                             parse_one_object(j["body"])["gateway_id"][-1])
+                     for c, j in acc)))
+    want.append(("requests: a time_assertion accepted from a client holding a binding",
+                 any(j["kind"] == "time_assertion" and bound(c, j["client"]) for c, j in acc)))
+    nb = [(c, j) for c, j in six if j["fails"][6] == "not_bound"]
+    want.append(("requests: a time_assertion refused not_bound, no binding held at all",
+                 any(not c["receiver"]["bindings"] for c, j in nb)))
+    want.append(("requests: a time_assertion refused not_bound while other clients hold bindings",
+                 any(c["receiver"]["bindings"] for c, j in nb)))
+    want.append(("requests: a time_assertion body malformed from a client holding no binding: malformed first",
+                 any(j["kind"] == "time_assertion" and j["fails"][6] == "malformed" and bound(c, j["client"]) is None
+                     for c, j in six)))
+    want.append(("requests: a site_binding not canonical naming another client's gateway_id: not_canonical first",
+                 any(j["kind"] == "site_binding" and j["fails"][6] == "not_canonical"
+                     and any(b["gateway_id"] == parse_one_object(j["body"])["gateway_id"]
+                             and b["client_id"] != j["client"] for b in c["receiver"]["bindings"])
+                     for c, j in six)))
+
+
+def lan_responses_coverage(cases, want) -> None:
+    """*Vectors* for site_binding and time_assertion answers, and the kind-dependent body bound."""
+    rs = []
+    for c in cases:
+        st, body, dg, kind = c["response"]["status"], c["response"]["body"].encode(), c["request_digest"], c["kind"]
+        try:
+            o = parse_one_object(body)
+        except NotOneObject:
+            o = None
+        rs.append((kind, len(body), classify_response(st, body, dg, kind),
+                   stored_conditions_broken(st, body, dg, kind), o, added_faults(kind, o) if o is not None else []))
+
+    def has(pred):
+        return any(pred(*r) for r in rs)
+
+    def revs(o):
+        return o["revocations"] if isinstance(o, dict) and isinstance(o.get("revocations"), list) else []
+
+    def ids(o):
+        return [e["customer_id"] for e in revs(o) if isinstance(e, dict) and isinstance(e.get("customer_id"), str)]
+
+    def mss(o):
+        return [e["issued_before_ms"].value for e in revs(o)
+                if isinstance(e, dict) and isinstance(e.get("issued_before_ms"), Num)]
+
+    SB, TA, BASE = "site_binding", "time_assertion", {"v", "outcome", "reason", "body_digest"}
+    want.append(("responses: a site_binding answer with revocations and revocations_complete, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and revs(o))))
+    want.append(("responses: a site_binding answer with revocations_complete false, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and o["revocations_complete"] is False)))
+    want.append(("responses: a site_binding answer sorted by code point where UTF-16 would sort otherwise, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and sorted(
+                     ids(o), key=lambda x: x.encode("utf-16-be")) != ids(o))))
+    want.append(("responses: a site_binding answer with issued_before_ms 1 and 9007199254740991, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and {1, MAX_SAFE} <= set(mss(o)))))
+    want.append(("responses: a site_binding answer with a customer_id of 64 bytes, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored"
+                     and any(len(x.encode()) == CUSTOMER_ID_MAX_BYTES for x in ids(o)))))
+    want.append(("responses: a site_binding answer of 256 revocations, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and len(revs(o)) == MAX_REVOCATIONS)))
+    want.append(("responses: a site_binding answer of 32768 bytes, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and n == MAX_SITE_BINDING_RESPONSE)))
+    want.append(("responses: a site_binding answer of 32769 bytes, not stored for its size alone",
+                 has(lambda k, n, cl, b, o, f: k == SB and n == MAX_SITE_BINDING_RESPONSE + 1 and b == {"size"})))
+    want.append(("responses: a site_binding answer over 4096 bytes, stored",
+                 has(lambda k, n, cl, b, o, f: k == SB and cl == "stored" and n > MAX_RESPONSE_BODY)))
+    want.append(("responses: an answer of 4097 bytes for another kind, not stored for its size alone",
+                 has(lambda k, n, cl, b, o, f: k != SB and n == MAX_RESPONSE_BODY + 1 and b == {"size"})))
+    for member in ANSWER_ADDS[SB]:
+        want.append((f"responses: a site_binding answer without {member}, not stored",
+                     has(lambda k, n, cl, b, o, f, m=member: k == SB and b == {"form"} and isinstance(o, dict)
+                         and set(o) == BASE | set(ANSWER_ADDS[SB]) - {m})))
+    for k_ in (SB, TA):
+        want.append((f"responses: a {k_} answer with a member beyond those its kind adds, not stored",
+                     has(lambda k, n, cl, b, o, f, x=k_: k == x and b == {"form"} and isinstance(o, dict)
+                         and set(o) > BASE | set(ANSWER_ADDS[x]))))
+    for fault, nm, extra in (
+        ("revocations not sorted", "revocations not sorted by code point", None),
+        ("customer_id twice", "a customer_id twice", None),
+        ("customer_id length", "a customer_id of 0 bytes", lambda o: any(x == "" for x in ids(o))),
+        ("customer_id length", "a customer_id of 65 bytes", lambda o: any(len(x.encode()) == 65 for x in ids(o))),
+        ("customer_id length", "a customer_id of more than 64 bytes in fewer than 64 characters",
+         lambda o: any(len(x) < 64 < len(x.encode()) for x in ids(o))),
+        ("issued_before_ms range", "an issued_before_ms of 0", lambda o: 0 in mss(o)),
+        ("issued_before_ms range", "an issued_before_ms over 9007199254740991",
+         lambda o: any(x > MAX_SAFE for x in mss(o))),
+        ("issued_before_ms not an integer", "an issued_before_ms that is not an integer", None),
+        ("issued_before_ms not an integer", "an issued_before_ms whole and in range by value, written with a "
+         "fraction or exponent",
+         lambda o: any(isinstance(e.get("issued_before_ms"), Num) and whole(e["issued_before_ms"])
+                       and 1 <= e["issued_before_ms"].value <= MAX_SAFE and not _integer_token(e["issued_before_ms"])
+                       for e in revs(o) if isinstance(e, dict))),
+        ("revocations over 256", "257 revocations", lambda o: len(revs(o)) == MAX_REVOCATIONS + 1),
+        ("revocation members", "a revocation not of exactly customer_id and issued_before_ms", None),
+        ("revocations_complete not a boolean", "revocations_complete not a boolean", None),
+    ):
+        want.append((f"responses: a site_binding answer with {nm}, not stored for it alone",
+                     has(lambda k, n, cl, b, o, f, x=fault, e=extra: k == SB and len(b) == 1 and f == [x]
+                         and (e is None or e(o)))))
+    want.append(("responses: a time_assertion answer with time_assertion_b64, answered",
+                 has(lambda k, n, cl, b, o, f: k == TA and cl == "answered")))
+
+    def not_a_document(o):
+        try:
+            parse_one_object(base64.b64decode(o["time_assertion_b64"]))
+        except NotOneObject:
+            return True
+        return False
+
+    want.append(("responses: a time_assertion answer whose bytes are no document, still answered by the hop",
+                 has(lambda k, n, cl, b, o, f: k == TA and cl == "answered" and not_a_document(o))))
+    want.append(("responses: a time_assertion answer with outcome stored, not stored",
+                 has(lambda k, n, cl, b, o, f: k == TA and b == {"outcome"} and o["outcome"] == "stored")))
+    want.append(("responses: an answered outcome for another kind, not stored",
+                 has(lambda k, n, cl, b, o, f: k != TA and b == {"outcome"} and o["outcome"] == "answered")))
+    want.append(("responses: a time_assertion answer without time_assertion_b64, not stored",
+                 has(lambda k, n, cl, b, o, f: k == TA and b == {"form"} and isinstance(o, dict) and set(o) == BASE)))
+    want.append(("responses: a time_assertion_b64 not padded, not stored for it alone",
+                 has(lambda k, n, cl, b, o, f: k == TA and len(b) == 1 and f == ["time_assertion_b64 padding"])))
+    want.append(("responses: a time_assertion_b64 that is empty, not stored for it alone",
+                 has(lambda k, n, cl, b, o, f: k == TA and len(b) == 1 and f == ["time_assertion_b64 empty"])))
+    want.append(("responses: a time_assertion_b64 with padding bits set, not stored for it alone",
+                 has(lambda k, n, cl, b, o, f: k == TA and len(b) == 1 and f == ["time_assertion_b64 non-canonical"])))
+    for k_ in ANSWER_ADDS:
+        want.append((f"responses: a retry_later to {k_} in the plain form, its Retry-After honoured",
+                     any(c["kind"] == k_ and retry_after(c["response"]["status"], c["response"].get("headers"),
+                                                         c["response"]["body"].encode(), c["request_digest"])
+                         is not None for c in cases)))
+    want.append(("responses: a time_assertion_b64 outside the Base64 alphabet, not stored for it alone",
+                 has(lambda k, n, cl, b, o, f: k == TA and len(b) == 1 and f == ["time_assertion_b64 alphabet"])))
 
 
 def coverage(corpus: dict) -> list[str]:
@@ -1184,13 +1588,17 @@ def coverage(corpus: dict) -> list[str]:
     def alone(j, n):
         return set(j["fails"]) == {n}
 
-    for k in KINDS:
+    for k in REQUEST_KINDS:
         want.append((f"requests: an accepted {k}", any(not j["fails"] and j["kind"] == k for _, j in reqs)))
     for n in range(1, 7):
         want.append((f"requests: refused at check {n} for it alone",
                      any(alone(j, n) and "precedence" not in c["verdict"] for c, j in reqs)))
     want.append(("requests: a request signed for one path sent to another",
                  any(alone(j, 4) and cross_path(c, secrets) for c, j in reqs)))
+    for k in LAN_BODY:
+        want.append((f"requests: a {k} body signed for its path and sent to another, refused at check 4 alone",
+                     any(alone(j, 4) and PATHS.get(cross_path(c, secrets)) == k
+                         and judge_lan_body(k, j["body"])[0] is None for c, j in reqs)))
     want.append(("requests: a reused nonce",
                  any(alone(j, 5) and j["fails"][5] == "nonce reused" for _, j in reqs)))
     want.append(("requests: a body digest that does not match",
@@ -1222,6 +1630,7 @@ def coverage(corpus: dict) -> list[str]:
                  any(alone(j, 4) and cross_path(c, secrets) and j["target"] != "/v1/gateway/node-state"
                      and judge_node_state(j["body"], j["client"], c["receiver"].get("node_state_enrolments", []))
                      == (None, "projected") for c, j in reqs)))
+    lan_requests_coverage(reqs, want, alone)
     hdrs = lambda c: c["request"]["headers"]
     want.append(("requests: a request line not of three parts, refused at check 1 alone",
                  any(alone(j, 1) and j["fails"][1] == "request line parts" for _, j in reqs)))
@@ -1250,14 +1659,16 @@ def coverage(corpus: dict) -> list[str]:
         try:
             st, body, dg = c["response"]["status"], c["response"]["body"].encode(), c["request_digest"]
             hdrs_r = c["response"].get("headers") or {}
-            resp.append((c, classify_response(st, body, dg), response_way(st, body, dg), table_row(st, body, dg),
-                         retry_after(st, hdrs_r, body, dg), any(k.lower() == "retry-after" for k in hdrs_r)))
+            resp.append((c, classify_response(st, body, dg, c["kind"]), response_way(st, body, dg),
+                         table_row(st, body, dg), retry_after(st, hdrs_r, body, dg),
+                         any(k.lower() == "retry-after" for k in hdrs_r)))
         except BROKEN_CASE:  # a broken case is reported by its own check
             continue
     rows = {r[3] for r in resp if r[3]}
     broken_alone = set()
     for c, *_ in resp:
-        b = stored_conditions_broken(c["response"]["status"], c["response"]["body"].encode(), c["request_digest"])
+        b = stored_conditions_broken(c["response"]["status"], c["response"]["body"].encode(), c["request_digest"],
+                                     c["kind"])
         if len(b) == 1:
             broken_alone |= b
     for cond in STORED_CONDITIONS:
@@ -1265,6 +1676,7 @@ def coverage(corpus: dict) -> list[str]:
     want.append((f"responses: a body over {MAX_RESPONSE_BODY} bytes, not stored",
                  any(len(c["response"]["body"].encode()) > MAX_RESPONSE_BODY and cl == "not_stored"
                      for c, cl, *_ in resp)))
+    lan_responses_coverage([c for c, *_ in resp], want)
     for st, oc, reasons in AUTH_ROWS:
         for rs in reasons:
             lab = f"{st} {oc}" + (f" {rs}" if rs else "")
@@ -1407,6 +1819,60 @@ PINS: list[tuple[str, str, list[str]]] = [
      ["/v1/gateway/tier-c-decisions"]),
     ("hop", "| `node_state` | `/v1/gateway/node-state` | One runtime's node-state record |",
      ["/v1/gateway/node-state"]),
+    ("hop", "| `site_binding` | `/v1/gateway/site-binding` | The gateway's LAN binding |",
+     ["/v1/gateway/site-binding"]),
+    ("hop", "| `time_assertion` | `/v1/gateway/time-assertion` | One time-assertion nonce |",
+     ["/v1/gateway/time-assertion"]),
+    # Site binding and Time assertion: the bodies, the binding a receiver holds, and the answers.
+    ("hop", ("Sent only while gateway-config/v3.md `lan_app` is enabled. The body is one JSON object with exactly: "
+            "| Member | Type | Value | | --- | --- | --- | | `v` | integer | `1`, written with no fraction or "
+            "exponent | "
+            "| `gateway_id` | string | "
+            "`lan_app.gateway_id`: 1 to 128 characters, each from U+0020 to U+007E | | `gateway_spki_sha256` | string "
+            "| `sha256:` and 64 lowercase hexadecimal characters: the SHA-256 of the DER SubjectPublicKeyInfo of "
+            "`lan_app.certificate_file` |"),
+     ["one JSON object with exactly", "| `v` | integer | `1`, written with no fraction or exponent |",
+      "| `gateway_id` | string |", "1 to 128 characters",
+      "from U+0020", "to U+007E", "| `gateway_spki_sha256` | string |", "`sha256:` and 64 lowercase"]),
+    ("hop", ("ori-cloud holds one binding for each hop client: the client's `gateway_id` and `gateway_spki_sha256`, at "
+            "the site the client's credential is registered to. A request from a client sets its binding, replacing "
+            "the one it held. It is refused `binding_conflict` when another client, at any site, holds that "
+            "`gateway_id`."),
+     ["one binding for each hop client", "at the site the client's credential is registered to",
+      "replacing the one it held", "refused `binding_conflict`", "another client, at any site",
+      "holds that `gateway_id`"]),
+    ("hop", ("`revocations`, an array of at most 256 objects with exactly `customer_id`, a string of 1 to 64 bytes, "
+            "and `issued_before_ms`, an integer from 1 to 9007199254740991 written with no fraction or exponent, "
+            "sorted by `customer_id` by code point with no `customer_id` twice; and `revocations_complete`, a "
+            "boolean."),
+     ["an array", "at most 256", "with exactly `customer_id`", "a string of 1 to 64 bytes", "an integer from 1",
+      "9007199254740991", "written with no fraction or exponent", "by code point", "no `customer_id` twice",
+      "a boolean"]),
+    ("hop", ("The body is one JSON object with exactly `v`, the integer `1` written with no fraction or exponent, "
+            "and `nonce`, the canonical padded RFC 4648 Base64 of 16 fresh random bytes the gateway made for this "
+            "request, never sent before."),
+     ["exactly `v`, the integer `1`", "written with no fraction or exponent", "canonical padded RFC 4648 Base64",
+      "16 fresh random bytes"]),
+    ("hop", ("ori-cloud answers with `time_assertion_b64`: the canonical padded RFC 4648 Base64, nonempty, of the "
+            "exact bytes of one lan-app-api/v1.md `time-assertion/v1` document"),
+     ["`time_assertion_b64`", "the canonical padded RFC 4648 Base64", "nonempty"]),
+    ("hop", "A client that holds no binding is refused `not_bound`.", ["holds no binding", "`not_bound`"]),
+    ("hop", ("The gateway sends the binding after it starts and then once every 60 s, on a schedule of its own, "
+             "the same body each time until `lan_app` changes."),
+     ["after it starts", "once every 60 s", "on a schedule of its own"]),
+    ("hop", ("When the site's current set does not fit, by count, by an identifier's length or by the answer's "
+             "32768 bytes, ori-cloud answers `revocations_complete` `false`, with any subset that keeps the answer "
+             "within those bounds; it never answers `true` with a partial set."),
+     ["by the answer's 32768 bytes", "`false`", "within those bounds", "never answers `true` with a partial set"]),
+    ("hop", ("The gateway verifies the document under `lan_app.time_assertion_key` and lan-app-api/v1.md *Trusted "
+            "time and pairing admission*: this hop's answer authenticates nothing about it."),
+     ["The gateway verifies the document", "authenticates nothing about it"]),
+    ("hop", ("- `site_binding` and `time_assertion`: the body its section defines. A body that is not one JSON "
+            "object, or breaks that shape, is 400 `malformed`; one that holds that shape but is not its canonical "
+            "bytes under gateway-mqtt-canonical-json/v1 is 400 `not_canonical`. Then `site_binding` is 409 "
+            "`binding_conflict`, and `time_assertion` 409 `not_bound`, under its section."),
+     ["the body its section defines", "is 400 `malformed`", "is 400 `not_canonical`", "Then `site_binding`",
+      "409 `binding_conflict`", "409 `not_bound`"]),
     ("hop", ("- `node_state`: one record, judged by checks 1 to 8 of node-state/v1.md *Verifying*. A record refused at "
             "one of checks 1 to 7 is 400 with that check's reason; one that passes them is `stored`, whether it is "
             "`projected` or `unchanged`."),
@@ -1481,7 +1947,7 @@ PINS: list[tuple[str, str, list[str]]] = [
             '"key_id": "<X-Ori-Hop-Key-Id>", "method": "POST", "nonce": "<X-Ori-Hop-Nonce>", '
             '"path": "<the request target>", "sent_at_ms": 0 }'),
      ['"body_digest"', '"client_id"', '"key_id"', '"method": "POST"', '"nonce"', '"path"', '"sent_at_ms": 0']),
-    ("hop", ("`sent_at_ms` is the integer the header carries, and `path` is the request target, one of the four "
+    ("hop", ("`sent_at_ms` is the integer the header carries, and `path` is the request target, one of the "
             "paths of *Kinds*. The signature is HMAC-SHA256 whose key is the selected secret's UTF-8 bytes, the same "
             "bytes HKDF takes as `ikm`."),
      ["the integer the header carries", "the request target", "HMAC-SHA256", "UTF-8 bytes"]),
@@ -1504,7 +1970,7 @@ PINS: list[tuple[str, str, list[str]]] = [
       "header at most 1024", "its name, `: ` and its value", "at most 65536", "exactly one `Content-Length`",
       "one or more ASCII digits", "equal to the body's length", "Otherwise 400"]),
     ("hop", ("2. **Header forms.** The method is `POST`, compared byte for byte as HTTP compares methods, and the "
-            "request target is exactly one of the four paths of *Kinds*, with no query. Each required header "
+            "request target is exactly one of the paths of *Kinds*, with no query. Each required header "
             "present exactly once, header names compared without regard to case as HTTP compares them and values "
             "byte for byte, and each in its form; exactly one `Content-Type` header, the media type "
             "`application/json`, compared without regard to case and with no parameters; and the body's SHA-256 "
@@ -1558,19 +2024,37 @@ PINS: list[tuple[str, str, list[str]]] = [
             "and `reason` are strings a row of the table names, that `outcome` and `reason`. It logs no other string "
             "from a response, never the body and never a secret."),
      ["a row of the table names", "no other string", "never the body", "never a secret"]),
-    ("hop", ("A gateway classes a response as `stored` only when all of these hold: its body is at most 4096 bytes "
-            "and is one JSON object of the second form, by its members and their types; `v` is the integer `1`; "
-            "`body_digest` is in its form and is the request's; its HTTP status is 200; `outcome` is `stored`; and "
-            "`reason` is `\"\"`. Every other response, and a response that never arrives, is `not_stored`."),
-     ["only when all of these hold", "at most 4096 bytes", "of the second form", "their types",
-      "`v` is the integer `1`", "is in its form and is the request's", "HTTP status is 200",
-      "`outcome` is `stored`", "`reason` is `\"\"`", "Every other response"]),
-    ("hop", ("A response that meets every condition of the `stored` rule except that its HTTP status is 429 or 503 "
-            "and its `outcome` is `retry_later`, and that carries exactly one `Retry-After` whose value is one or "
+    ("hop", ("A gateway classes a response as `stored` only when all of these hold: its body is at most 4096 bytes, "
+            "or 32768 for `site_binding`, and is one JSON object of the second form, by its members and their "
+            "types, with the members its kind adds and no others; `v` is the integer `1`; `body_digest` is in its "
+            "form and is the request's; its HTTP status is 200; `outcome` is `stored`, or `answered` for "
+            "`time_assertion`; `reason` is `\"\"`; and each member its kind adds is in the form its section gives. "
+            "Every other response, and a response that never arrives, is `not_stored`. For `time_assertion` the "
+            "class is named `answered` where it would be `stored`;"),
+     ["only when all of these hold", "at most 4096 bytes", "or 32768 for `site_binding`", "of the second form",
+      "their types", "with the members its kind adds and no others", "`v` is the integer `1`",
+      "is in its form and is the request's", "HTTP status is 200", "`outcome` is `stored`",
+      "or `answered` for `time_assertion`", "`reason` is `\"\"`", "each member its kind adds is in the form",
+      "Every other response", "the class is named `answered`"]),
+    ("hop", ("**Two kinds answer with more.** A 200 answer to `site_binding` also has exactly `revocations` and "
+            "`revocations_complete`, under *Site binding*. A 200 answer to `time_assertion` has `outcome` `answered` "
+            "in place of `stored`, and also exactly `time_assertion_b64`, under *Time assertion*. Every other answer "
+            "to either kind is of the forms above."),
+     ["A 200 answer to `site_binding`", "exactly `revocations` and `revocations_complete`",
+      "`outcome` `answered` in place of `stored`", "exactly `time_assertion_b64`",
+      "Every other answer to either kind is of the forms above"]),
+    ("hop", ("| 409 | `refused` | `binding_conflict` | Authenticated, at check 6, `site_binding` only: another client "
+            "holds the `gateway_id`. |"), ["409", "`binding_conflict`", "check 6", "`site_binding` only"]),
+    ("hop", ("| 409 | `refused` | `not_bound` | Authenticated, at check 6, `time_assertion` only: the client holds no "
+            "binding. |"), ["409", "`not_bound`", "check 6", "`time_assertion` only"]),
+    ("hop", ("A response that meets every condition of the `stored` rule, judged as for a kind that adds no "
+            "members, except that its HTTP status is 429 or 503 and its `outcome` is `retry_later`, and that "
+            "carries exactly one `Retry-After` whose value is one or "
             "more ASCII digits, delays that send by that many seconds or 3600 s, whichever is less."),
-     ["every condition of the `stored` rule", "429 or 503", "`retry_later`", "exactly one `Retry-After`",
+     ["every condition of the `stored` rule", "judged as for a kind that adds no members", "429 or 503",
+      "`retry_later`", "exactly one `Retry-After`",
       "one or more ASCII digits", "3600 s", "whichever is less"]),
-    ("hop", "reads a response body of at most 4096 bytes", ["4096"]),
+    ("hop", "reads a response body of at most 4096 bytes, or 32768 for `site_binding`,", ["4096", "32768"]),
     # Rows.
     ("hop", "| `device_id` | string |", ["string"]),
     ("hop", "| `proposal_id` | string |", ["string"]),
@@ -1819,7 +2303,7 @@ def text_mutants(texts: dict[str, str]):
 
 VERDICT_ALTS = [("accepted", None, None)] + [("refused", n, "") for n in range(1, 6)] + \
     [("refused", 6, r) for r in ("malformed", "not_canonical", "not_owned", "key_not_enrolled", "key_revoked",
-                                 "signature_invalid", "key_retired")]
+                                 "signature_invalid", "key_retired", "binding_conflict", "not_bound")]
 
 
 def _verdict_for(alt, digest):
@@ -1831,7 +2315,8 @@ def _verdict_for(alt, digest):
     if chk <= 5:
         return {"outcome": "refused", "check": chk, "status": UNAUTH_STATUS[chk], "authenticated": False,
                 "reason": "", "response_body": '{"outcome":"refused","reason":"","v":1}'}
-    return {"outcome": "refused", "check": 6, "status": 400, "authenticated": True, "reason": reason,
+    return {"outcome": "refused", "check": 6, "status": 409 if reason in LAN_409.values() else 400,
+            "authenticated": True, "reason": reason,
             "response_body": json.dumps({"body_digest": digest, "outcome": "refused", "reason": reason, "v": 1},
                                         separators=(",", ":"), sort_keys=True)}
 
@@ -1856,7 +2341,7 @@ def case_mutants(corpus: dict):
                 nv["precedence"] = v["precedence"]
             m["verdict"] = nv
             yield f"requests/{c['name']}: verdict flipped to {alt}", "requests", i, m
-        for st in (200, 400, 401, 429, 503):
+        for st in (200, 400, 401, 409, 429, 503):
             if st != v["status"]:
                 m = copy.deepcopy(c)
                 m["verdict"]["status"] = st
@@ -1864,20 +2349,27 @@ def case_mutants(corpus: dict):
         m = copy.deepcopy(c)
         m["verdict"]["authenticated"] = not v["authenticated"]
         yield f"requests/{c['name']}: authenticated flipped", "requests", i, m
-        rb = json.loads(v["response_body"])
+        if "response_body" not in v:
+            m = copy.deepcopy(c)
+            m["verdict"]["response_body"] = json.dumps({"body_digest": dg, "outcome": "stored", "reason": "", "v": 1})
+            yield f"requests/{c['name']}: response_body added", "requests", i, m
+            rb = {}
+        else:
+            rb = json.loads(v["response_body"])
         for key in rb:
             m = copy.deepcopy(c)
             rb2 = dict(rb)
             rb2[key] = 2 if key == "v" else ("sha256:" + "0" * 64 if key == "body_digest" else rb2[key] + "x")
             m["verdict"]["response_body"] = json.dumps(rb2)
             yield f"requests/{c['name']}: response_body {key} altered", "requests", i, m
-        m = copy.deepcopy(c)
-        if "body_digest" in rb:
-            del rb["body_digest"]
-        else:
-            rb["body_digest"] = dg
-        m["verdict"]["response_body"] = json.dumps(rb)
-        yield f"requests/{c['name']}: response_body form swapped", "requests", i, m
+        if rb:
+            m = copy.deepcopy(c)
+            if "body_digest" in rb:
+                del rb["body_digest"]
+            else:
+                rb["body_digest"] = dg
+            m["verdict"]["response_body"] = json.dumps(rb)
+            yield f"requests/{c['name']}: response_body form swapped", "requests", i, m
         m = copy.deepcopy(c)
         if "hmac_input_hex" in c:
             m["hmac_input_hex"] = c["hmac_input_hex"][:-2] + ("00" if c["hmac_input_hex"][-2:] != "00" else "01")
@@ -1899,9 +2391,19 @@ def case_mutants(corpus: dict):
             m["verdict"]["precedence"] = {"wins": v["check"], "also_fails": [v["check"] % 6 + 1]}
             yield f"requests/{c['name']}: precedence added", "requests", i, m
     for i, c in enumerate(corpus["responses"]):
-        m = copy.deepcopy(c)
-        m["class"] = "stored" if c["class"] == "not_stored" else "not_stored"
-        yield f"responses/{c['name']}: class flipped", "responses", i, m
+        for cl in ("stored", "answered", "not_stored"):
+            if cl != c["class"]:
+                m = copy.deepcopy(c)
+                m["class"] = cl
+                yield f"responses/{c['name']}: class flipped to {cl}", "responses", i, m
+        # The class depends on the kind: each other kind under which the text classes the response otherwise.
+        r = c["response"]
+        for kind in REQUEST_KINDS:
+            if kind != c["kind"] and classify_response(r["status"], r["body"].encode(), c["request_digest"], kind) \
+                    != classify_response(r["status"], r["body"].encode(), c["request_digest"], c["kind"]):
+                m = copy.deepcopy(c)
+                m["kind"] = kind
+                yield f"responses/{c['name']}: kind changed to {kind}", "responses", i, m
         m = copy.deepcopy(c)
         if "retry_after_honoured" in c:
             m["retry_after_honoured"] = not c["retry_after_honoured"]
