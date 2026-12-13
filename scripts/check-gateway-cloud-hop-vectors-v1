@@ -1,0 +1,1813 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the gateway-cloud-hop/v1 corpus against the contract texts.
+
+Shares no code with scripts/generate-gateway-cloud-hop-vectors-v1, and was
+written without reading it, from gateway-cloud-hop/v1.md, the `cloud_hop`
+section and the `weekly_report_cloud_removed` rule of gateway-config/v3.md (with
+the defaults of the secret keys its rule 5 names), and
+gateway-mqtt-canonical-json/v1.md. Every expected value is recomputed here.
+
+Held to:
+
+- the text: every constant and rule this checker's model hard-codes is pinned
+  to the sentence that states it, so a text edit the model does not follow
+  fails here until the model and the pin are changed together;
+- key_ids: each secret re-derived from its label, each key_id with this
+  script's own HKDF-SHA256 (RFC 5869, self-tested);
+- requests: checks 1 to 6 of *Order*, each judged on its own, so a case must
+  fail its declared check and no other, or exactly the checks its precedence
+  declares; the HTTP status, the reason, whether the response is
+  authenticated, the response body's members, the HMAC input and the
+  Authorization header;
+- responses: the gateway's class and the classing step that decides it;
+- rows: the reduced row and its canonical bytes, or not_sent and its cause;
+- config: the load verdict, or the effective enabled flag and kinds;
+- coverage: every case *Vectors* promises.
+
+    python3 scripts/check-gateway-cloud-hop-vectors-v1
+    python3 scripts/check-gateway-cloud-hop-vectors-v1 --mutations
+
+`--mutations` flips each case's expected outcome to every other outcome it
+could take, removes the cases that carry each coverage promise, and alters
+each pinned sentence in an in-memory copy of the text; every mutant must be
+refused. The real files are never written.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import hmac
+import json
+import pathlib
+import re
+import sys
+from decimal import Decimal, InvalidOperation
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+HOP_TEXT = ROOT / "gateway-cloud-hop" / "v1.md"
+CFG_TEXT = ROOT / "gateway-config" / "v3.md"
+API_TEXT = ROOT / "gateway-api" / "v2.md"
+CORPUS = ROOT / "gateway-cloud-hop" / "vectors" / "gateway-cloud-hop-v1.json"
+
+# ---------------------------------------------------------------------------
+# The model. Every value here is pinned to the text in PINS below.
+# ---------------------------------------------------------------------------
+
+PATHS = {
+    "/v1/gateway/site-health": "site_health",
+    "/v1/gateway/weekly-reports": "weekly_report",
+    "/v1/gateway/tier-c-decisions": "tier_c_decisions",
+}
+KINDS = ["site_health", "weekly_report", "tier_c_decisions"]
+METHOD = "POST"
+KEY_ID_PREFIX = "hkdf-sha256:"
+KEY_ID_SALT = b"ori.gateway_cloud_sync_key_id.v1"
+KEY_ID_INFO = b"gateway_cloud_sync"
+KEY_ID_LEN = 16
+HMAC_DOMAIN = b"ori.gateway_cloud_sync_request.v1\x00"
+AUTH_PREFIX = "Ori-Hop-HMAC hmac-sha256:"
+MAX_REQUEST_LINE = 1024
+MAX_HEADERS = 32
+MAX_HEADER_BYTES = 1024
+MAX_BODY = 65536
+SKEW_MS = 300000
+MAX_SAFE = 9007199254740991
+WINDOW_MS = 604800000
+MAX_RESPONSE_BODY = 4096
+LABEL = "ori gateway-cloud-hop/v1 {} test secret"
+
+H_CLIENT = "X-Ori-Hop-Client"
+H_KEY = "X-Ori-Hop-Key-Id"
+H_SENT = "X-Ori-Hop-Sent-At-Ms"
+H_NONCE = "X-Ori-Hop-Nonce"
+H_DIGEST = "X-Ori-Hop-Body-Digest"
+H_AUTH = "Authorization"
+REQUIRED = [H_CLIENT, H_KEY, H_SENT, H_NONCE, H_DIGEST, H_AUTH]
+
+LOWER_HEX = "0123456789abcdef"
+
+
+def _client_form(v: str) -> bool:
+    return 1 <= len(v) <= 128 and all(0x20 <= ord(c) <= 0x7E for c in v) and v[0] != " " and v[-1] != " "
+
+
+def _hex_form(v: str, n: int) -> bool:
+    return len(v) == n and all(c in LOWER_HEX for c in v)
+
+
+def _sent_form(v: str) -> bool:
+    if not re.fullmatch(r"[1-9][0-9]*", v):
+        return False
+    return 1 <= int(v) <= MAX_SAFE
+
+
+HEADER_FORMS = {
+    H_CLIENT: _client_form,
+    H_KEY: lambda v: v.startswith(KEY_ID_PREFIX) and _hex_form(v[len(KEY_ID_PREFIX):], 2 * KEY_ID_LEN),
+    H_SENT: _sent_form,
+    H_NONCE: lambda v: _hex_form(v, 32),
+    H_DIGEST: lambda v: v.startswith("sha256:") and _hex_form(v[7:], 64),
+    H_AUTH: lambda v: v.startswith(AUTH_PREFIX) and _hex_form(v[len(AUTH_PREFIX):], 64),
+}
+
+# Tier C row members, in the text's table order.
+MEMBERS = [
+    ("device_id", "string"),
+    ("proposal_id", "string"),
+    ("created_at", "integer"),
+    ("proposed_action", "string"),
+    ("operator_decision", "string"),
+    ("operator_response_channel", "string"),
+    ("operator_response_received_at_ms", "integer_or_null"),
+    ("approval_timeout_seconds", "integer"),
+    ("safe_default_action", "string"),
+    ("safe_default_used", "boolean"),
+    ("action_taken", "string"),
+    ("action_executed", "boolean"),
+]
+MEMBER_NAMES = [m for m, _ in MEMBERS]
+
+# The response table. Authenticated rows: (status, outcome, reasons).
+AUTH_ROWS = [
+    (200, "stored", ("",)),
+    (400, "refused", ("malformed", "not_canonical")),
+    (429, "retry_later", ("",)),
+    (503, "retry_later", ("",)),
+]
+# Unauthenticated rows: (status, outcome, reason).
+UNAUTH_ROWS = [(400, "refused", ""), (401, "refused", ""), (503, "refused", "")]
+UNAUTH_STATUS = {1: 400, 2: 400, 3: 401, 4: 401, 5: 401}
+
+LOAD_RULES = ["type_mismatch", "cloud_hop_incomplete", "env_name_malformed",
+              "no_kind_enabled", "secret_env_shared"]
+CLOUD_REMOVED = "weekly_report_cloud_removed"
+BOOL_KEYS = ["enabled", "site_health", "weekly_report", "tier_c_decisions"]
+NAME_KEYS = ["endpoint_env", "client_id_env", "secret_env"]
+# Rule 5's other names: (path, default or None for "no default").
+RULE5_OTHERS = [
+    (("gateway", "auth", "shared_secret_env"), "GATEWAY_SHARED_SECRET"),
+    (("gateway", "auth", "previous_shared_secret_env"), ""),
+    (("gateway", "custody", "secret_env"), None),
+    (("evidence", "secret_env"), None),
+    (("alert_delivery", "secret_env"), None),
+]
+# Unicode White_Space property (PropList.txt), not Python's str.isspace.
+WHITE_SPACE = set(
+    [chr(c) for c in range(0x09, 0x0E)] + [" ", "\u0085", " ", " "]
+    + [chr(c) for c in range(0x2000, 0x200B)]
+    + [" ", " ", " ", " ", "　"]
+)
+
+
+class Failure(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------------
+# Crypto: own HKDF over the standard library's HMAC.
+# ---------------------------------------------------------------------------
+
+def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, t, i = b"", b"", 1
+    while len(out) < length:
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        out += t
+        i += 1
+    return out[:length]
+
+
+def derive_key_id(secret: str) -> str:
+    return KEY_ID_PREFIX + hkdf_sha256(secret.encode("utf-8"), KEY_ID_SALT, KEY_ID_INFO, KEY_ID_LEN).hex()
+
+
+def self_test() -> None:
+    okm = hkdf_sha256(bytes.fromhex("0b" * 22), bytes.fromhex("000102030405060708090a0b0c"),
+                      bytes.fromhex("f0f1f2f3f4f5f6f7f8f9"), 42)
+    if okm.hex() != ("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf"
+                     "34007208d5b887185865"):
+        raise Failure("crypto: own HKDF fails RFC 5869 test case 1")
+    if canonical({"b": [1, " <&>\x7f", None], "a": "\"\\\n\x01", "\U0001F525": 1, "�": 2}) != \
+            json.dumps({"b": [1, " <&>\x7f", None], "a": "\"\\\n\x01", "\U0001F525": 1, "�": 2},
+                       sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"):
+        raise Failure("canonical: own serialiser disagrees with gateway-mqtt-canonical-json/v1's Python equivalent")
+
+
+# ---------------------------------------------------------------------------
+# JSON: "one JSON object", and canonical bytes.
+# ---------------------------------------------------------------------------
+
+class Num:
+    """A JSON number written with a fraction or an exponent; keeps its token."""
+
+    __slots__ = ("token", "value")
+
+    def __init__(self, token: str):
+        self.token = token
+        self.value = Decimal(token)
+
+    def __eq__(self, other):
+        return isinstance(other, Num) and other.token == self.token
+
+    def __hash__(self):
+        return hash(self.token)
+
+    def __repr__(self):
+        return f"Num({self.token})"
+
+
+class NotOneObject(Exception):
+    pass
+
+
+def _no_dup(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise NotOneObject(f"member {k!r} named twice")
+        d[k] = v
+    return d
+
+
+def _no_constant(name):
+    raise NotOneObject(f"{name} is not JSON")
+
+
+def _lone_surrogate(v) -> bool:
+    if isinstance(v, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF for c in v)
+    if isinstance(v, list):
+        return any(_lone_surrogate(x) for x in v)
+    if isinstance(v, dict):
+        return any(_lone_surrogate(k) or _lone_surrogate(x) for k, x in v.items())
+    return False
+
+
+def parse_json_value(data: bytes):
+    """Parse exactly one RFC 8259 value under the text's extra rules; raise NotOneObject."""
+    try:
+        s = data.decode("utf-8")  # strict: no BOM stripping, no surrogates
+    except UnicodeDecodeError as e:
+        raise NotOneObject(f"not UTF-8: {e}")
+    if s.startswith("﻿"):
+        raise NotOneObject("byte order mark")
+    try:
+        v = json.loads(s, object_pairs_hook=_no_dup, parse_float=Num, parse_int=int,
+                       parse_constant=_no_constant)
+    except NotOneObject:
+        raise
+    except (ValueError, InvalidOperation, RecursionError) as e:
+        raise NotOneObject(f"does not parse: {e}")
+    if _lone_surrogate(v):
+        raise NotOneObject("escape of an unpaired surrogate")
+    return v
+
+
+def parse_one_object(data: bytes) -> dict:
+    v = parse_json_value(data)
+    if not isinstance(v, dict):
+        raise NotOneObject("not an object")
+    return v
+
+
+def _esc(s: str) -> str:
+    out = []
+    for c in s:
+        o = ord(c)
+        if c == '"':
+            out.append('\\"')
+        elif c == "\\":
+            out.append("\\\\")
+        elif c == "\b":
+            out.append("\\b")
+        elif c == "\f":
+            out.append("\\f")
+        elif c == "\n":
+            out.append("\\n")
+        elif c == "\r":
+            out.append("\\r")
+        elif c == "\t":
+            out.append("\\t")
+        elif o < 0x20:
+            out.append(f"\\u{o:04x}")
+        else:
+            out.append(c)
+    return '"' + "".join(out) + '"'
+
+
+def _canon(v) -> str:
+    if v is None:
+        return "null"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, Num):
+        return v.token  # a verifier reproduces the token
+    if isinstance(v, str):
+        return _esc(v)
+    if isinstance(v, list):
+        return "[" + ",".join(_canon(x) for x in v) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(_esc(k) + ":" + _canon(v[k]) for k in sorted(v)) + "}"
+    raise Failure(f"canonical: no JSON value {v!r}")
+
+
+def canonical(v) -> bytes:
+    return _canon(v).encode("utf-8")
+
+
+def is_number(v) -> bool:
+    return (isinstance(v, int) and not isinstance(v, bool)) or isinstance(v, Num)
+
+
+def number_value(v) -> Decimal:
+    return Decimal(v) if isinstance(v, int) else v.value
+
+
+def whole(v) -> bool:
+    d = number_value(v)
+    return d.is_finite() and d == d.to_integral_value()
+
+
+def in_range(v) -> bool:
+    return -MAX_SAFE <= number_value(v) <= MAX_SAFE
+
+
+def as_int(v) -> int:
+    return v if isinstance(v, int) else int(v.value)
+
+
+# ---------------------------------------------------------------------------
+# Tier C page shape (check 6) and row reduction.
+# ---------------------------------------------------------------------------
+
+def member_type_fault(name: str, typ: str, v):
+    """None when v holds the member's type, else (cause, detail)."""
+    if typ == "string":
+        return None if isinstance(v, str) else ("member_type", name)
+    if typ == "boolean":
+        return None if isinstance(v, bool) else ("member_type", name)
+    if v is None:
+        return None if typ == "integer_or_null" else ("null_not_allowed", name)
+    if not is_number(v) or not whole(v):
+        return ("member_type", name)
+    if not in_range(v):
+        return ("integer_out_of_range", name)
+    return None
+
+
+def judge_page(body: bytes):
+    """The tier_c_decisions body at check 6: None, 'malformed' or 'not_canonical', with detail."""
+    try:
+        obj = parse_one_object(body)
+    except NotOneObject as e:
+        return "malformed", str(e)
+    if set(obj) != {"v", "items"}:
+        return "malformed", f"page members {sorted(obj)}"
+    v = obj["v"]
+    if not (is_number(v) and whole(v) and number_value(v) == 1):
+        return "malformed", "v is not the integer 1"
+    items = obj["items"]
+    if not isinstance(items, list) or not items:
+        return "malformed", "items is not an array of 1 or more"
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or set(it) != set(MEMBER_NAMES):
+            return "malformed", f"item {i} members"
+        for name, typ in MEMBERS:
+            f = member_type_fault(name, typ, it[name])
+            if f:
+                return "malformed", f"item {i} {f[1]}: {f[0]}"
+    if len({it["device_id"] for it in items}) != 1:
+        return "malformed", "items name more than one device_id"
+    norm = {"v": 1, "items": [{n: (as_int(x) if is_number(x) else x) for n, x in it.items()} for it in items]}
+    if canonical(norm) != body:
+        return "not_canonical", "holds the shape, not its canonical bytes"
+    return None, ""
+
+
+def page_two_devices_only(body: bytes) -> bool:
+    """True when the page holds the shape in every way but naming one device_id."""
+    try:
+        obj = parse_one_object(body)
+    except NotOneObject:
+        return False
+    items = obj.get("items")
+    if not isinstance(items, list) or len(items) < 2:
+        return False
+    devs = {it.get("device_id") for it in items if isinstance(it, dict)}
+    if len(devs) < 2:
+        return False
+    first = items[0]["device_id"]
+    fixed = copy.deepcopy(obj)
+    for it in fixed["items"]:
+        it["device_id"] = first
+    r, _ = judge_page(canonical(_ints(fixed)))
+    return r is None
+
+
+def _ints(v):
+    if isinstance(v, Num) and whole(v):
+        return as_int(v)
+    if isinstance(v, list):
+        return [_ints(x) for x in v]
+    if isinstance(v, dict):
+        return {k: _ints(x) for k, x in v.items()}
+    return v
+
+
+def reduce_row(item: dict, requested: str):
+    """('sent', row) or ('not_sent', [causes])."""
+    causes = []
+    for name, typ in MEMBERS:
+        if name not in item:
+            causes.append(("member_absent", name))
+            continue
+        f = member_type_fault(name, typ, item[name])
+        if f:
+            causes.append(f)
+    dev = item.get("device_id")
+    if isinstance(dev, str) and dev != requested:
+        causes.append(("device_not_requested", "device_id"))
+    if causes:
+        return "not_sent", causes
+    row = {n: (as_int(item[n]) if is_number(item[n]) else item[n]) for n in MEMBER_NAMES}
+    # A single reduced row whose request body would exceed the body bound is not sent.
+    if len(canonical({"items": [row], "v": 1})) > MAX_BODY:
+        return "not_sent", [("over_body_bound", "body")]
+    return "sent", row
+
+
+# ---------------------------------------------------------------------------
+# Requests: checks 1 to 6, each judged on its own.
+# ---------------------------------------------------------------------------
+
+def req_body(req: dict) -> bytes:
+    if ("body" in req) == ("body_hex" in req):
+        raise Failure("exactly one of body and body_hex")
+    return req["body"].encode("utf-8") if "body" in req else bytes.fromhex(req["body_hex"])
+
+
+def header_values(headers, name, raw=False):
+    """Values of a header, by name without regard to case, each judged after
+    removing spaces and tabs at either end; raw for counting sizes."""
+    ln = name.lower()
+    return [v if raw else v.strip(" \t") for n, v in headers if n.lower() == ln]
+
+
+def one(headers, name):
+    vs = header_values(headers, name)
+    return vs[0] if len(vs) == 1 else None
+
+
+def hmac_input(client, key_id, sent: int, nonce, digest, path) -> bytes:
+    obj = {"body_digest": digest, "client_id": client, "key_id": key_id, "method": METHOD,
+           "nonce": nonce, "path": path, "sent_at_ms": sent}
+    c = canonical(obj)
+    if c != json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8"):
+        raise Failure("canonical: own serialiser disagrees with the Python equivalent on an HMAC input")
+    return HMAC_DOMAIN + c
+
+
+def judge_request(case: dict, secrets: dict) -> dict:
+    """Judge every check independently. fails: {n: detail}; na: {n}."""
+    req = case["request"]
+    rcv = case["receiver"]
+    headers = req["headers"]
+    body = req_body(req)
+    fails: dict[int, str] = {}
+    na: set[int] = set()
+    line = req["request_line"]
+    parts = line.split(" ")
+    three = len(parts) == 3 and all(parts)
+    method, target = (parts[0], parts[1]) if three else (None, None)
+
+    # 1. Limits.
+    f1 = []
+    if len(line.encode("utf-8")) > MAX_REQUEST_LINE:
+        f1.append("request line")
+    if not three:
+        f1.append("request line parts")
+    if len(headers) > MAX_HEADERS:
+        f1.append("header count")
+    for n, v in headers:
+        if len(n.encode("utf-8")) + 2 + len(v.encode("utf-8")) > MAX_HEADER_BYTES:
+            f1.append(f"header {n} size")
+    if len(body) > MAX_BODY:
+        f1.append("body size")
+    cls = header_values(headers, "Content-Length")
+    if len(cls) != 1 or not re.fullmatch(r"[0-9]+", cls[0]) or int(cls[0]) != len(body):
+        f1.append("Content-Length")
+    if f1:
+        fails[1] = ", ".join(f1)
+
+    # 2. Header forms.
+    f2 = []
+    if method is not None:  # a line of no three parts holds no method or target: check 2 judges its headers
+        if method != METHOD:
+            f2.append("method")
+        if target not in PATHS:
+            f2.append("target")
+    for h in REQUIRED:
+        vs = header_values(headers, h)
+        if len(vs) != 1:
+            f2.append(f"{h} count {len(vs)}")
+        elif not HEADER_FORMS[h](vs[0]):
+            f2.append(f"{h} form")
+    cts = header_values(headers, "Content-Type")
+    if len(cts) != 1 or cts[0].lower() != "application/json":
+        f2.append("Content-Type")
+    dg = one(headers, H_DIGEST)
+    if dg is not None and dg != "sha256:" + hashlib.sha256(body).hexdigest():
+        f2.append("body digest")
+    if f2:
+        fails[2] = ", ".join(f2)
+
+    client, key_id = one(headers, H_CLIENT), one(headers, H_KEY)
+    held = {(c["client_id"], c["key_id"]) for c in rcv["held_credentials"]}
+    # 3. The credential.
+    if client is None or key_id is None:
+        na.add(3)
+    elif (client, key_id) not in held:
+        fails[3] = "no held credential for (client_id, key_id)"
+
+    # HMAC input: every required header present once, and an integer's own spelling.
+    sent_s, nonce, auth = one(headers, H_SENT), one(headers, H_NONCE), one(headers, H_AUTH)
+    # `path` is the request target, "one of the three paths of *Kinds*": with
+    # any other target there is no HMAC input for check 4 to judge.
+    # *Vectors*: no HMAC input without exactly one of each required header, with
+    # an X-Ori-Hop-Sent-At-Ms not in its form, or with a target none of the paths.
+    computable = all(one(headers, h) is not None for h in REQUIRED) and target in PATHS and \
+        HEADER_FORMS[H_SENT](sent_s)
+    hin = hmac_input(client, key_id, int(sent_s), nonce, dg, target) if computable else None
+    expected_auth = None
+    # 4. The HMAC.
+    if hin is None or key_id not in secrets or auth is None:
+        na.add(4)
+    else:
+        expected_auth = AUTH_PREFIX + hmac.new(secrets[key_id].encode("utf-8"), hin, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(expected_auth.encode(), auth.encode()):
+            fails[4] = "HMAC does not verify"
+
+    # 5. Freshness.
+    if nonce is None or client is None or key_id is None:
+        na.add(5)
+    else:
+        f5 = []
+        # A sent-at value not in its form carries no sent_at_ms: the skew goes unjudged.
+        if sent_s is not None and HEADER_FORMS[H_SENT](sent_s) and abs(rcv["now_ms"] - int(sent_s)) > SKEW_MS:
+            f5.append("skew")
+        if [client, key_id, nonce] in [list(t) for t in rcv["held_nonces"]]:
+            f5.append("nonce reused")
+        if f5:
+            fails[5] = ", ".join(f5)
+
+    # 6. The body.
+    kind = PATHS.get(target)
+    if kind is None:
+        na.add(6)
+    elif kind == "tier_c_decisions":
+        r, _d = judge_page(body)
+        if r:
+            fails[6] = r
+    else:
+        try:
+            parse_one_object(body)
+        except NotOneObject:
+            fails[6] = "malformed"
+    return {"fails": fails, "na": na, "hmac_input": hin, "expected_auth": expected_auth,
+            "kind": kind, "body": body, "digest": dg, "target": target, "key_id": key_id,
+            "client": client, "auth": auth, "sent": sent_s}
+
+
+def expected_verdict(j: dict):
+    fails = j["fails"]
+    first = min(fails) if fails else None
+    if first is None:
+        return {"outcome": "accepted", "check": None, "status": 200, "authenticated": True,
+                "body": {"body_digest": j["digest"], "outcome": "stored", "reason": "", "v": 1}}
+    if first <= 5:
+        return {"outcome": "refused", "check": first, "status": UNAUTH_STATUS[first], "authenticated": False,
+                "reason": "", "body": {"outcome": "refused", "reason": "", "v": 1}}
+    return {"outcome": "refused", "check": 6, "status": 400, "authenticated": True, "reason": fails[6],
+            "body": {"body_digest": j["digest"], "outcome": "refused", "reason": fails[6], "v": 1}}
+
+
+REQ_CASE_KEYS = {"name", "note", "receiver", "request", "verdict"}
+REQ_CASE_OPT = {"hmac_input_hex"}
+REQ_KEYS = {"request_line", "headers", "body_length", "body_sha256"}
+VERDICT_KEYS = {"outcome", "check", "status", "authenticated", "response_body"}
+VERDICT_OPT = {"reason", "precedence"}
+
+
+def check_request(case: dict, secrets: dict) -> list[str]:
+    n = case.get("name", "?")
+    p = f"requests/{n}"
+    errs = []
+    if not REQ_CASE_KEYS <= set(case) or set(case) - REQ_CASE_KEYS - REQ_CASE_OPT:
+        return [f"{p}: case members {sorted(case)}"]
+    req, v = case["request"], case["verdict"]
+    if not REQ_KEYS <= set(req) or set(req) - REQ_KEYS - {"body", "body_hex"}:
+        return [f"{p}: request members {sorted(req)}"]
+    if not VERDICT_KEYS <= set(v) or set(v) - VERDICT_KEYS - VERDICT_OPT:
+        return [f"{p}: verdict members {sorted(v)}"]
+    try:
+        j = judge_request(case, secrets)
+    except Failure as e:
+        return [f"{p}: {e}"]
+    body = j["body"]
+    if req["body_length"] != len(body):
+        errs.append(f"{p}: body_length {req['body_length']} is not the body's {len(body)}")
+    if req["body_sha256"] != "sha256:" + hashlib.sha256(body).hexdigest():
+        errs.append(f"{p}: body_sha256 is not the body's SHA-256")
+    for c in case["receiver"]["held_credentials"]:
+        if c["key_id"] not in secrets:
+            errs.append(f"{p}: held key_id {c['key_id']} derives from no key_ids secret")
+    # HMAC input.
+    if j["hmac_input"] is None:
+        if "hmac_input_hex" in case:
+            errs.append(f"{p}: hmac_input_hex (sha256 "
+                        f"{hashlib.sha256(case['hmac_input_hex'].encode()).hexdigest()[:12]}) given, but no HMAC input exists (a required header absent "
+                        "or repeated, the sent-at header not an integer's own spelling, or a request target "
+                        "that is none of the three paths of *Kinds*)")
+    else:
+        if case.get("hmac_input_hex") != j["hmac_input"].hex():
+            got = case.get("hmac_input_hex")
+            detail = ""
+            if got:
+                try:
+                    gp = json.loads(bytes.fromhex(got)[len(HMAC_DOMAIN):]).get("path")
+                    if gp != j["target"]:
+                        detail = f": its path is {gp!r}, the request target is {j['target']!r}"
+                except ValueError:
+                    pass
+            errs.append(f"{p}: hmac_input_hex is not the HMAC input of the text{detail}")
+    ev = expected_verdict(j)
+    first = ev["check"]
+    # A judged-earlier check that could not be judged would hide an answer.
+    below = [k for k in j["na"] if first is None or k < first]
+    if below:
+        errs.append(f"{p}: checks {sorted(below)} cannot be judged, yet no earlier check fails")
+    for key in ("outcome", "check", "status", "authenticated"):
+        if v[key] != ev[key]:
+            errs.append(f"{p}: verdict {key} {v[key]!r}, the text gives {ev[key]!r} "
+                        f"(failing checks: {j['fails']})")
+    if ev["outcome"] == "accepted":
+        if "reason" in v:
+            errs.append(f"{p}: an accepted verdict names a reason")
+    elif v.get("reason") != ev["reason"]:
+        errs.append(f"{p}: verdict reason {v.get('reason')!r}, the text gives {ev['reason']!r}")
+    try:
+        rb = parse_one_object(v["response_body"].encode("utf-8"))
+        if rb != ev["body"] or type(rb.get("v")) is not int:
+            errs.append(f"{p}: response_body {v['response_body']}, the text gives members {ev['body']}")
+    except NotOneObject as e:
+        errs.append(f"{p}: response_body is not one JSON object: {e}")
+    # Alone, or precedence.
+    failing = set(j["fails"])
+    prec = v.get("precedence")
+    if prec is None:
+        if first is not None and failing != {first}:
+            errs.append(f"{p}: refused at check {first} but not for it alone: also fails "
+                        f"{sorted(failing - {first})} ({j['fails']}) with no precedence declared")
+    else:
+        if not isinstance(prec, dict) or set(prec) != {"wins", "also_fails"}:
+            errs.append(f"{p}: precedence members")
+        elif prec["wins"] != first or sorted(prec["also_fails"]) != sorted(failing - {first}) \
+                or not prec["also_fails"]:
+            errs.append(f"{p}: precedence {prec}, the text gives wins {first}, also_fails "
+                        f"{sorted(failing - {first})}")
+    # Every accepted or post-check-4 request carries the Authorization the text gives.
+    if (first is None or first > 4) and j["expected_auth"] != j["auth"]:
+        errs.append(f"{p}: Authorization is not HMAC-SHA256 over the HMAC input")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Responses: the gateway's classing order.
+# ---------------------------------------------------------------------------
+
+RETRY_AFTER_CAP_S = 3600
+
+
+def response_form(body: bytes):
+    """('second', obj), ('first', obj) or (None, None): the two forms by members and types."""
+    if len(body) > MAX_RESPONSE_BODY:
+        return None, None
+    try:
+        o = parse_one_object(body)
+    except NotOneObject:
+        return None, None
+    if not (type(o.get("v")) is int and o["v"] == 1
+            and isinstance(o.get("outcome"), str) and isinstance(o.get("reason"), str)):
+        return None, None
+    if set(o) == {"v", "outcome", "reason"}:
+        return "first", o
+    if set(o) == {"v", "outcome", "reason", "body_digest"} and isinstance(o["body_digest"], str) \
+            and HEADER_FORMS[H_DIGEST](o["body_digest"]):
+        return "second", o
+    return None, None
+
+
+def classify_response(status: int, body: bytes, request_digest: str) -> str:
+    """The one `stored` rule; everything else is not_stored."""
+    form, o = response_form(body)
+    if form == "second" and o["body_digest"] == request_digest and status == 200 \
+            and o["outcome"] == "stored" and o["reason"] == "":
+        return "stored"
+    return "not_stored"
+
+
+def retry_after(status: int, headers: dict, body: bytes, request_digest: str):
+    """The delay in seconds a Retry-After imposes, or None when it is not honoured."""
+    form, o = response_form(body)
+    if not (form == "second" and status in (429, 503) and o["outcome"] == "retry_later"
+            and o["reason"] == "" and o["body_digest"] == request_digest):
+        return None
+    vals = [v.strip(" \t") for k, v in (headers or {}).items() if k.lower() == "retry-after"]
+    if len(vals) != 1 or not re.fullmatch(r"[0-9]+", vals[0]):
+        return None
+    return min(int(vals[0]), RETRY_AFTER_CAP_S)
+
+
+STORED_CONDITIONS = ["size", "form", "v", "digest_form", "digest_request", "status", "outcome", "reason"]
+
+
+def stored_conditions_broken(status: int, body: bytes, request_digest: str) -> set[str]:
+    """The conditions of the `stored` rule a response breaks, each judged on its own where it can be."""
+    broken = set()
+    if len(body) > MAX_RESPONSE_BODY:
+        broken.add("size")
+    try:
+        o = parse_one_object(body)
+    except NotOneObject:
+        return broken | {"form"}
+    if set(o) != {"v", "outcome", "reason", "body_digest"} or not isinstance(o.get("outcome"), str) \
+            or not isinstance(o.get("reason"), str) or not isinstance(o.get("body_digest"), str):
+        broken.add("form")
+    if not (type(o.get("v")) is int and o["v"] == 1):
+        broken.add("v")
+    bd = o.get("body_digest")
+    if isinstance(bd, str):
+        if not HEADER_FORMS[H_DIGEST](bd):
+            broken.add("digest_form")
+        elif bd != request_digest:
+            broken.add("digest_request")
+    if status != 200:
+        broken.add("status")
+    if isinstance(o.get("outcome"), str) and o["outcome"] != "stored":
+        broken.add("outcome")
+    if isinstance(o.get("reason"), str) and o["reason"] != "":
+        broken.add("reason")
+    return broken
+
+
+def response_way(status: int, body: bytes, request_digest: str) -> str:
+    """For coverage only: which way a response is what it is."""
+    form, o = response_form(body)
+    if form is None:
+        return "does_not_parse"
+    if form == "first":
+        return "unauthenticated"
+    if o["body_digest"] != request_digest:
+        return "another_digest"
+    row = next((r for r in AUTH_ROWS if r[0] == status and r[1] == o["outcome"]), None)
+    if row is None:
+        return "unpaired"
+    if o["reason"] not in row[2]:
+        return "reason_not_named"
+    return "row"
+
+
+def table_row(status: int, body: bytes, request_digest: str):
+    """The table row a response is, or None."""
+    form, o = response_form(body)
+    if form == "first":
+        return next((f'{s} {oc} ""' for s, oc, r in UNAUTH_ROWS
+                     if (s, oc, r) == (status, o["outcome"], o["reason"])), None)
+    if response_way(status, body, request_digest) == "row":
+        return f"{status} {o['outcome']}" + (f" {o['reason']}" if o["reason"] else "")
+    return None
+
+
+RESP_KEYS = {"name", "note", "request_digest", "response", "class"}
+RESP_OPT = {"row", "retry_after_honoured", "delay_s"}
+
+
+def check_response(case: dict) -> list[str]:
+    p = f"responses/{case.get('name', '?')}"
+    if not RESP_KEYS <= set(case) or set(case) - RESP_KEYS - RESP_OPT:
+        return [f"{p}: case members {sorted(case)}"]
+    r = case["response"]
+    if not {"status", "body"} <= set(r) or set(r) - {"status", "body", "headers"}:
+        return [f"{p}: response members {sorted(r)}"]
+    body = r["body"].encode("utf-8")
+    errs = []
+    cl = classify_response(r["status"], body, case["request_digest"])
+    if case["class"] != cl:
+        errs.append(f"{p}: class {case['class']!r}, the text gives {cl!r}")
+    row = table_row(r["status"], body, case["request_digest"])
+    if "row" in case and case["row"] != row:
+        errs.append(f"{p}: row {case['row']!r}, the text gives {row!r}")
+    delay = retry_after(r["status"], r.get("headers"), body, case["request_digest"])
+    if "retry_after_honoured" in case or "delay_s" in case:
+        if case.get("retry_after_honoured") is not (delay is not None):
+            errs.append(f"{p}: retry_after_honoured {case.get('retry_after_honoured')!r}, the text gives "
+                        f"{delay is not None!r}")
+        if delay is not None and case.get("delay_s") != delay:
+            errs.append(f"{p}: delay_s {case.get('delay_s')!r}, the text gives {delay!r}")
+        if delay is None and case.get("delay_s") is not None:
+            errs.append(f"{p}: delay_s {case.get('delay_s')!r} on a Retry-After the text does not honour")
+    elif delay is not None:
+        errs.append(f"{p}: a Retry-After the text honours ({delay} s), and the case states no retry_after_honoured")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Rows.
+# ---------------------------------------------------------------------------
+
+ROW_KEYS = {"name", "note", "requested_device_id", "item", "outcome"}
+
+
+def check_row(case: dict) -> list[str]:
+    p = f"rows/{case.get('name', '?')}"
+    if not ROW_KEYS <= set(case):
+        return [f"{p}: case members {sorted(case)}"]
+    out, res = reduce_row(case["item"], case["requested_device_id"])
+    errs = []
+    if case["outcome"] != out:
+        return [f"{p}: outcome {case['outcome']!r}, the text gives {out!r} ({res if out == 'not_sent' else ''})"]
+    if out == "sent":
+        if set(case) != ROW_KEYS | {"row", "row_canonical"}:
+            return [f"{p}: case members {sorted(case)}"]
+        row = case["row"]
+        if not isinstance(row, dict) or row != res or any(type(row[k]) is not type(res[k]) for k in res):
+            errs.append(f"{p}: row {row}, the text gives {res}")
+        if case["row_canonical"] != canonical(res).decode("utf-8"):
+            errs.append(f"{p}: row_canonical is not the row's canonical bytes")
+    else:
+        if set(case) != ROW_KEYS | {"not_sent_because"}:
+            return [f"{p}: case members {sorted(case)}"]
+        causes = sorted({c for c, _ in res})
+        if len(res) != 1:
+            errs.append(f"{p}: the item fails {len(res)} ways {res}; a case names one")
+        if case["not_sent_because"] not in causes or len(causes) != 1:
+            errs.append(f"{p}: not_sent_because {case['not_sent_because']!r}, the text gives {causes}")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Config.
+# ---------------------------------------------------------------------------
+
+_ABSENT = object()
+
+
+def dig(doc, path):
+    cur = doc
+    for k in path:
+        if not isinstance(cur, dict) or k not in cur:
+            return _ABSENT
+        cur = cur[k]
+    return cur
+
+
+def judge_config(doc: dict):
+    """('refused', rule) or ('accepted', enabled, kinds)."""
+    delivery = dig(doc, ("reporting", "weekly_report", "delivery"))
+    if isinstance(delivery, dict) and "cloud" in delivery:
+        return ("refused", CLOUD_REMOVED)
+    if doc.get("cloud_hop") is None:  # absent, or `null`, which is absent
+        return ("accepted", False, [])
+    ch = doc["cloud_hop"]
+    if not isinstance(ch, dict):
+        return ("refused", "type_mismatch")
+    en = ch.get("enabled", _ABSENT)
+    if en is not _ABSENT and not isinstance(en, bool):
+        return ("refused", "type_mismatch")
+    if en is _ABSENT or en is False:
+        return ("accepted", False, [])
+    # Rule 1, the other keys.
+    for k in BOOL_KEYS[1:]:
+        if k in ch and not isinstance(ch[k], bool):
+            return ("refused", "type_mismatch")
+    for k in NAME_KEYS:
+        if k in ch and not isinstance(ch[k], str):
+            return ("refused", "type_mismatch")
+    # Rule 2.
+    if any(ch.get(k, "") == "" for k in NAME_KEYS):
+        return ("refused", "cloud_hop_incomplete")
+    # Rule 3.
+    if any(any(c in WHITE_SPACE or c == "=" for c in ch[k]) for k in NAME_KEYS):
+        return ("refused", "env_name_malformed")
+    kinds = [k for k in KINDS if ch.get(k, True)]
+    # Rule 4.
+    if not kinds:
+        return ("refused", "no_kind_enabled")
+    # Rule 5.
+    secret = ch["secret_env"]
+    others = [ch["endpoint_env"], ch["client_id_env"]]
+    for path, default in RULE5_OTHERS:
+        v = dig(doc, path)
+        if v is _ABSENT:
+            v = default
+        if not isinstance(v, str):
+            continue  # absent with no default, or holding no string: names nothing
+        others.append(v)
+    if secret in others:
+        return ("refused", "secret_env_shared")
+    return ("accepted", True, kinds)
+
+
+def check_config(case: dict) -> list[str]:
+    p = f"config/{case.get('name', '?')}"
+    try:
+        res = judge_config(case["document"])
+    except Failure as e:
+        return [f"{p}: {e}"]
+    if res[0] == "refused":
+        want = {"valid": False, "rule": res[1]}
+    else:
+        want = {"valid": True, "enabled": res[1], "kinds": res[2]}
+    got = {k: v for k, v in case.items() if k not in ("name", "note", "document")}
+    if got != want:
+        return [f"{p}: {got}, the text gives {want}"]
+    return []
+
+
+# ---------------------------------------------------------------------------
+# key_ids.
+# ---------------------------------------------------------------------------
+
+def check_key_id(case: dict) -> list[str]:
+    p = f"key_ids/{case.get('name', '?')}"
+    if set(case) != {"name", "label", "secret", "key_id"}:
+        return [f"{p}: case members {sorted(case)}"]
+    errs = []
+    label = LABEL.format(case["name"])
+    if case["label"] != label:
+        errs.append(f"{p}: label {case['label']!r}, the text gives {label!r}")
+    sec = hashlib.sha256(label.encode("ascii")).hexdigest()
+    if case["secret"] != sec:
+        errs.append(f"{p}: secret is not the SHA-256 of its label")
+    kid = derive_key_id(case["secret"])
+    if case["key_id"] != kid:
+        errs.append(f"{p}: key_id {case['key_id']}, the text gives {kid}")
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Coverage: what *Vectors* promises.
+# ---------------------------------------------------------------------------
+
+def cross_path(case, secrets) -> bool:
+    j = judge_request(case, secrets)
+    if j["hmac_input"] is None or j["key_id"] not in secrets or j["auth"] is None:
+        return False
+    hdr = case["request"]["headers"]
+    for path in PATHS:
+        if path == j["target"]:
+            continue
+        hin = hmac_input(j["client"], j["key_id"], int(j["sent"]), one(hdr, H_NONCE), j["digest"], path)
+        if AUTH_PREFIX + hmac.new(secrets[j["key_id"]].encode(), hin, hashlib.sha256).hexdigest() == j["auth"]:
+            return True
+    return False
+
+
+BROKEN_CASE = (KeyError, TypeError, ValueError, AttributeError, IndexError, Failure, NotOneObject)
+
+
+def coverage(corpus: dict) -> list[str]:
+    secrets = {k["key_id"]: k["secret"] for k in corpus.get("key_ids", [])}
+    want: list[tuple[str, bool]] = []
+    reqs = []
+    for c in corpus.get("requests", []):
+        try:
+            j = judge_request(c, secrets)
+        except BROKEN_CASE:  # a broken case is reported by its own check
+            continue
+        reqs.append((c, j))
+
+    def alone(j, n):
+        return set(j["fails"]) == {n}
+
+    for k in KINDS:
+        want.append((f"requests: an accepted {k}", any(not j["fails"] and j["kind"] == k for _, j in reqs)))
+    for n in range(1, 7):
+        want.append((f"requests: refused at check {n} for it alone",
+                     any(alone(j, n) and "precedence" not in c["verdict"] for c, j in reqs)))
+    want.append(("requests: a request signed for one path sent to another",
+                 any(alone(j, 4) and cross_path(c, secrets) for c, j in reqs)))
+    want.append(("requests: a reused nonce",
+                 any(alone(j, 5) and j["fails"][5] == "nonce reused" for _, j in reqs)))
+    want.append(("requests: a body digest that does not match",
+                 any(alone(j, 2) and j["fails"][2] == "body digest" for _, j in reqs)))
+
+    def skew(c):
+        s = one(c["request"]["headers"], H_SENT)
+        return abs(c["receiver"]["now_ms"] - int(s)) if s and s.isdigit() else None
+
+    want.append(("requests: a skew at the bound, accepted",
+                 any(not j["fails"] and skew(c) == SKEW_MS for c, j in reqs)))
+    want.append(("requests: a skew one past the bound, refused at check 5",
+                 any(alone(j, 5) and j["fails"][5] == "skew" and skew(c) == SKEW_MS + 1 for c, j in reqs)))
+    tc = [(c, j) for c, j in reqs if j["kind"] == "tier_c_decisions" and alone(j, 6)]
+    want.append(("requests: a tier_c_decisions body that is malformed",
+                 any(j["fails"][6] == "malformed" for _, j in tc)))
+    want.append(("requests: a tier_c_decisions body not canonical",
+                 any(j["fails"][6] == "not_canonical" for _, j in tc)))
+    want.append(("requests: a tier_c_decisions body whose items name two devices",
+                 any(j["fails"][6] == "malformed" and page_two_devices_only(j["body"]) for _, j in tc)))
+    hdrs = lambda c: c["request"]["headers"]
+    want.append(("requests: a request line not of three parts, refused at check 1 alone",
+                 any(alone(j, 1) and j["fails"][1] == "request line parts" for _, j in reqs)))
+    want.append(("requests: a Content-Length that is not ASCII digits, refused at check 1",
+                 any(alone(j, 1) and j["fails"][1] == "Content-Length"
+                     and len(header_values(hdrs(c), "Content-Length")) == 1
+                     and not re.fullmatch(r"[0-9]+", header_values(hdrs(c), "Content-Length")[0])
+                     for c, j in reqs)))
+    want.append(("requests: a header value with spaces or tabs at an end, accepted",
+                 any(not j["fails"] and any(v != v.strip(" \t") for _, v in hdrs(c)) for c, j in reqs)))
+    want.append(("requests: a client id holding U+0020 or U+007E, accepted",
+                 any(not j["fails"] and any(ch in (j["client"] or "") for ch in " ~") for _, j in reqs)))
+    want.append((("requests: a client id of at most 128 characters holding one outside U+0020 to U+007E, "
+                 "refused at check 2"),
+                 any(min(j["fails"], default=0) == 2 and j["fails"][2] == f"{H_CLIENT} form"
+                     and len(j["client"]) <= 128 for _, j in reqs)))
+    want.append(("requests: a Content-Length with spaces or tabs at an end, accepted",
+                 any(not j["fails"] and any(v != v.strip(" \t") for v in header_values(hdrs(c), "Content-Length",
+                                                                                   raw=True)) for c, j in reqs)))
+    for n in range(1, 6):
+        want.append((f"requests: check {n} over check {n + 1}",
+                     any(set(j["fails"]) >= {n, n + 1} and min(j["fails"]) == n for _, j in reqs)))
+
+    resp = []  # (case, class, way, row, delay, retry-after given)
+    for c in corpus.get("responses", []):
+        try:
+            st, body, dg = c["response"]["status"], c["response"]["body"].encode(), c["request_digest"]
+            hdrs_r = c["response"].get("headers") or {}
+            resp.append((c, classify_response(st, body, dg), response_way(st, body, dg), table_row(st, body, dg),
+                         retry_after(st, hdrs_r, body, dg), any(k.lower() == "retry-after" for k in hdrs_r)))
+        except BROKEN_CASE:  # a broken case is reported by its own check
+            continue
+    rows = {r[3] for r in resp if r[3]}
+    broken_alone = set()
+    for c, *_ in resp:
+        b = stored_conditions_broken(c["response"]["status"], c["response"]["body"].encode(), c["request_digest"])
+        if len(b) == 1:
+            broken_alone |= b
+    for cond in STORED_CONDITIONS:
+        want.append((f"responses: the stored rule's condition {cond} broken alone", cond in broken_alone))
+    want.append((f"responses: a body over {MAX_RESPONSE_BODY} bytes, not stored",
+                 any(len(c["response"]["body"].encode()) > MAX_RESPONSE_BODY and cl == "not_stored"
+                     for c, cl, *_ in resp)))
+    for st, oc, reasons in AUTH_ROWS:
+        for rs in reasons:
+            lab = f"{st} {oc}" + (f" {rs}" if rs else "")
+            want.append((f"responses: the table row {lab}", lab in rows))
+    for st, oc, _ in UNAUTH_ROWS:
+        want.append((f'responses: the table row {st} {oc} ""', f'{st} {oc} ""' in rows))
+    for way, nm in (("does_not_parse", "a body that does not parse"), ("unauthenticated", "an unauthenticated response"),
+                    ("another_digest", "another digest"),
+                    ("unpaired", "an outcome and status the table does not pair"),
+                    ("reason_not_named", "a reason the row does not name")):
+        want.append((f"responses: not stored by {nm}", any(w == way and cl == "not_stored" for _, cl, w, *_ in resp)))
+    want.append(("responses: a Retry-After honoured under the cap",
+                 any(d is not None and d < RETRY_AFTER_CAP_S for *_, d, _g in resp)))
+    want.append((f"responses: a Retry-After over {RETRY_AFTER_CAP_S} s, capped",
+                 any(d == RETRY_AFTER_CAP_S and int(next(v for k, v in c["response"]["headers"].items()
+                                                         if k.lower() == "retry-after").strip(" \t"))
+                     > RETRY_AFTER_CAP_S for c, *_, d, _g in resp)))
+    want.append(("responses: a Retry-After on a response that is not a paired retry_later, not honoured",
+                 any(g and d is None and (w != "row" or cl == "stored") for c, cl, w, _r, d, g in resp)))
+    want.append(("responses: a Retry-After not a number of seconds, on a paired retry_later, not honoured",
+                 any(g and d is None and w == "row" and r in ("429 retry_later", "503 retry_later")
+                     for c, cl, w, r, d, g in resp)))
+
+    rres = []
+    for c in corpus.get("rows", []):
+        try:
+            rres.append((c, reduce_row(c["item"], c["requested_device_id"])))
+        except BROKEN_CASE:  # a broken case is reported by its own check
+            continue
+    for cause in ("member_absent", "member_type", "null_not_allowed", "integer_out_of_range",
+                  "device_not_requested", "over_body_bound"):
+        want.append((f"rows: not_sent for {cause} alone",
+                     any(o == "not_sent" and [x for x, _ in r] == [cause] for _, (o, r) in rres)))
+    want.append(("rows: an absent action_executed not sent",
+                 any(o == "not_sent" and r == [("member_absent", "action_executed")] for _, (o, r) in rres)))
+    want.append(("rows: extra members dropped",
+                 any(o == "sent" and set(c["item"]) - set(MEMBER_NAMES) for c, (o, _) in rres)))
+    want.append(("rows: a null sent as null",
+                 any(o == "sent" and r["operator_response_received_at_ms"] is None for _, (o, r) in rres)))
+    want.append(("rows: an integer judged by its value",
+                 any(o == "sent" and any(isinstance(c["item"][m], Num) for m in MEMBER_NAMES)
+                     for c, (o, _) in rres)))
+
+    cres = []
+    cdocs = []
+    for c in corpus.get("config", []):
+        try:
+            cres.append(judge_config(c["document"]))
+            cdocs.append(c["document"])
+        except BROKEN_CASE:  # a broken case is reported by its own check
+            continue
+    for rule in [CLOUD_REMOVED] + LOAD_RULES:
+        want.append((f"config: refused {rule}", ("refused", rule) in cres))
+    want.append(("config: cloud_hop null, absent (accepted, disabled)",
+                 any(r == ("accepted", False, []) and "cloud_hop" in d and d["cloud_hop"] is None
+                     for d, r in zip(cdocs, cres))))
+    want.append(("config: cloud_hop not a mapping, refused type_mismatch",
+                 any(r == ("refused", "type_mismatch") and d.get("cloud_hop") is not None
+                     and not isinstance(d["cloud_hop"], dict)
+                     for d, r in zip(cdocs, cres))))
+    want.append(("config: a rule-5 key holding no string names nothing (accepted)",
+                 any(r[0] == "accepted" and r[1] and any(
+                     dig(d, path) is not _ABSENT and not isinstance(dig(d, path), str) for path, _ in RULE5_OTHERS)
+                     for d, r in zip(cdocs, cres))))
+    want.append(("config: accepted, enabled", any(r[0] == "accepted" and r[1] for r in cres)))
+    want.append(("config: accepted, disabled", any(r[0] == "accepted" and not r[1] for r in cres)))
+    return [f"coverage: no case for {name}" for name, ok in want if not ok]
+
+
+# ---------------------------------------------------------------------------
+# The whole check.
+# ---------------------------------------------------------------------------
+
+TOP = {"contract", "description", "endpoint", "key_ids", "requests", "responses", "rows", "config"}
+
+
+def check_endpoint(ep: dict) -> list[str]:
+    want = {
+        "method": METHOD, "paths": PATHS, "request_content_type": "application/json",
+        "max_request_line_bytes": MAX_REQUEST_LINE, "max_headers": MAX_HEADERS,
+        "max_header_bytes": MAX_HEADER_BYTES, "max_body_bytes": MAX_BODY, "skew_ms": SKEW_MS,
+        "hmac_domain_hex": HMAC_DOMAIN.hex(), "authorization_prefix": AUTH_PREFIX,
+        "key_id_salt": KEY_ID_SALT.decode(), "key_id_info": KEY_ID_INFO.decode(),
+    }
+    return [f"endpoint: {k} {ep.get(k)!r}, the text gives {v!r}" for k, v in want.items() if ep.get(k) != v] + \
+        [f"endpoint: unknown member {k}" for k in set(ep) - set(want)]
+
+
+def check(corpus: dict) -> list[str]:
+    errs = []
+    if set(corpus) != TOP:
+        return [f"corpus: top-level members {sorted(corpus)}"]
+    if corpus["contract"] != "gateway-cloud-hop/v1":
+        errs.append("corpus: contract")
+    errs += check_endpoint(corpus["endpoint"])
+    secrets = {}
+    for c in corpus["key_ids"]:
+        errs += check_key_id(c)
+        secrets[c["key_id"]] = c["secret"]
+    if len(secrets) != len(corpus["key_ids"]):
+        errs.append("key_ids: two secrets derive one key_id")
+    for sec, cases, fn in (("requests", corpus["requests"], lambda c: check_request(c, secrets)),
+                           ("responses", corpus["responses"], check_response),
+                           ("rows", corpus["rows"], check_row),
+                           ("config", corpus["config"], check_config)):
+        names = [c.get("name") for c in cases]
+        if len(set(names)) != len(names):
+            errs.append(f"{sec}: duplicate case names")
+        for c in cases:
+            try:
+                errs += fn(c)
+            except (KeyError, TypeError, ValueError, AttributeError, Failure) as e:
+                errs.append(f"{sec}/{c.get('name', '?')}: case breaks the corpus shape: {e!r}")
+    errs += coverage(corpus)
+    return errs
+
+
+# ---------------------------------------------------------------------------
+# Pins: the sentences the model above relies on. (scope, sentence, [values]).
+# Each value is a part of its sentence the model hard-codes; --mutations alters
+# each in turn and requires the pin check to refuse the text.
+# ---------------------------------------------------------------------------
+
+PINS: list[tuple[str, str, list[str]]] = [
+    # Kinds and paths.
+    ("hop", "| `site_health` | `/v1/gateway/site-health` | One site-health projection |", ["/v1/gateway/site-health"]),
+    ("hop", "| `weekly_report` | `/v1/gateway/weekly-reports` | One weekly report payload |", ["/v1/gateway/weekly-reports"]),
+    ("hop", "| `tier_c_decisions` | `/v1/gateway/tier-c-decisions` | One page of Tier C decision rows |",
+     ["/v1/gateway/tier-c-decisions"]),
+    ("hop", "| Method | `POST` |", ["POST"]),
+    ("hop", "| Request content type | `application/json` |", ["application/json"]),
+    ("hop", "| Body | At most 65536 bytes |", ["65536"]),
+    # key_id.
+    ("hop", ('key_id = "hkdf-sha256:" || lowercase_hex(HKDF-SHA256( ikm = secret UTF-8, '
+            'salt = "ori.gateway_cloud_sync_key_id.v1", info = "gateway_cloud_sync", length = 16 ))'),
+     ["hkdf-sha256:", "lowercase_hex", "secret UTF-8", "ori.gateway_cloud_sync_key_id.v1",
+      '"gateway_cloud_sync"', "16"]),
+    # Header forms.
+    ("hop", ("| `X-Ori-Hop-Client` | The gateway's stable opaque client identifier; 1 to 128 characters, each from "
+            "U+0020 to U+007E, the first and the last not U+0020. |"),
+     ["1 to 128", "from U+0020", "U+007E", "the first and the last not U+0020"]),
+    ("hop", "| `X-Ori-Hop-Key-Id` | The derived identifier above, compared byte for byte. |", ["byte for byte"]),
+    ("hop", ("| `X-Ori-Hop-Sent-At-Ms` | The gateway's wall clock at sending: a decimal integer from 1 to "
+            "9007199254740991, with no sign and no leading zero. |"),
+     ["from 1", "9007199254740991", "no sign", "no leading zero"]),
+    ("hop", "| `X-Ori-Hop-Nonce` | Exactly 32 lowercase hexadecimal characters from 16 random bytes. |",
+     ["32", "lowercase"]),
+    ("hop", "| `X-Ori-Hop-Body-Digest` | `sha256:` and 64 lowercase hexadecimal characters, over the exact body bytes. |",
+     ["`sha256:`", "64", "exact body bytes"]),
+    ("hop", "| `Authorization` | `Ori-Hop-HMAC hmac-sha256:` and 64 lowercase hexadecimal characters. |",
+     ["Ori-Hop-HMAC hmac-sha256:", "64"]),
+    # HMAC input.
+    ("hop", ("The HMAC input is the ASCII bytes `ori.gateway_cloud_sync_request.v1`, one NUL byte, then the "
+            "canonical bytes, under gateway-mqtt-canonical-json/v1, of:"),
+     ["ori.gateway_cloud_sync_request.v1", "one NUL byte", "canonical bytes"]),
+    ("hop", ('{ "body_digest": "<X-Ori-Hop-Body-Digest>", "client_id": "<X-Ori-Hop-Client>", '
+            '"key_id": "<X-Ori-Hop-Key-Id>", "method": "POST", "nonce": "<X-Ori-Hop-Nonce>", '
+            '"path": "<the request target>", "sent_at_ms": 0 }'),
+     ['"body_digest"', '"client_id"', '"key_id"', '"method": "POST"', '"nonce"', '"path"', '"sent_at_ms": 0']),
+    ("hop", ("`sent_at_ms` is the integer the header carries, and `path` is the request target, one of the three "
+            "paths of *Kinds*. The signature is HMAC-SHA256 whose key is the selected secret's UTF-8 bytes, the same "
+            "bytes HKDF takes as `ikm`."),
+     ["the integer the header carries", "the request target", "HMAC-SHA256", "UTF-8 bytes"]),
+    # Order.
+    ("hop", ("A receiver judges each request in this order, and the first failure is the answer. Checks 1 to 5 "
+            "authenticate the request, and a response to a request refused at one of them is **unauthenticated**: "
+            "it omits `body_digest`. From check 6 on, every response names the request's `body_digest`."),
+     ["the first failure", "Checks 1 to 5", "omits `body_digest`", "From check 6 on"]),
+    ("hop", ("Sizes are counted in the bytes received. Every header value is judged, in each check and in the HMAC "
+            "input, after removing spaces and tabs at either end, as HTTP does."),
+     ["in the bytes received", "in each check and in the HMAC input", "spaces and tabs", "at either end"]),
+    ("hop", ("1. **Limits.** A request line of at most 1024 bytes, of exactly three parts separated by single spaces; "
+            "at most 32 headers in all, every header received counted, `Host` and `Content-Length` among them; each "
+            "header at most 1024 bytes, counted as its name, `: ` and its value; a body of at most 65536 bytes; and "
+            "exactly one `Content-Length` header, whose value is one or more ASCII digits equal to the body's length. "
+            "Otherwise 400."),
+     ["line of at most 1024", "exactly three parts", "single spaces", "at most 32 headers", "every header received",
+      "header at most 1024", "its name, `: ` and its value", "at most 65536", "exactly one `Content-Length`",
+      "one or more ASCII digits", "equal to the body's length", "Otherwise 400"]),
+    ("hop", ("2. **Header forms.** The method is `POST`, compared byte for byte as HTTP compares methods, and the "
+            "request target is exactly one of the three paths of *Kinds*, with no query. Each required header "
+            "present exactly once, header names compared without regard to case as HTTP compares them and values "
+            "byte for byte, and each in its form; exactly one `Content-Type` header, the media type "
+            "`application/json`, compared without regard to case and with no parameters; and the body's SHA-256 "
+            "equal to `X-Ori-Hop-Body-Digest`. Otherwise 400."),
+     ["The method is `POST`", "with no query", "present exactly once", "names compared without regard to case",
+      "each in its form", "exactly one `Content-Type`", "`application/json`, compared without regard to case",
+      "with no parameters", "SHA-256 equal", "Otherwise 400"]),
+    ("hop", ("3. **The credential.** The held credential whose client identifier is `X-Ori-Hop-Client` and whose "
+            "`key_id` is `X-Ori-Hop-Key-Id`, both compared byte for byte, selected without trial verification: a "
+            "`key_id` held for another client selects nothing. Otherwise 401."),
+     ["both compared byte for byte", "selects nothing", "Otherwise 401"]),
+    ("hop", "4. **The HMAC**, compared in constant time. Otherwise 401.", ["Otherwise 401"]),
+    ("hop", ("5. **Freshness.** `sent_at_ms` at most 300000 ms from the receiver's clock, either way, and "
+            "`(client_id, key_id, nonce)` reserved atomically. A nonce is kept for at least twice that window, and "
+            "a reused one is a transport replay. Otherwise 401."),
+     ["at most 300000", "either way", "(client_id, key_id, nonce)", "a reused one", "Otherwise 401"]),
+    ("hop", "- `site_health` and `weekly_report`: one JSON object. Otherwise 400 `malformed`.",
+     ["one JSON object", "400 `malformed`"]),
+    ("hop", ("- `tier_c_decisions`: the body *Tier C decision rows* defines, every item naming one `device_id`. A body "
+            "that is not one JSON object, or breaks that shape, is 400 `malformed`; one that holds that shape but is "
+            "not its canonical bytes is 400 `not_canonical`. A member's type, and an integer's range, are part of "
+            "the shape; an integer written with a fraction or an exponent holds the shape and is not canonical."),
+     ["naming one `device_id`", "is 400 `malformed`", "is 400 `not_canonical`", "an integer's range",
+      "holds the shape and is not canonical"]),
+    ("hop", ('"One JSON object" means UTF-8 bytes that parse as exactly one RFC 8259 value, which is an object, with '
+            "only whitespace after it, no object at any depth naming a member twice, names compared after "
+            "unescaping, and no string holding an escape of an unpaired surrogate. A byte order mark is not "
+            "whitespace. Response bodies are judged by the same definition."),
+     ["UTF-8 bytes", "which is an object", "only whitespace after it", "at any depth", "after unescaping",
+      "unpaired surrogate", "is not whitespace", "Response bodies are judged"]),
+    # Response.
+    ("hop", ('A response to a request refused at checks 1 to 5 is one JSON object with exactly `v`, `outcome` and '
+            '`reason`, `outcome` `refused` and `reason` `""`, sent with status 400 or 401: it is unauthenticated.'),
+     ["exactly `v`, `outcome` and `reason`", "`outcome` `refused`", '`reason` `""`', "400 or 401"]),
+    ("hop", '{ "body_digest": "sha256:...", "outcome": "stored", "reason": "", "v": 1 }',
+     ['"body_digest"', '"v": 1']),
+    ("hop", '| 200 | `stored` | `""` | ori-cloud holds the body\'s content durably', ["200", "`stored`"]),
+    ("hop", '| 400 | `refused` | `""` | Unauthenticated, at check 1 or 2', ["400", "check 1 or 2"]),
+    ("hop", "| 400 | `refused` | `malformed`, `not_canonical` | Authenticated, at check 6",
+     ["`malformed`", "`not_canonical`", "check 6"]),
+    ("hop", '| 401 | `refused` | `""` | Transport authentication failed at check 3, 4 or 5.', ["401", "3, 4 or 5"]),
+    ("hop", '| 429, 503 | `retry_later` | `""` | Rate limit', ["429", "503", "`retry_later`"]),
+    ("hop", ("`v` is the integer `1`, written with no fraction or exponent; `outcome`, `reason` and `body_digest` are "
+            "strings; `body_digest` is `sha256:` and 64 lowercase hexadecimal characters."),
+     ["the integer `1`", "no fraction or exponent", "are strings", "64 lowercase"]),
+    ("hop", ('The rows whose `reason` is `""` at 400, 401 and 503 `refused` are the unauthenticated form\'s; every '
+            "other row is the authenticated form's."), ["400, 401 and 503 `refused`", "every other row"]),
+    ("hop", '| 503 | `refused` | `""` | Unauthenticated: the receiver cannot complete checks 1 to 5. |',
+     ["503", "`refused`", "cannot complete checks 1 to 5"]),
+    ("hop", ("It logs each `not_stored` with its HTTP status and, when the body is of the second form and its `outcome` "
+            "and `reason` are strings a row of the table names, that `outcome` and `reason`. It logs no other string "
+            "from a response, never the body and never a secret."),
+     ["a row of the table names", "no other string", "never the body", "never a secret"]),
+    ("hop", ("A gateway classes a response as `stored` only when all of these hold: its body is at most 4096 bytes "
+            "and is one JSON object of the second form, by its members and their types; `v` is the integer `1`; "
+            "`body_digest` is in its form and is the request's; its HTTP status is 200; `outcome` is `stored`; and "
+            "`reason` is `\"\"`. Every other response, and a response that never arrives, is `not_stored`."),
+     ["only when all of these hold", "at most 4096 bytes", "of the second form", "their types",
+      "`v` is the integer `1`", "is in its form and is the request's", "HTTP status is 200",
+      "`outcome` is `stored`", "`reason` is `\"\"`", "Every other response"]),
+    ("hop", ("A response that meets every condition of the `stored` rule except that its HTTP status is 429 or 503 "
+            "and its `outcome` is `retry_later`, and that carries exactly one `Retry-After` whose value is one or "
+            "more ASCII digits, delays that send by that many seconds or 3600 s, whichever is less."),
+     ["every condition of the `stored` rule", "429 or 503", "`retry_later`", "exactly one `Retry-After`",
+      "one or more ASCII digits", "3600 s", "whichever is less"]),
+    ("hop", "reads a response body of at most 4096 bytes", ["4096"]),
+    # Rows.
+    ("hop", "| `device_id` | string |", ["string"]),
+    ("hop", "| `proposal_id` | string |", ["string"]),
+    ("hop", "| `created_at` | integer |", ["integer"]),
+    ("hop", "| `proposed_action` | string |", ["string"]),
+    ("hop", "| `operator_decision` | string |", ["string"]),
+    ("hop", "| `operator_response_channel` | string |", ["string"]),
+    ("hop", "| `operator_response_received_at_ms` | integer, or `null` |", ["integer, or `null`"]),
+    ("hop", "| `approval_timeout_seconds` | integer |", ["integer"]),
+    ("hop", "| `safe_default_action` | string |", ["string"]),
+    ("hop", "| `safe_default_used` | boolean |", ["boolean"]),
+    ("hop", "| `action_taken` | string |", ["string"]),
+    ("hop", "| `action_executed` | boolean |", ["boolean"]),
+    ("hop", "From that item it takes exactly these members, each with this type:", ["exactly these members"]),
+    ("hop", ("An integer is a JSON number whose value is a whole number from -9007199254740991 to 9007199254740991, "
+            "judged by its value: `300.0` is the integer 300, and the row writes it `300`."),
+     ["a whole number", "-9007199254740991", "to 9007199254740991", "judged by its value", "writes it `300`"]),
+    ("hop", ("**An item that lacks one of these members, or holds one with another type, is not sent.** Members "
+            "outside the table are dropped."), ["lacks one of these members", "another type", "is not sent",
+                                              "are dropped"]),
+    ("hop", ("The gateway never fills in a default: an absent `action_executed` is never sent as `false`, and a "
+            "`null` is sent as `null`."), ["never fills in a default", "sent as `null`"]),
+    ("hop", "An item whose `device_id` is not, byte for byte, the device the export was requested for is not sent.",
+     ["byte for byte", "is not sent"]),
+    ("hop", ("**The body.** One JSON object with exactly the members `v`, the integer `1`, and `items`, an array of 1 "
+            "or more row objects, each with exactly the members above. The body is the canonical bytes of that "
+            "object under [gateway-mqtt-canonical-json/v1.md](../gateway-mqtt-canonical-json/v1.md), so two equal "
+            "rows are written as equal bytes. Every item of a page names the same `device_id`."),
+     ["exactly the members `v`", "the integer `1`", "1 or more", "each with exactly the members above",
+      "the canonical bytes", "the same `device_id`"]),
+    ("hop", ("whose `created_at` is at least the gateway's wall clock at the send less 604800000 ms (7 days), with no "
+            "upper bound, split into as many pages as the body bound needs."),
+     ["at least", "604800000", "with no upper bound"]),
+    ("hop", ("**An item over the body bound is not sent.** A projection, a report, or a single reduced row whose "
+            "request body would exceed 65536 bytes is not sent; the gateway logs that it was not sent, never its "
+            "content."),
+     ["a single reduced row", "would exceed 65536 bytes", "is not sent"]),
+    ("hop", "| Transport | HTTP/1.1 over HTTPS, with server-certificate verification |", ["HTTP/1.1"]),
+    ("hop", ("A case lists, beside its refusing check, the later checks it would also fail among those whose inputs "
+            "it holds: a request line not of three parts holds no method or target, and a request without exactly "
+            "one of each required header has no HMAC input."),
+     ["the later checks", "whose inputs it holds", "holds no method or target", "exactly one of each required header",
+      "has no HMAC input"]),
+    # Vectors' label.
+    ("hop", ("test secrets, each the SHA-256 of the ASCII label `ori gateway-cloud-hop/v1 <name> test secret` written "
+            "as 64 lowercase hexadecimal characters, with the `key_id` this contract derives from it."),
+     ["SHA-256", "`ori gateway-cloud-hop/v1 <name> test secret`", "64 lowercase"]),
+    # gateway-config/v3 `cloud_hop`.
+    ("cfg_hop", ("Disabled, the gateway does no network, DNS or credential work for the hop, and the other keys are "
+                "not validated."), ["not validated"]),
+    ("cfg_hop", "| `enabled` | `bool` | `false` | — |", ["`false`"]),
+    ("cfg_hop", "| `endpoint_env` | `string` | — | Yes |", ["`string`"]),
+    ("cfg_hop", "| `client_id_env` | `string` | — | Yes |", ["`string`"]),
+    ("cfg_hop", "| `secret_env` | `string` | — | Yes |", ["`string`"]),
+    ("cfg_hop", "| `site_health` | `bool` | `true` | No |", ["`true`"]),
+    ("cfg_hop", "| `weekly_report` | `bool` | `true` | No |", ["`true`"]),
+    ("cfg_hop", "| `tier_c_decisions` | `bool` | `true` | No |", ["`true`"]),
+    ("cfg_hop", ("**Load rules.** A `cloud_hop` that is `null` is absent. A configuration is refused at load for the first of these it breaks, in this order, "
+                "and the refusal names the rule. Each rule applies only while `enabled` is true, except as rule 1 "
+                "says:"), ["that is `null` is absent", "the first of these", "in this order", "only while `enabled` is true"]),
+    ("cfg_hop", ("1. `type_mismatch`: `cloud_hop` is present, not `null`, and not a mapping, or `enabled`, `site_health`, `weekly_report` "
+                "or `tier_c_decisions` is not a boolean, or `endpoint_env`, `client_id_env` or `secret_env` is not a string, each by the type the "
+                "configuration document itself gives the value. A loader never coerces one, and an explicit `null` "
+                "is no value of either type. A key that is absent takes its default and is not judged here. "
+                "`enabled` is judged whenever the section is present; the others only when `enabled` is true;"),
+     ["1. `type_mismatch`", "is present, not `null`, and not a mapping", "not a boolean", "not a string", "never coerces", "explicit `null` is no value",
+      "takes its default", "whenever the section is present", "the others only when"]),
+    ("cfg_hop", "2. `cloud_hop_incomplete`: `endpoint_env`, `client_id_env` or `secret_env` is absent or empty;",
+     ["2. `cloud_hop_incomplete`", "absent or empty"]),
+    ("cfg_hop", ("3. `env_name_malformed`: one of them contains a character with the Unicode `White_Space` property "
+                "or `=`;"), ["3. `env_name_malformed`", "`White_Space`", "or `=`"]),
+    ("cfg_hop", "4. `no_kind_enabled`: `site_health`, `weekly_report` and `tier_c_decisions` are all false;",
+     ["4. `no_kind_enabled`", "all false"]),
+    ("cfg_hop", ("5. `secret_env_shared`: `secret_env` names the same variable as this section's `endpoint_env` or "
+                "`client_id_env`, or as `gateway.auth.shared_secret_env`, `gateway.auth.previous_shared_secret_env`, "
+                "`gateway.custody.secret_env`, `evidence.secret_env` or `alert_delivery.secret_env`, each as the name "
+                "in force after defaults, compared byte for byte; a key with no default that is absent, or that "
+                "holds no string, names nothing, and each counts whether or not its section is enabled."),
+     ["5. `secret_env_shared`", "`endpoint_env` or `client_id_env`", "`gateway.auth.shared_secret_env`",
+      "`gateway.auth.previous_shared_secret_env`", "`gateway.custody.secret_env`", "`evidence.secret_env`",
+      "`alert_delivery.secret_env`", "after defaults", "compared byte for byte", "holds no string", "names nothing",
+      "whether or not its section is enabled"]),
+    # gateway-config/v3, elsewhere.
+    ("cfg", ("A configuration that sets `reporting.weekly_report.delivery.cloud`, with any value, is refused at load "
+            "with `weekly_report_cloud_removed`, before any other load rule of this document is judged."),
+     ["`reporting.weekly_report.delivery.cloud`", "with any value", "`weekly_report_cloud_removed`",
+      "before any other load rule"]),
+    ("cfg_auth", "| `shared_secret_env` | `string` | `GATEWAY_SHARED_SECRET` | No |", ["GATEWAY_SHARED_SECRET"]),
+    ("cfg_auth", '| `previous_shared_secret_env` | `string` | `""` | No |', ['`""`']),
+    ("cfg_custody", "| `secret_env` | `string` | — | When `evidence.enabled` |", ["—"]),
+    ("cfg_evidence", "| `secret_env` | `string` | — | Yes | Environment variable **name** holding the ingest secret. |",
+     ["—"]),
+    ("cfg_alert", ("| `secret_env` | `string` | — | Yes | Environment variable **name** holding the "
+                  "`alert_delivery_forward` secret. |"), ["—"]),
+]
+
+
+def norm(s: str) -> str:
+    return re.sub(r"\s+", " ", s)
+
+
+def _span(text: str, heading: str) -> tuple[int, int]:
+    """From a heading line to the next heading of the same or a higher level."""
+    m = re.search(r"^(#+) " + re.escape(heading) + r"\s*$", text, re.MULTILINE)
+    if not m:
+        raise Failure(f"text: heading {heading!r} not found")
+    level = len(m.group(1))
+    e = re.compile(r"^#{1," + str(level) + r"} ", re.MULTILINE).search(text, m.end())
+    return m.end(), (e.start() if e else len(text))
+
+
+def _section(text: str, heading: str) -> str:
+    a, b = _span(text, heading)
+    return text[a:b]
+
+
+SCOPE_HEADINGS = {"cfg_hop": "`cloud_hop`", "cfg_auth": "`gateway.auth`", "cfg_custody": "`gateway.custody`",
+                  "cfg_evidence": "`evidence`", "cfg_alert": "`alert_delivery`"}
+
+
+def scopes(texts: dict[str, str]) -> dict[str, str]:
+    hop, cfg = texts["hop"], texts["cfg"]
+    return {
+        "hop": norm(hop),
+        "cfg": norm(cfg),
+        "cfg_hop": norm(_section(cfg, "`cloud_hop`")),
+        "cfg_auth": norm(_section(cfg, "`gateway.auth`")),
+        "cfg_custody": norm(_section(cfg, "`gateway.custody`")),
+        "cfg_evidence": norm(_section(cfg, "`evidence`")),
+        "cfg_alert": norm(_section(cfg, "`alert_delivery`")),
+    }
+
+
+def check_pins(texts: dict[str, str]) -> list[str]:
+    try:
+        sc = scopes(texts)
+    except Failure as e:
+        return [str(e)]
+    errs = []
+    for scope, sentence, values in PINS:
+        n = sc[scope].count(norm(sentence))
+        if n != 1:
+            errs.append(f"text: pinned sentence found {n} times in {scope}: {sentence[:90]}")
+        for v in values:
+            if v not in sentence:
+                errs.append(f"text: pin value {v!r} is not in its sentence")
+    return errs
+
+
+def load_texts() -> dict[str, str]:
+    return {"hop": HOP_TEXT.read_text(encoding="utf-8"), "cfg": CFG_TEXT.read_text(encoding="utf-8"),
+            "api": API_TEXT.read_text(encoding="utf-8")}
+
+
+API_TYPE = {"string": "string", "integer": "integer", "integer_or_null": "integer, or `null`", "boolean": "boolean"}
+
+
+def api_member_types(api: str) -> dict[str, str]:
+    """gateway-api/v2 `tier_c_decision_log`'s response item table: member -> JSON type."""
+    sec = _section(api, "`tier_c_decision_log`")
+    out = {}
+    for m in re.finditer(r"^\| `([a-z_]+)` \| ([^|]+?) \|", sec, re.MULTILINE):
+        if m.group(1) in out:
+            raise Failure(f"gateway-api/v2 tier_c_decision_log: member {m.group(1)} listed twice")
+        out[m.group(1)] = m.group(2).strip()
+    return out
+
+
+def check_api_members(texts: dict[str, str]) -> list[str]:
+    """The twelve row members hold the types gateway-api/v2 gives the runtime's items."""
+    try:
+        types = api_member_types(texts["api"])
+    except Failure as e:
+        return [str(e)]
+    errs = []
+    for name, typ in MEMBERS:
+        if name not in types:
+            errs.append(f"gateway-api/v2: tier_c_decision_log names no member {name}")
+        elif types[name] != API_TYPE[typ]:
+            errs.append(f"gateway-api/v2: tier_c_decision_log gives {name} the type {types[name]!r}; "
+                        f"the hop's row table gives {API_TYPE[typ]!r}")
+    return errs
+
+
+def api_mutants(texts: dict[str, str]):
+    sec_a, sec_b = _span(texts["api"], "`tier_c_decision_log`")
+    for name, typ in MEMBERS:
+        pat = re.compile(r"^\| `" + re.escape(name) + r"` \| ([^|]+?) \|", re.MULTILINE)
+        m = pat.search(texts["api"], sec_a, sec_b)
+        if not m:
+            yield f"api: {name} row", None
+            continue
+        alt = "string" if typ != "string" else "integer"
+        t = dict(texts)
+        t["api"] = texts["api"][: m.start(1)] + alt + texts["api"][m.end(1):]
+        yield f"api: {name} typed {alt}", t
+        t = dict(texts)
+        t["api"] = texts["api"][: m.start()] + texts["api"][m.end():]
+        yield f"api: {name} row removed", t
+
+
+# ---------------------------------------------------------------------------
+# Mutations.
+# ---------------------------------------------------------------------------
+
+def _perturb(v: str) -> str:
+    for i in range(len(v) - 1, -1, -1):
+        if v[i].isdigit():
+            return v[:i] + str((int(v[i]) + 1) % 10) + v[i + 1:]
+    return v + "X" if v else "X"
+
+
+def text_mutants(texts: dict[str, str]):
+    file_of = {"hop": "hop"}
+    for scope, sentence, values in PINS:
+        fkey = file_of.get(scope, "cfg")
+        raw = texts[fkey]
+        a, b = _span(raw, SCOPE_HEADINGS[scope]) if scope in SCOPE_HEADINGS else (0, len(raw))
+        words = sentence.split()
+        pattern = re.compile(r"\s+".join(re.escape(w) for w in words))
+        ms = list(pattern.finditer(raw, a, b))
+        for v in values:
+            label = f"text: {scope}: {v!r} in {sentence[:50]!r}"
+            if not ms:
+                yield label, None
+                continue
+            m = ms[0]
+            orig = m.group(0)
+            new = norm(orig).replace(v, _perturb(v), 1)
+            t = dict(texts)
+            t[fkey] = raw[: m.start()] + new + raw[m.end():]
+            yield label, t
+
+
+VERDICT_ALTS = [("accepted", None, None)] + [("refused", n, "") for n in range(1, 6)] + \
+    [("refused", 6, "malformed"), ("refused", 6, "not_canonical")]
+
+
+def _verdict_for(alt, digest):
+    oc, chk, reason = alt
+    if oc == "accepted":
+        return {"outcome": "accepted", "check": None, "status": 200, "authenticated": True,
+                "response_body": json.dumps({"body_digest": digest, "outcome": "stored", "reason": "", "v": 1},
+                                            separators=(",", ":"), sort_keys=True)}
+    if chk <= 5:
+        return {"outcome": "refused", "check": chk, "status": UNAUTH_STATUS[chk], "authenticated": False,
+                "reason": "", "response_body": '{"outcome":"refused","reason":"","v":1}'}
+    return {"outcome": "refused", "check": 6, "status": 400, "authenticated": True, "reason": reason,
+            "response_body": json.dumps({"body_digest": digest, "outcome": "refused", "reason": reason, "v": 1},
+                                        separators=(",", ":"), sort_keys=True)}
+
+
+def case_mutants(corpus: dict):
+    """(label, section, index, mutated case)."""
+    for i, c in enumerate(corpus["key_ids"]):
+        for fld in ("secret", "key_id", "label"):
+            m = copy.deepcopy(c)
+            m[fld] = _perturb(m[fld])
+            yield f"key_ids/{c['name']}: {fld} altered", "key_ids", i, m
+    for i, c in enumerate(corpus["requests"]):
+        v = c["verdict"]
+        dg = one(c["request"]["headers"], H_DIGEST)
+        cur = (v["outcome"], v["check"], v.get("reason") if v["check"] else None)
+        for alt in VERDICT_ALTS:
+            if alt == cur:
+                continue
+            m = copy.deepcopy(c)
+            nv = _verdict_for(alt, dg)
+            if "precedence" in v:
+                nv["precedence"] = v["precedence"]
+            m["verdict"] = nv
+            yield f"requests/{c['name']}: verdict flipped to {alt}", "requests", i, m
+        for st in (200, 400, 401, 429, 503):
+            if st != v["status"]:
+                m = copy.deepcopy(c)
+                m["verdict"]["status"] = st
+                yield f"requests/{c['name']}: status flipped to {st}", "requests", i, m
+        m = copy.deepcopy(c)
+        m["verdict"]["authenticated"] = not v["authenticated"]
+        yield f"requests/{c['name']}: authenticated flipped", "requests", i, m
+        rb = json.loads(v["response_body"])
+        for key in rb:
+            m = copy.deepcopy(c)
+            rb2 = dict(rb)
+            rb2[key] = 2 if key == "v" else ("sha256:" + "0" * 64 if key == "body_digest" else rb2[key] + "x")
+            m["verdict"]["response_body"] = json.dumps(rb2)
+            yield f"requests/{c['name']}: response_body {key} altered", "requests", i, m
+        m = copy.deepcopy(c)
+        if "body_digest" in rb:
+            del rb["body_digest"]
+        else:
+            rb["body_digest"] = dg
+        m["verdict"]["response_body"] = json.dumps(rb)
+        yield f"requests/{c['name']}: response_body form swapped", "requests", i, m
+        m = copy.deepcopy(c)
+        if "hmac_input_hex" in c:
+            m["hmac_input_hex"] = c["hmac_input_hex"][:-2] + ("00" if c["hmac_input_hex"][-2:] != "00" else "01")
+            yield f"requests/{c['name']}: hmac_input_hex altered", "requests", i, m
+            m = copy.deepcopy(c)
+            del m["hmac_input_hex"]
+            yield f"requests/{c['name']}: hmac_input_hex removed", "requests", i, m
+        else:
+            m["hmac_input_hex"] = "00"
+            yield f"requests/{c['name']}: hmac_input_hex added", "requests", i, m
+        m = copy.deepcopy(c)
+        if "precedence" in v:
+            del m["verdict"]["precedence"]
+            yield f"requests/{c['name']}: precedence removed", "requests", i, m
+            m = copy.deepcopy(c)
+            m["verdict"]["precedence"]["also_fails"] = [x + 1 for x in v["precedence"]["also_fails"]]
+            yield f"requests/{c['name']}: precedence also_fails altered", "requests", i, m
+        elif v["check"] is not None:
+            m["verdict"]["precedence"] = {"wins": v["check"], "also_fails": [v["check"] % 6 + 1]}
+            yield f"requests/{c['name']}: precedence added", "requests", i, m
+    for i, c in enumerate(corpus["responses"]):
+        m = copy.deepcopy(c)
+        m["class"] = "stored" if c["class"] == "not_stored" else "not_stored"
+        yield f"responses/{c['name']}: class flipped", "responses", i, m
+        m = copy.deepcopy(c)
+        if "retry_after_honoured" in c:
+            m["retry_after_honoured"] = not c["retry_after_honoured"]
+            m["delay_s"] = None if c["retry_after_honoured"] else 30
+            yield f"responses/{c['name']}: retry_after_honoured flipped", "responses", i, m
+            if c["retry_after_honoured"]:
+                for dv in (c["delay_s"] + 1, c["delay_s"] - 1, RETRY_AFTER_CAP_S + 1):
+                    m = copy.deepcopy(c)
+                    m["delay_s"] = dv
+                    yield f"responses/{c['name']}: delay_s altered to {dv}", "responses", i, m
+        m = copy.deepcopy(c)
+        if "row" in c:
+            m["row"] = "200 stored" if c["row"] != "200 stored" else "503 retry_later"
+            yield f"responses/{c['name']}: row altered", "responses", i, m
+        else:
+            true_row = table_row(c["response"]["status"], c["response"]["body"].encode(), c["request_digest"])
+            m["row"] = "503 retry_later" if true_row == "200 stored" else "200 stored"
+            yield f"responses/{c['name']}: a wrong row added", "responses", i, m
+    causes = ["member_absent", "member_type", "null_not_allowed", "integer_out_of_range", "device_not_requested",
+              "over_body_bound"]
+    for i, c in enumerate(corpus["rows"]):
+        base = {k: c[k] for k in ROW_KEYS}
+        if c["outcome"] == "sent":
+            for cause in causes:
+                m = dict(copy.deepcopy(base), outcome="not_sent", not_sent_because=cause)
+                yield f"rows/{c['name']}: flipped to not_sent {cause}", "rows", i, m
+            for k in MEMBER_NAMES:
+                m = copy.deepcopy(c)
+                x = m["row"][k]
+                m["row"][k] = (not x) if isinstance(x, bool) else (x + "x" if isinstance(x, str) else
+                                                                    (0 if x is None else None))
+                yield f"rows/{c['name']}: row {k} altered", "rows", i, m
+            m = copy.deepcopy(c)
+            m["row"]["extra"] = 1
+            yield f"rows/{c['name']}: row member added", "rows", i, m
+            m = copy.deepcopy(c)
+            m["row_canonical"] = c["row_canonical"].replace(":", ": ", 1)
+            yield f"rows/{c['name']}: row_canonical altered", "rows", i, m
+        else:
+            for cause in causes:
+                if cause != c["not_sent_because"]:
+                    m = copy.deepcopy(c)
+                    m["not_sent_because"] = cause
+                    yield f"rows/{c['name']}: cause flipped to {cause}", "rows", i, m
+            row = {k: _ints(c["item"].get(k)) for k in MEMBER_NAMES}
+            m = dict(copy.deepcopy(base), outcome="sent", row=row,
+                     row_canonical=canonical(row).decode() if not _lone_surrogate(row) else "")
+            yield f"rows/{c['name']}: flipped to sent", "rows", i, m
+    for i, c in enumerate(corpus["config"]):
+        base = {k: c[k] for k in ("name", "note", "document")}
+        alts = [{"valid": False, "rule": r} for r in [CLOUD_REMOVED] + LOAD_RULES] + [
+            {"valid": True, "enabled": False, "kinds": []},
+            {"valid": True, "enabled": True, "kinds": list(KINDS)},
+            {"valid": True, "enabled": True, "kinds": ["tier_c_decisions"]},
+        ]
+        cur = {k: v for k, v in c.items() if k not in base}
+        if cur.get("valid"):
+            alts += [dict(cur, enabled=not cur["enabled"]),
+                     dict(cur, kinds=cur["kinds"][1:]),
+                     dict(cur, kinds=cur["kinds"] + ["site_health"])]
+        for a in alts:
+            if a != cur:
+                yield f"config/{c['name']}: flipped to {a}", "config", i, dict(copy.deepcopy(base), **a)
+
+
+CASE_CHECKERS = {"key_ids": lambda c, s: check_key_id(c), "requests": check_request,
+                 "responses": lambda c, s: check_response(c), "rows": lambda c, s: check_row(c),
+                 "config": lambda c, s: check_config(c)}
+
+
+def run_mutations(corpus: dict, texts: dict[str, str]) -> int:
+    survivors = []
+    counts = {"case": 0, "coverage": 0, "text": 0}
+    secrets = {k["key_id"]: k["secret"] for k in corpus["key_ids"]}
+    base_case = {(sec, i): set(CASE_CHECKERS[sec](c, secrets))
+                 for sec in CASE_CHECKERS for i, c in enumerate(corpus[sec])}
+    for label, sec, i, m in case_mutants(corpus):
+        counts["case"] += 1
+        try:
+            # Refused when the checker's judgement of the case changes.
+            errs = set(CASE_CHECKERS[sec](m, secrets)) ^ base_case[(sec, i)]
+        except Exception as e:  # noqa: BLE001 - a crash is not a refusal
+            errs = []
+            label += f" (crashed: {e!r})"
+        if not errs:
+            survivors.append(label)
+    # Coverage: remove every case that carries each promise.
+    base_cov = set(coverage(corpus))
+    promise_drops = 0
+    for name in [n for n in _promise_names(corpus)]:
+        promise_drops += 1
+        x = _drop_carriers(corpus, name)
+        if not (set(coverage(x)) - base_cov):
+            survivors.append(f"coverage: removing every carrier of {name!r} went unnoticed")
+    counts["coverage"] = promise_drops
+    for label, t in list(text_mutants(texts)) + list(api_mutants(texts)):
+        counts["text"] += 1
+        if t is None:
+            survivors.append(f"{label} (did not apply)")
+            continue
+        if not (check_pins(t) + check_api_members(t)):
+            survivors.append(label)
+    total = sum(counts.values())
+    for s in survivors:
+        print(f"SURVIVED: {s}", file=sys.stderr)
+    summary = (f"{counts['case']} case flips, {counts['coverage']} coverage removals, "
+               f"{counts['text']} text alterations")
+    if survivors:
+        print(f"check-gateway-cloud-hop-vectors-v1 --mutations: {len(survivors)} of {total} mutants survived "
+              f"({summary})", file=sys.stderr)
+        return 1
+    print(f"check-gateway-cloud-hop-vectors-v1 --mutations: all {total} mutants refused ({summary})")
+    return 0
+
+
+def _promise_names(corpus):
+    # Every promise coverage() checks, by name, from an empty corpus's misses.
+    empty = {"key_ids": corpus["key_ids"], "requests": [], "responses": [], "rows": [], "config": []}
+    return [e[len("coverage: no case for "):] for e in coverage(empty)]
+
+
+def _drop_carriers(corpus, name):
+    """Remove, one section at a time, every case whose presence alone satisfies the promise."""
+    sec = name.split(":", 1)[0]
+    x = dict(corpus)
+    keep = []
+    for c in corpus[sec]:
+        alone = dict(corpus)
+        alone[sec] = [c]
+        for other in ("requests", "responses", "rows", "config"):
+            if other != sec:
+                alone[other] = []
+        if f"coverage: no case for {name}" in coverage(alone):
+            keep.append(c)
+    x[sec] = keep
+    return x
+
+
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    args = argv[1:]
+    if args not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        self_test()
+        texts = load_texts()
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"), object_pairs_hook=_no_dup_load,
+                            parse_float=Num, parse_int=int)
+    except (Failure, OSError, ValueError, NotOneObject) as e:
+        print(f"FAIL: {e}", file=sys.stderr)
+        return 1
+    errs = check_pins(texts) + check_api_members(texts) + check(corpus)
+    for e in errs:
+        print(f"FAIL: {e}", file=sys.stderr)
+    if errs:
+        print(f"check-gateway-cloud-hop-vectors-v1: {len(errs)} failures", file=sys.stderr)
+    else:
+        print(f"check-gateway-cloud-hop-vectors-v1: {len(corpus['key_ids'])} key_ids, {len(corpus['requests'])} "
+              f"requests, {len(corpus['responses'])} responses, {len(corpus['rows'])} rows and "
+              f"{len(corpus['config'])} config cases hold against the text; {len(PINS)} sentences pinned")
+    if args == ["--mutations"]:
+        rc = run_mutations(corpus, texts)
+        return 1 if errs else rc
+    return 1 if errs else 0
+
+
+def _no_dup_load(pairs):
+    d = {}
+    for k, v in pairs:
+        if k in d:
+            raise ValueError(f"corpus: duplicate member {k}")
+        d[k] = v
+    return d
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

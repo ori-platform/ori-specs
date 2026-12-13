@@ -64,8 +64,10 @@ whole contract.
 | Firmware telemetry / evidence Layer 1 | [firmware-telemetry/v2.md](firmware-telemetry/v2.md) | `draft` | verifier (runtime) `implemented-unreleased`, `unassessed`, producer (edge-firmware) `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway API | [gateway-api/v1.md](gateway-api/v1.md) | `draft` | runtime `shipped` in v1.0.0, `unassessed`, gateway `implemented-unreleased`, claimed, `unassessed`, consumer (sdk-python) `implemented-unreleased`, `unassessed` | `frozen` (2026-06-04), audit `complete` |
 | Gateway API | [gateway-api/v2.md](gateway-api/v2.md) | `draft` | producer (runtime) `implemented-unreleased`, `unassessed`, gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| Gateway cloud hop | [gateway-cloud-hop/v1.md](gateway-cloud-hop/v1.md) | `draft` | none recorded | `amendable` |
 | Gateway config surface | [gateway-config/v1.md](gateway-config/v1.md) | `draft` | gateway `implemented-unreleased`, `non-conforming` at assessed current snapshot `4c28c93` (1 divergence) | `frozen` (2026-06-09), audit `complete` |
 | Gateway config surface | [gateway-config/v2.md](gateway-config/v2.md) | `draft` | gateway `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `e75a964` (2 divergences, 3 missing requirements, 1 prior assessment); current `97e1b39` unassessed | `frozen` (2026-12-05), audit `pending` |
+| Gateway config surface (next) | [gateway-config/v3.md](gateway-config/v3.md) | `draft` | none recorded | `amendable` |
 | Gateway Evidence Carriage | [gateway-evidence-carriage/v1.md](gateway-evidence-carriage/v1.md) | `draft` | gateway `shipped` in v1.0.0, claimed, `unassessed` | `frozen` (2026-12-05), audit `complete` |
 | Gateway Evidence Carriage (next) | [gateway-evidence-carriage/v2.md](gateway-evidence-carriage/v2.md) | `draft` | none recorded | `amendable` |
 | Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
