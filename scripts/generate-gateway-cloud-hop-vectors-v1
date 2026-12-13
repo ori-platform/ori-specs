@@ -1,0 +1,1308 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate gateway-cloud-hop/v1 vectors.
+
+Writes gateway-cloud-hop/vectors/gateway-cloud-hop-v1.json:
+
+- key_ids: test secrets, each the SHA-256 of a published label written as 64
+  lowercase hexadecimal characters, with the key_id the contract derives;
+- requests: exact request lines, header lists and bodies, each with its HMAC
+  input and Authorization header and the receiver's verdict at checks 1 to 6
+  of Order, for the receiver clock, held credentials and held nonces the case
+  names: its check, HTTP status, reason and the exact response body;
+- responses: a response to a request of known body digest, with the gateway's
+  class, stored or not_stored, and the step of the classing order that decides
+  it;
+- rows: admitted tier_c_decision_log items, with the row the gateway sends or
+  not_sent;
+- config: the gateway-config/v3 cloud_hop load rules 1 to 5, the removed
+  reporting.weekly_report.delivery.cloud key, and accepted cases.
+
+Every refused case is refused for one check alone, except a case that declares
+its precedence: the check that wins and the later checks it also fails. The
+generator judges every case with its own judges and stops if the verdict it
+declares is not the one they reach. The secrets are test values only.
+
+Usage: generate-gateway-cloud-hop-vectors-v1 [--check]
+"""
+
+from __future__ import annotations
+
+import copy
+import decimal
+import hashlib
+import hmac
+import json
+import pathlib
+import re
+import sys
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "gateway-cloud-hop" / "vectors" / "gateway-cloud-hop-v1.json"
+
+METHOD = "POST"
+PATH_SITE_HEALTH = "/v1/gateway/site-health"
+PATH_WEEKLY = "/v1/gateway/weekly-reports"
+PATH_TIER_C = "/v1/gateway/tier-c-decisions"
+KIND_BY_PATH = {PATH_SITE_HEALTH: "site_health", PATH_WEEKLY: "weekly_report", PATH_TIER_C: "tier_c_decisions"}
+HOST = "cloud.example"
+MAX_REQUEST_LINE = 1024
+MAX_HEADERS = 32
+MAX_HEADER_BYTES = 1024
+MAX_BODY = 65536
+MAX_INT = 9007199254740991
+SKEW_MS = 300_000
+CONTENT_TYPE = "application/json"
+KEY_ID_SALT = b"ori.gateway_cloud_sync_key_id.v1"
+KEY_ID_INFO = b"gateway_cloud_sync"
+HMAC_DOMAIN = b"ori.gateway_cloud_sync_request.v1\x00"
+AUTH_PREFIX = "Ori-Hop-HMAC hmac-sha256:"
+T0 = 1_787_000_000_000
+NOW_MS = T0 + 60_000
+
+H_HOST = "Host"
+H_LEN = "Content-Length"
+H_CT = "Content-Type"
+H_CLIENT = "X-Ori-Hop-Client"
+H_KEY = "X-Ori-Hop-Key-Id"
+H_SENT = "X-Ori-Hop-Sent-At-Ms"
+H_NONCE = "X-Ori-Hop-Nonce"
+H_DIGEST = "X-Ori-Hop-Body-Digest"
+H_AUTH = "Authorization"
+REQUIRED = (H_CLIENT, H_KEY, H_SENT, H_NONCE, H_DIGEST, H_AUTH)
+STANDARD = (H_HOST, H_LEN, H_CT)
+
+CLIENT_A = "gateway-site-a"
+CLIENT_B = "gateway-site-b"
+CLIENT_ESCAPED = 'gw "a" \\ 01'
+DEVICE_A = "site-a-edge-01"
+DEVICE_B = "site-a-edge-02"
+
+PRINTABLE_RE = re.compile(r"[\x20-\x7e]{1,128}")
+KEY_ID_RE = re.compile(r"hkdf-sha256:[0-9a-f]{32}")
+SENT_RE = re.compile(r"[1-9][0-9]*")
+DIGITS_RE = re.compile(r"0|[1-9][0-9]*")
+NONCE_RE = re.compile(r"[0-9a-f]{32}")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+AUTH_RE = re.compile(r"Ori-Hop-HMAC hmac-sha256:([0-9a-f]{64})")
+
+
+# --- canonical JSON (gateway-mqtt-canonical-json/v1) ----------------------------------------------------------
+SHORT_ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def canonical_text(value: object) -> str:
+    """Object keys sorted by Unicode scalar value at every level, arrays in caller order, no whitespace, only `"`,
+    `\\` and C0 controls escaped (short forms, else \\u00xx in lowercase hex). This corpus writes integers only."""
+    if value is None:
+        return "null"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        out = []
+        for c in value:
+            if c in SHORT_ESCAPES:
+                out.append(SHORT_ESCAPES[c])
+            elif ord(c) < 0x20:
+                out.append(f"\\u{ord(c):04x}")
+            else:
+                out.append(c)
+        return '"' + "".join(out) + '"'
+    if isinstance(value, list):
+        return "[" + ",".join(canonical_text(v) for v in value) + "]"
+    if isinstance(value, dict):
+        keys = sorted(value, key=lambda k: [ord(c) for c in k])
+        return "{" + ",".join(canonical_text(k) + ":" + canonical_text(value[k]) for k in keys) + "}"
+    raise TypeError(f"no canonical form in this corpus for {type(value).__name__}")
+
+
+def canonical(value: object) -> bytes:
+    ours = canonical_text(value).encode("utf-8")
+    # The contract's own Python equivalent, as a cross-check.
+    theirs = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                        allow_nan=False).encode("utf-8")
+    assert ours == theirs, "the two canonical serialisations disagree"
+    return ours
+
+
+def digest(body: bytes) -> str:
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+# --- secrets and key identifiers ------------------------------------------------------------------------------
+def label(name: str) -> str:
+    return f"ori gateway-cloud-hop/v1 {name} test secret"
+
+
+def secret(name: str) -> str:
+    return hashlib.sha256(label(name).encode("ascii")).hexdigest()
+
+
+def hkdf_sha256(ikm: bytes, salt: bytes, info: bytes, length: int) -> bytes:
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, block, counter = b"", b"", 1
+    while len(out) < length:
+        block = hmac.new(prk, block + info + bytes([counter]), hashlib.sha256).digest()
+        out += block
+        counter += 1
+    return out[:length]
+
+
+def derive_key_id(sec: str) -> str:
+    ikm = sec.encode("utf-8")
+    ours = hkdf_sha256(ikm, KEY_ID_SALT, KEY_ID_INFO, 16)
+    theirs = HKDF(algorithm=hashes.SHA256(), length=16, salt=KEY_ID_SALT, info=KEY_ID_INFO).derive(ikm)
+    assert ours == theirs, "the two HKDF implementations disagree"
+    return "hkdf-sha256:" + ours.hex()
+
+
+SECRET_NAMES = ("gateway-site-a", "gateway-site-b", "gateway-escaped", "unheld")
+SECRETS = {n: secret(n) for n in SECRET_NAMES}
+KEY_IDS = {n: derive_key_id(SECRETS[n]) for n in SECRET_NAMES}
+SECRET_BY_KEY_ID = {KEY_IDS[n]: SECRETS[n] for n in SECRET_NAMES}
+assert len(set(KEY_IDS.values())) == len(KEY_IDS)
+
+# The receiver's held credentials, by client identifier and key_id. "unheld" is held for no client.
+CREDENTIALS = [
+    {"client_id": CLIENT_A, "key_id": KEY_IDS["gateway-site-a"]},
+    {"client_id": CLIENT_B, "key_id": KEY_IDS["gateway-site-b"]},
+    {"client_id": CLIENT_ESCAPED, "key_id": KEY_IDS["gateway-escaped"]},
+]
+
+
+def mac(sec: str, data: bytes) -> str:
+    return hmac.new(sec.encode("utf-8"), data, hashlib.sha256).hexdigest()
+
+
+ZERO_AUTH = AUTH_PREFIX + "0" * 64
+
+
+# --- bodies ---------------------------------------------------------------------------------------------------
+ROW_MEMBERS = {
+    "device_id": "string", "proposal_id": "string", "created_at": "integer", "proposed_action": "string",
+    "operator_decision": "string", "operator_response_channel": "string",
+    "operator_response_received_at_ms": "integer_or_null", "approval_timeout_seconds": "integer",
+    "safe_default_action": "string", "safe_default_used": "boolean", "action_taken": "string",
+    "action_executed": "boolean",
+}
+
+
+def row_obj(device: str = DEVICE_A, **over: object) -> dict:
+    row = {"device_id": device, "proposal_id": "prop-7f3a91c2", "created_at": T0 - 3_600_000,
+           "proposed_action": "open_valve", "operator_decision": "approved", "operator_response_channel": "sms",
+           "operator_response_received_at_ms": T0 - 3_540_000, "approval_timeout_seconds": 300,
+           "safe_default_action": "keep_closed", "safe_default_used": False, "action_taken": "open_valve",
+           "action_executed": True}
+    row.update(over)
+    return row
+
+
+ROW_1 = row_obj()
+ROW_2 = row_obj(proposal_id="prop-8b4c02d7", created_at=T0 - 7_200_000, operator_decision="timeout",
+                operator_response_channel="none", operator_response_received_at_ms=None,
+                safe_default_used=True, action_taken="keep_closed", action_executed=False)
+
+
+def tier_c_obj(*rows: dict) -> dict:
+    return {"items": list(rows) or [ROW_1, ROW_2], "v": 1}
+
+
+def tier_c_body(*rows: dict) -> bytes:
+    return canonical(tier_c_obj(*rows))
+
+
+TIER_C = tier_c_body()
+
+SITE_HEALTH_OBJ = {"devices": [{"device_id": DEVICE_A, "observed": True, "stale": False, "status": "ok"}],
+                   "gateway": {"status": "ok"}, "status": "ok"}
+SITE_HEALTH = canonical(SITE_HEALTH_OBJ)
+
+WEEKLY_OBJ = {"customer_name": "Example Customer", "site_name": "Example Site", "week_start": "2026-08-10",
+              "week_end": "2026-08-16", "actions": {"total": 4}, "tier_c": {"proposals": 2, "approved": 1}}
+# Sent as the gateway serialises it: two-space indented, members in the gateway's order. No canonical form.
+WEEKLY = json.dumps(WEEKLY_OBJ, indent=2).encode("ascii") + b"\n"
+assert WEEKLY != canonical(WEEKLY_OBJ)
+
+
+def padded_site_health(size: int) -> bytes:
+    """A site-health object of exactly `size` bytes, made so by a string member."""
+    base = len(canonical({**SITE_HEALTH_OBJ, "padding": ""}))
+    body = canonical({**SITE_HEALTH_OBJ, "padding": "p" * (size - base)})
+    assert len(body) == size
+    return body
+
+
+# --- the receiver's judges ------------------------------------------------------------------------------------
+class DuplicateMember(Exception):
+    pass
+
+
+def no_duplicates(pairs: list) -> dict:
+    names = [k for k, _ in pairs]
+    if len(set(names)) != len(names):
+        raise DuplicateMember
+    return dict(pairs)
+
+
+def no_constant(name: str) -> object:
+    raise ValueError(f"{name} is not an RFC 8259 value")
+
+
+def parse_object(body: bytes) -> dict | None:
+    """Order's "one JSON object": UTF-8 bytes that parse as exactly one RFC 8259 value, an object, with only
+    whitespace after it, and no object at any depth naming a member twice, names compared after unescaping. A
+    number with a fraction or an exponent is kept as its exact decimal value. None otherwise."""
+    try:
+        obj = json.loads(body.decode("utf-8"), object_pairs_hook=no_duplicates, parse_float=decimal.Decimal,
+                         parse_constant=no_constant)
+    except (UnicodeDecodeError, ValueError, DuplicateMember):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def is_integer(v: object) -> bool:
+    """Tier C decision rows: a JSON number whose value is a whole number in range, judged by its value."""
+    if isinstance(v, bool):
+        return False
+    if isinstance(v, float):
+        v = decimal.Decimal(v)
+    if isinstance(v, decimal.Decimal):
+        if not v.is_finite() or v != v.to_integral_value():
+            return False
+        v = int(v)
+    return isinstance(v, int) and -MAX_INT <= v <= MAX_INT
+
+
+def as_written(v: object) -> object:
+    """An integer judged by its value, written as an integer; every other value unchanged."""
+    if isinstance(v, (float, decimal.Decimal)) and is_integer(v):
+        return int(v)
+    if isinstance(v, list):
+        return [as_written(x) for x in v]
+    if isinstance(v, dict):
+        return {k: as_written(x) for k, x in v.items()}
+    return v
+
+
+def member_ok(kind: str, v: object) -> bool:
+    if kind == "string":
+        return isinstance(v, str)
+    if kind == "boolean":
+        return isinstance(v, bool)
+    if kind == "integer":
+        return is_integer(v)
+    return v is None or is_integer(v)
+
+
+def tier_c_shape(obj: dict) -> bool:
+    if set(obj) != {"v", "items"} or not is_integer(obj["v"]) or obj["v"] != 1:
+        return False
+    items = obj["items"]
+    if not isinstance(items, list) or not items:
+        return False
+    for it in items:
+        if not isinstance(it, dict) or set(it) != set(ROW_MEMBERS):
+            return False
+        if not all(member_ok(t, it[m]) for m, t in ROW_MEMBERS.items()):
+            return False
+    return len({it["device_id"] for it in items}) == 1
+
+
+def check6(kind: str, body: bytes) -> str | None:
+    obj = parse_object(body)
+    if obj is None:
+        return "malformed"
+    if kind != "tier_c_decisions":
+        return None
+    if not tier_c_shape(obj):
+        return "malformed"
+    if canonical(as_written(obj)) != body:
+        return "not_canonical"
+    return None
+
+
+def hmac_input(client: str, key_id: str, sent: int, nonce_: str, bdigest: str, path: str) -> bytes:
+    return HMAC_DOMAIN + canonical({"body_digest": bdigest, "client_id": client, "key_id": key_id, "method": METHOD,
+                                    "nonce": nonce_, "path": path, "sent_at_ms": sent})
+
+
+def failing_checks(req: dict, ctx: dict) -> tuple[list[int], str | None]:
+    """Each check of Order judged on its own, where its inputs exist, so a case can show it is refused for one
+    check alone. Returns the failing checks and check 6's reason."""
+    headers, body = req["headers"], req["body"]
+    fails: list[int] = []
+    if (len(req["request_line"].encode("ascii")) > MAX_REQUEST_LINE or len(headers) > MAX_HEADERS
+            or any(len(f"{k}: {v}".encode()) > MAX_HEADER_BYTES for k, v in headers)
+            or len(body) > MAX_BODY
+            or sum(1 for k, _ in headers if k.lower() == H_LEN.lower()) != 1
+            or any(k.lower() == H_LEN.lower() and v != str(len(body)) for k, v in headers)):
+        fails.append(1)
+    counts: dict = {}
+    for k, v in headers:
+        counts.setdefault(k.lower(), []).append(v)
+    one = {k: counts[k.lower()][0] for k in (H_CT, *REQUIRED) if len(counts.get(k.lower(), [])) == 1}
+    h = {k: one.get(k, "") for k in (H_CT, *REQUIRED)}
+    parts = req["request_line"].split(" ")
+    target = parts[1] if len(parts) == 3 else None
+    sent_ok = SENT_RE.fullmatch(h[H_SENT]) is not None and 1 <= int(h[H_SENT]) <= MAX_INT
+    forms = (len(parts) == 3 and parts[0] == METHOD and target in KIND_BY_PATH
+             and len(one) == 1 + len(REQUIRED) and h[H_CT].lower() == CONTENT_TYPE
+             and PRINTABLE_RE.fullmatch(h[H_CLIENT]) and KEY_ID_RE.fullmatch(h[H_KEY]) and sent_ok
+             and NONCE_RE.fullmatch(h[H_NONCE]) and DIGEST_RE.fullmatch(h[H_DIGEST])
+             and AUTH_RE.fullmatch(h[H_AUTH]))
+    if not forms or h[H_DIGEST] != digest(body):
+        fails.append(2)
+    has = {k: k in one for k in REQUIRED}
+    sent = int(h[H_SENT]) if has[H_SENT] and DIGITS_RE.fullmatch(h[H_SENT]) else None
+    held = [[c["client_id"], c["key_id"]] for c in ctx["held_credentials"]]
+    if has[H_CLIENT] and has[H_KEY] and [h[H_CLIENT], h[H_KEY]] not in held:
+        fails.append(3)
+    # Check 4 judged alone: under the secret the key_id names, over the request target as the path.
+    if all(has.values()) and sent is not None and target in KIND_BY_PATH:
+        sec = SECRET_BY_KEY_ID.get(h[H_KEY])
+        m = AUTH_RE.fullmatch(h[H_AUTH])
+        if sec is None or m is None or not hmac.compare_digest(
+                m.group(1), mac(sec, hmac_input(h[H_CLIENT], h[H_KEY], sent, h[H_NONCE], h[H_DIGEST], target))):
+            fails.append(4)
+    if has[H_CLIENT] and has[H_KEY] and has[H_NONCE] and sent is not None:
+        replayed = [h[H_CLIENT], h[H_KEY], h[H_NONCE]] in ctx["held_nonces"]
+        if abs(sent - ctx["now_ms"]) > SKEW_MS or replayed:
+            fails.append(5)
+    reason = None
+    if target in KIND_BY_PATH:
+        reason = check6(KIND_BY_PATH[target], body)
+        if reason:
+            fails.append(6)
+    return fails, reason
+
+
+# --- requests -------------------------------------------------------------------------------------------------
+def nonce(tag: str) -> str:
+    return hashlib.sha256(f"ori gateway-cloud-hop/v1 nonce {tag}".encode("ascii")).digest()[:16].hex()
+
+
+def build_request(tag: str, *, body: bytes = TIER_C, path: str = PATH_TIER_C, sign_path: str | None = None,
+                  client: str = CLIENT_A, secret_name: str = "gateway-site-a", sent: int = NOW_MS - 2_000,
+                  nonce_: str | None = None, digest_header: str | None = None, sign_with: str | None = None,
+                  over: dict | None = None, drop: tuple = (), extra: tuple = (), request_line: str | None = None,
+                  rename: dict | None = None) -> dict:
+    """A request whose headers are well formed and whose HMAC is over the headers as sent and its path, unless
+    told otherwise. `sign_path` signs for another path than the target, `over` replaces a header's value, `drop`
+    removes a header, `extra` appends (name, value) pairs, and `rename` writes a header under another spelling."""
+    nonce_ = nonce(tag) if nonce_ is None else nonce_
+    values = {H_HOST: HOST, H_LEN: str(len(body)), H_CT: CONTENT_TYPE, H_CLIENT: client,
+              H_KEY: KEY_IDS[secret_name], H_SENT: str(sent), H_NONCE: nonce_,
+              H_DIGEST: digest(body) if digest_header is None else digest_header}
+    values.update({k: v for k, v in (over or {}).items() if k != H_AUTH})
+    data = None
+    required_lower = {k.lower() for k in REQUIRED}
+    single = not (set(drop) & set(REQUIRED)) and not any(n.lower() in required_lower for n, _ in extra)
+    if single and DIGITS_RE.fullmatch(values[H_SENT]):
+        data = hmac_input(values[H_CLIENT], values[H_KEY], int(values[H_SENT]), values[H_NONCE], values[H_DIGEST],
+                          sign_path or path)
+    if over and H_AUTH in over:
+        values[H_AUTH] = over[H_AUTH]
+    elif data is None:
+        values[H_AUTH] = ZERO_AUTH
+    else:
+        values[H_AUTH] = AUTH_PREFIX + mac(SECRETS[sign_with or secret_name], data)
+    names = rename or {}
+    headers = [[names.get(k, k), values[k]] for k in (*STANDARD, *REQUIRED) if k not in drop]
+    headers += [list(p) for p in extra]
+    return {"request_line": request_line or f"{METHOD} {path} HTTP/1.1", "headers": headers, "body": body,
+            "hmac_input": data}
+
+
+def response_for(check: int | None, reason: str | None) -> tuple[int, str, str]:
+    if check is None:
+        return 200, "stored", ""
+    if check in (1, 2):
+        return 400, "refused", ""
+    if check in (3, 4, 5):
+        return 401, "refused", ""
+    return 400, "refused", reason or ""
+
+
+REQUEST_CASES: list[dict] = []
+
+
+def rq(name: str, note: str, req: dict, check: int | None, *, also: tuple = (), held_nonces: tuple = (),
+       now_ms: int = NOW_MS) -> None:
+    ctx = {"now_ms": now_ms, "held_credentials": copy.deepcopy(CREDENTIALS),
+           "held_nonces": [list(t) for t in held_nonces]}
+    fails, reason6 = failing_checks(req, ctx)
+    expected = ([check] if check else []) + list(also)
+    assert fails == expected, (name, fails, expected)
+    status, outcome, reason = response_for(check, reason6 if check == 6 else None)
+    authenticated = check is None or check == 6
+    response: dict = {"outcome": outcome, "reason": reason, "v": 1}
+    if authenticated:
+        response["body_digest"] = digest(req["body"])
+    request: dict = {"request_line": req["request_line"], "headers": req["headers"]}
+    try:
+        request["body"] = req["body"].decode("utf-8")
+    except UnicodeDecodeError:
+        request["body_hex"] = req["body"].hex()
+    request["body_length"] = len(req["body"])
+    request["body_sha256"] = digest(req["body"])
+    case: dict = {"name": name, "note": note, "receiver": ctx, "request": request}
+    if req["hmac_input"] is not None:
+        case["hmac_input_hex"] = req["hmac_input"].hex()
+    v: dict = {"outcome": "accepted" if check is None else "refused", "check": check, "status": status,
+               "authenticated": authenticated, "response_body": canonical(response).decode("utf-8")}
+    if check is not None:
+        v["reason"] = reason
+    if also:
+        v["precedence"] = {"wins": check, "also_fails": list(also)}
+    case["verdict"] = v
+    REQUEST_CASES.append(case)
+
+
+def requests_accepted() -> None:
+    rq("accepted_site_health", "A site-health projection, sent 2000 ms before the receiver's clock. Its content is "
+       "illustrative only: the projection's own content has no corpus case.",
+       build_request("accepted_site_health", body=SITE_HEALTH, path=PATH_SITE_HEALTH), None)
+    rq("accepted_weekly_report", "A weekly report as the gateway serialises it, indented and not in canonical "
+       "form: the digest covers the bytes as sent, and no canonical form is required. Its content is illustrative "
+       "only.", build_request("accepted_weekly_report", body=WEEKLY, path=PATH_WEEKLY), None)
+    rq("accepted_tier_c_decisions", "One page of two rows of one device, as the canonical bytes of {v, items}.",
+       build_request("accepted_tier_c_decisions"), None)
+    rq("accepted_tier_c_one_row", "A page of one row, the least items allows.",
+       build_request("accepted_tier_c_one_row", body=tier_c_body(ROW_2)), None)
+    rq("accepted_client_b", "The second client, under its own secret.",
+       build_request("accepted_client_b", client=CLIENT_B, secret_name="gateway-site-b"), None)
+    rq("accepted_client_id_escaped", "A client identifier with a space, a quotation mark and a backslash, all "
+       "printable ASCII: its HMAC input carries them escaped under gateway-mqtt-canonical-json/v1.",
+       build_request("accepted_client_id_escaped", client=CLIENT_ESCAPED, secret_name="gateway-escaped"), None)
+    rq("accepted_skew_at_bound_past", "sent_at_ms exactly 300000 ms before the receiver's clock: within the bound.",
+       build_request("accepted_skew_at_bound_past", sent=NOW_MS - SKEW_MS), None)
+    rq("accepted_skew_at_bound_future", "sent_at_ms exactly 300000 ms after the receiver's clock: within the bound.",
+       build_request("accepted_skew_at_bound_future", sent=NOW_MS + SKEW_MS), None)
+    rq("accepted_retry", "A retry of accepted_tier_c_decisions: the same body and digest under a fresh "
+       "sent_at_ms, nonce and HMAC, with the first request's nonce already reserved.",
+       build_request("accepted_retry", sent=NOW_MS - 1_000), None,
+       held_nonces=((CLIENT_A, KEY_IDS["gateway-site-a"], nonce("accepted_tier_c_decisions")),))
+    shared = nonce("shared_nonce")
+    rq("accepted_nonce_reserved_for_other_client", "The nonce is already reserved, but under another (client_id, "
+       "key_id): the reservation is of the triple, so this is no replay.",
+       build_request("accepted_nonce_reserved_for_other_client", nonce_=shared), None,
+       held_nonces=((CLIENT_B, KEY_IDS["gateway-site-b"], shared),))
+    rq("accepted_body_65536_bytes", "A site-health object of exactly 65536 bytes, the bound.",
+       build_request("accepted_body_65536_bytes", body=padded_site_health(MAX_BODY), path=PATH_SITE_HEALTH), None)
+    pads = tuple((f"X-Pad-{i:02d}", "p") for i in range(MAX_HEADERS - len(STANDARD) - len(REQUIRED)))
+    rq("accepted_32_headers", "Host, Content-Length, Content-Type, the six required headers and 23 others: 32 "
+       "headers, the bound.", build_request("accepted_32_headers", extra=pads), None)
+    rq("accepted_header_1024_bytes", "One header of exactly 1024 bytes, counted as its name, `: ` and its value.",
+       build_request("accepted_header_1024_bytes", extra=(("X-Pad", "p" * (MAX_HEADER_BYTES - len("X-Pad: "))),)),
+       None)
+    rq("accepted_content_type_other_case", "Content-Type Application/JSON: the media type is compared without "
+       "regard to case.", build_request("accepted_content_type_other_case", over={H_CT: "Application/JSON"}), None)
+    rq("accepted_header_names_other_case", "Required headers named in other case: x-ori-hop-nonce and "
+       "AUTHORIZATION. Names are compared without regard to case.",
+       build_request("accepted_header_names_other_case", rename={H_NONCE: "x-ori-hop-nonce",
+                                                                  H_AUTH: "AUTHORIZATION"}), None)
+
+
+def requests_refused() -> None:
+    # Check 1.
+    pads = tuple((f"X-Pad-{i:02d}", "p") for i in range(MAX_HEADERS + 1 - len(STANDARD) - len(REQUIRED)))
+    rq("check1_33_headers", "33 headers, Host and Content-Length counted, one past the bound; every required "
+       "header is present once and well formed.", build_request("check1_33_headers", extra=pads), 1)
+    rq("check1_header_over_1024_bytes", "One header of 1025 bytes, counted as its name, `: ` and its value.",
+       build_request("check1_header_over_1024_bytes",
+                     extra=(("X-Pad", "p" * (MAX_HEADER_BYTES + 1 - len("X-Pad: "))),)), 1)
+    rq("check1_body_over_65536_bytes", "A site-health object of 65537 bytes, one past the bound; its digest header "
+       "and HMAC are over those bytes, and it is one JSON object, so check 6 would pass.",
+       build_request("check1_body_over_65536_bytes", body=padded_site_health(MAX_BODY + 1),
+                     path=PATH_SITE_HEALTH), 1)
+    rq("check1_content_length_absent", "No Content-Length header: it must be present, and equal to the body's "
+       "length.", build_request("check1_content_length_absent", drop=(H_LEN,)), 1)
+    rq("check1_content_length_twice", "Content-Length twice, both equal to the body's length: exactly one is "
+       "allowed.", build_request("check1_content_length_twice", extra=((H_LEN, str(len(TIER_C))),)), 1)
+    rq("check1_content_length_mismatch", "Content-Length one more than the body's length.",
+       build_request("check1_content_length_mismatch", over={H_LEN: str(len(TIER_C) + 1)}), 1)
+    # Check 2.
+    rq("check2_digest_mismatch", "A well-formed X-Ori-Hop-Body-Digest over other bytes than the body, and an HMAC "
+       "over the header as sent: only the recomputed digest refuses it.",
+       build_request("check2_digest_mismatch", digest_header=digest(tier_c_body(ROW_1))), 2)
+    rq("check2_content_type_twice", "Content-Type twice, both application/json: exactly one is allowed.",
+       build_request("check2_content_type_twice", extra=((H_CT, CONTENT_TYPE),)), 2)
+    rq("check2_content_type_other", "Content-Type text/plain.",
+       build_request("check2_content_type_other", over={H_CT: "text/plain"}), 2)
+    rq("check2_content_type_parameter", "Content-Type application/json with a charset parameter: the media type "
+       "takes no parameters.", build_request("check2_content_type_parameter",
+                                             over={H_CT: "application/json; charset=utf-8"}), 2)
+    rq("check2_query", "The request target is the kind's path with a query: not exactly one of the three paths. "
+       "No path of Kinds is the target, so no HMAC input over it is judged.",
+       build_request("check2_query", request_line=f"{METHOD} {PATH_TIER_C}?page=1 HTTP/1.1"), 2)
+    rq("check2_path_unknown", "The request target /v1/gateway/action-log, which is none of the three paths.",
+       build_request("check2_path_unknown", request_line=f"{METHOD} /v1/gateway/action-log HTTP/1.1"), 2)
+    rq("check2_method_put", "The method PUT on the exact path; the HMAC input names POST, as it always does.",
+       build_request("check2_method_put", request_line=f"PUT {PATH_TIER_C} HTTP/1.1"), 2)
+    rq("check2_method_lower", "The method post in lower case: HTTP methods are case-sensitive, so not POST.",
+       build_request("check2_method_lower", request_line=f"post {PATH_TIER_C} HTTP/1.1"), 2)
+    rq("check2_nonce_upper", "An X-Ori-Hop-Nonce in upper-case hexadecimal, with an HMAC over the header as sent.",
+       build_request("check2_nonce_upper", nonce_=nonce("check2_nonce_upper").upper()), 2)
+    rq("check2_nonce_short", "An X-Ori-Hop-Nonce of 30 hexadecimal characters.",
+       build_request("check2_nonce_short", nonce_=nonce("check2_nonce_short")[:30]), 2)
+    rq("check2_digest_upper", "An X-Ori-Hop-Body-Digest in upper-case hexadecimal.",
+       build_request("check2_digest_upper", digest_header="sha256:" + hashlib.sha256(TIER_C).hexdigest().upper()),
+       2)
+    rq("check2_sent_leading_zero", "X-Ori-Hop-Sent-At-Ms with a leading zero: no integer's own spelling, so "
+       "neither the HMAC input nor freshness has a sent_at_ms, and Authorization is a fixed well-formed value.",
+       build_request("check2_sent_leading_zero", over={H_SENT: "0" + str(NOW_MS - 2_000), H_AUTH: ZERO_AUTH}), 2)
+    rq("check2_authorization_missing", "No Authorization header: no HMAC input exists, and neither check 4 nor "
+       "check 5 judged on it.", build_request("check2_authorization_missing", drop=(H_AUTH,)), 2)
+    rq("check2_nonce_twice", "X-Ori-Hop-Nonce twice, once in other case: names compared without regard to case "
+       "are one header, present twice. No HMAC input exists.",
+       build_request("check2_nonce_twice", extra=(("x-ori-hop-nonce", nonce("check2_nonce_twice_b")),)), 2)
+    rq("check2_client_129", "An X-Ori-Hop-Client of 129 characters, one past the bound. The receiver holds no such "
+       "client, so check 3 would refuse it too; check 2 is first.",
+       build_request("check2_client_129", client="g" * 129), 2, also=(3,))
+    # Check 3.
+    rq("check3_key_id_unheld", "A well-formed key_id the receiver holds for no client, with a valid HMAC under the "
+       "secret it derives from: the credential is selected by (client_id, key_id), never by trial verification.",
+       build_request("check3_key_id_unheld", secret_name="unheld"), 3)
+    rq("check3_key_id_of_other_client", "Client A's request under client B's key_id and a valid HMAC under B's "
+       "secret: a key_id held for another client selects nothing.",
+       build_request("check3_key_id_of_other_client", secret_name="gateway-site-b"), 3)
+    # Check 4.
+    rq("check4_hmac_other_secret", "An HMAC under client B's secret beside client A's key_id.",
+       build_request("check4_hmac_other_secret", sign_with="gateway-site-b"), 4)
+    auth = build_request("check4_hmac_flipped")["headers"][-1][1]
+    rq("check4_hmac_flipped", "The right HMAC with its last hexadecimal character changed.",
+       build_request("check4_hmac_flipped", over={H_AUTH: auth[:-1] + ("0" if auth[-1] != "0" else "1")}), 4)
+    rq("check4_signed_for_other_path", "A tier_c_decisions page signed for /v1/gateway/tier-c-decisions and sent "
+       "to /v1/gateway/site-health. The target is one of the three paths and the body is one JSON object, so only "
+       "the HMAC, whose input binds the request target, refuses it.",
+       build_request("check4_signed_for_other_path", path=PATH_SITE_HEALTH, sign_path=PATH_TIER_C), 4)
+    rq("check4_hmac_raw_secret_key", "An HMAC keyed with the secret's 32 decoded bytes rather than its 64-character "
+       "UTF-8 text.", build_request("check4_hmac_raw_secret_key", over={H_AUTH: AUTH_PREFIX + hmac.new(
+           bytes.fromhex(SECRETS["gateway-site-a"]), hmac_input(
+               CLIENT_A, KEY_IDS["gateway-site-a"], NOW_MS - 2_000, nonce("check4_hmac_raw_secret_key"),
+               digest(TIER_C), PATH_TIER_C), hashlib.sha256).hexdigest()}), 4)
+    # Check 5.
+    rq("check5_skew_past_bound_past", "sent_at_ms 300001 ms before the receiver's clock, one past the bound.",
+       build_request("check5_skew_past_bound_past", sent=NOW_MS - SKEW_MS - 1), 5)
+    rq("check5_skew_past_bound_future", "sent_at_ms 300001 ms after the receiver's clock, one past the bound.",
+       build_request("check5_skew_past_bound_future", sent=NOW_MS + SKEW_MS + 1), 5)
+    n = nonce("check5_nonce_reused")
+    rq("check5_nonce_reused", "A nonce already reserved under this (client_id, key_id), with a fresh sent_at_ms "
+       "and a valid HMAC: a transport replay.",
+       build_request("check5_nonce_reused", nonce_=n, sent=NOW_MS - 500), 5,
+       held_nonces=((CLIENT_A, KEY_IDS["gateway-site-a"], n),))
+    # Check 6: site_health and weekly_report.
+    dup_health = SITE_HEALTH[:-1] + b',"status":"ok"}'
+    rq("check6_site_health_member_twice", "A site-health body naming `status` twice.",
+       build_request("check6_site_health_member_twice", body=dup_health, path=PATH_SITE_HEALTH), 6)
+    rq("check6_site_health_not_json", "A site-health body that is not JSON.",
+       build_request("check6_site_health_not_json", body=b"site health ok", path=PATH_SITE_HEALTH), 6)
+    nested_dup = SITE_HEALTH.replace(b'"status":"ok"}]', b'"status":"ok","status":"ok"}]', 1)
+    assert nested_dup != SITE_HEALTH
+    rq("check6_site_health_nested_member_twice", "A site-health body whose device object, inside an array, names "
+       "`status` twice: no object at any depth names a member twice.",
+       build_request("check6_site_health_nested_member_twice", body=nested_dup, path=PATH_SITE_HEALTH), 6)
+    escaped_dup = SITE_HEALTH[:-1] + b',"st\\u0061tus":"ok"}'
+    assert parse_object(escaped_dup) is None and json.loads(escaped_dup.replace(b"\\u0061", b"x"))
+    rq("check6_site_health_member_twice_escaped", "A site-health body naming `status` and `st\\u0061tus`: names "
+       "are compared after unescaping, so `status` is named twice.",
+       build_request("check6_site_health_member_twice_escaped", body=escaped_dup, path=PATH_SITE_HEALTH), 6)
+    rq("check6_site_health_trailing_data", "A site-health object followed by `{}`: more than one value.",
+       build_request("check6_site_health_trailing_data", body=SITE_HEALTH + b"{}", path=PATH_SITE_HEALTH), 6)
+    rq("accepted_site_health_trailing_whitespace", "A site-health object followed by a line feed and spaces: only "
+       "whitespace after the value.", build_request("accepted_site_health_trailing_whitespace",
+                                                    body=SITE_HEALTH + b"\n  ", path=PATH_SITE_HEALTH), None)
+    bad_utf8 = WEEKLY.replace(b"Example Site", b"Example \xffSite", 1)
+    rq("check6_weekly_report_invalid_utf8", "A weekly report holding the byte 0xFF inside a string: not UTF-8. The "
+       "body is given as hex.", build_request("check6_weekly_report_invalid_utf8", body=bad_utf8, path=PATH_WEEKLY), 6)
+    rq("check6_weekly_report_nan", "A weekly report with a member valued NaN, which is no RFC 8259 value.",
+       build_request("check6_weekly_report_nan", body=WEEKLY.replace(b'"total": 4', b'"total": NaN', 1),
+                     path=PATH_WEEKLY), 6)
+    rq("check6_weekly_report_not_object", "A weekly report wrapped in a JSON array: not one JSON object.",
+       build_request("check6_weekly_report_not_object", body=b"[" + canonical(WEEKLY_OBJ) + b"]", path=PATH_WEEKLY),
+       6)
+    # Check 6: tier_c_decisions, malformed.
+    tc = "check6_tier_c_"
+    rq(tc + "malformed_not_json", "A tier_c_decisions body that is not JSON.",
+       build_request(tc + "malformed_not_json", body=b"tier c rows"), 6)
+    rq(tc + "malformed_not_object", "The page's items array alone, not one JSON object.",
+       build_request(tc + "malformed_not_object", body=canonical([ROW_1, ROW_2])), 6)
+    rq(tc + "malformed_member_twice", "The page with `v` written twice.",
+       build_request(tc + "malformed_member_twice", body=TIER_C[:-1] + b',"v":1}'), 6)
+    rq(tc + "malformed_items_empty", "items is an empty array: a page holds 1 or more rows.",
+       build_request(tc + "malformed_items_empty", body=canonical({"items": [], "v": 1})), 6)
+    rq(tc + "malformed_v_string", "v is the string \"1\", not the integer 1.",
+       build_request(tc + "malformed_v_string", body=canonical({"items": [ROW_1, ROW_2], "v": "1"})), 6)
+    rq(tc + "malformed_extra_page_member", "The page carries a third member, `device_id`.",
+       build_request(tc + "malformed_extra_page_member", body=canonical({**tier_c_obj(), "device_id": DEVICE_A})),
+       6)
+    rq(tc + "malformed_row_member_absent", "A row without `action_executed`.",
+       build_request(tc + "malformed_row_member_absent", body=tier_c_body(
+           {k: v for k, v in ROW_1.items() if k != "action_executed"})), 6)
+    rq(tc + "malformed_row_extra_member", "A row carrying `site_type` beyond the twelve members.",
+       build_request(tc + "malformed_row_extra_member", body=tier_c_body({**ROW_1, "site_type": "farm"})), 6)
+    rq(tc + "malformed_type_boolean_string", "A row whose safe_default_used is the string \"false\": a member's "
+       "type is part of the shape.", build_request(tc + "malformed_type_boolean_string",
+                                                  body=tier_c_body({**ROW_1, "safe_default_used": "false"})), 6)
+    rq(tc + "malformed_type_null_integer", "A row whose approval_timeout_seconds is null, where only an integer is "
+       "allowed.", build_request(tc + "malformed_type_null_integer",
+                                 body=tier_c_body({**ROW_1, "approval_timeout_seconds": None})), 6)
+    frac = TIER_C.replace(b'"approval_timeout_seconds":300,', b'"approval_timeout_seconds":300.5,', 1)
+    assert frac != TIER_C
+    rq(tc + "malformed_type_fraction", "A row whose approval_timeout_seconds is 300.5, a number that is no whole "
+       "number.", build_request(tc + "malformed_type_fraction", body=frac), 6)
+    rq(tc + "malformed_integer_out_of_range", "A row whose created_at is 9007199254740992, one past the range: an "
+       "integer's range is part of the shape.", build_request(tc + "malformed_integer_out_of_range",
+                                                             body=tier_c_body({**ROW_1, "created_at": MAX_INT + 1})),
+       6)
+    rq(tc + "malformed_two_devices", "A page whose two rows name two devices: every item of a page names the same "
+       "device_id.", build_request(tc + "malformed_two_devices", body=tier_c_body(ROW_1, row_obj(DEVICE_B))), 6)
+    # Check 6: tier_c_decisions, not canonical.
+    pretty = json.dumps(tier_c_obj(), sort_keys=True, indent=1).encode("ascii")
+    rq(tc + "not_canonical_whitespace", "The page of accepted_tier_c_decisions, indented: its shape holds, but it "
+       "is not its canonical bytes.", build_request(tc + "not_canonical_whitespace", body=pretty), 6)
+    unsorted = json.dumps({"v": 1, "items": [ROW_1, ROW_2]}, separators=(",", ":")).encode("ascii")
+    rq(tc + "not_canonical_member_order", "The page with `v` before `items` and each row's members in "
+       "unsorted order.", build_request(tc + "not_canonical_member_order", body=unsorted), 6)
+    escaped = TIER_C.replace(b'"open_valve"', b'"open\\u005fvalve"', 1)
+    assert escaped != TIER_C and json.loads(escaped) == json.loads(TIER_C)
+    rq(tc + "not_canonical_escape", "The page with `_` in one string written as the escape \\u005f: the same "
+       "value, not its canonical bytes.", build_request(tc + "not_canonical_escape", body=escaped), 6)
+    point = TIER_C.replace(b'"approval_timeout_seconds":300,', b'"approval_timeout_seconds":300.0,', 1)
+    assert point != TIER_C
+    rq(tc + "not_canonical_integer_fraction", "A row whose approval_timeout_seconds is written 300.0: the integer "
+       "300, so the shape holds, but not its canonical bytes.", build_request(tc + "not_canonical_integer_fraction",
+                                                                             body=point), 6)
+    created = str(ROW_1["created_at"]).encode()
+    expo = TIER_C.replace(b'"created_at":' + created, b'"created_at":' + created.rstrip(b"0") + b"e"
+                          + str(len(created) - len(created.rstrip(b"0"))).encode(), 1)
+    assert expo != TIER_C and json.loads(expo, parse_float=decimal.Decimal) == json.loads(TIER_C)
+    rq(tc + "not_canonical_integer_exponent", f"A row whose created_at is written with an exponent, "
+       f"{(created.rstrip(b'0') + b'e' + str(len(created) - len(created.rstrip(b'0'))).encode()).decode()}: the "
+       "same integer, so the shape holds, but not its canonical bytes.",
+       build_request(tc + "not_canonical_integer_exponent", body=expo), 6)
+    rq(tc + "not_canonical_v_fraction", "The page with v written 1.0: the integer 1 by value, not canonical.",
+       build_request(tc + "not_canonical_v_fraction", body=TIER_C[:-2] + b"1.0}"), 6)
+    # Precedence.
+    rq("precedence_1_over_2", "33 headers and an upper-case nonce: check 1 is first.",
+       build_request("precedence_1_over_2", extra=pads, nonce_=nonce("precedence_1_over_2").upper()), 1, also=(2,))
+    rq("precedence_2_over_3", "A body digest that does not match, under a key_id the receiver does not hold: "
+       "check 2 is first.", build_request("precedence_2_over_3", secret_name="unheld",
+                                          digest_header=digest(tier_c_body(ROW_1))), 2, also=(3,))
+    rq("precedence_3_over_4", "A key_id the receiver does not hold and an HMAC under another secret: check 3 is "
+       "first, and the HMAC is never tried.", build_request("precedence_3_over_4", secret_name="unheld",
+                                                             sign_with="gateway-site-a"), 3, also=(4,))
+    rq("precedence_4_over_5", "An invalid HMAC on a request one past the skew bound: check 4 is first.",
+       build_request("precedence_4_over_5", sent=NOW_MS - SKEW_MS - 1, sign_with="gateway-site-b"), 4, also=(5,))
+    rq("precedence_5_over_6", "A stale request whose tier_c_decisions body is not canonical: check 5 is first, "
+       "and its response is unauthenticated.",
+       build_request("precedence_5_over_6", body=pretty, sent=NOW_MS + SKEW_MS + 1), 5, also=(6,))
+    rq("precedence_6_malformed_over_not_canonical", "A page naming two devices, indented: it breaks the shape, so "
+       "it is malformed, and is never judged for canonical bytes.",
+       build_request("precedence_6_malformed_over_not_canonical", body=json.dumps(
+           tier_c_obj(ROW_1, row_obj(DEVICE_B)), sort_keys=True, indent=1).encode("ascii")), 6)
+
+
+# --- responses ------------------------------------------------------------------------------------------------
+# The authenticated form's rows: (status, outcome) and the reasons each names. The rows whose reason is "" at 400
+# and 401 are the unauthenticated form's, and a three-member response is classed before any row is read.
+ROW_REASONS = {(200, "stored"): ("",), (400, "refused"): ("malformed", "not_canonical"),
+               (429, "retry_later"): ("",), (503, "retry_later"): ("",)}
+REQ_DIGEST = digest(TIER_C)
+OTHER_DIGEST = digest(tier_c_body(ROW_1))
+RESPONSE_CASES: list[dict] = []
+
+
+def classify(body: str, status: int, request_digest: str) -> tuple[str, int, str]:
+    """Response: the class and the step of the classing order that decides it, with its name."""
+    try:
+        obj = json.loads(body, object_pairs_hook=no_duplicates, parse_constant=no_constant)
+    except (ValueError, DuplicateMember):
+        return "not_stored", 1, "does_not_parse"
+    if not isinstance(obj, dict):
+        return "not_stored", 1, "does_not_parse"
+
+    def typed(o: dict) -> bool:
+        # `v` is the integer 1, with no fraction or exponent: a float 1.0 or a string "1" is another type.
+        return (type(o.get("v")) is int and o["v"] == 1 and isinstance(o.get("outcome"), str)
+                and isinstance(o.get("reason"), str))
+    if set(obj) == {"v", "outcome", "reason"} and typed(obj):
+        return "not_stored", 2, "unauthenticated"
+    if set(obj) != {"v", "outcome", "reason", "body_digest"} or not typed(obj) \
+            or not isinstance(obj["body_digest"], str) or not DIGEST_RE.fullmatch(obj["body_digest"]):
+        return "not_stored", 1, "does_not_parse"
+    if obj["body_digest"] != request_digest:
+        return "not_stored", 3, "another_digest"
+    pair = (status, obj["outcome"])
+    if pair not in ROW_REASONS:
+        return "not_stored", 4, "unpaired"
+    if obj["reason"] not in ROW_REASONS[pair]:
+        return "not_stored", 5, "does_not_parse"
+    return ("stored" if pair == (200, "stored") else "not_stored"), 6, "row"
+
+
+def resp_body(outcome: str, reason: str = "", bdigest: str | None = REQ_DIGEST, **extra: object) -> str:
+    obj: dict = {"outcome": outcome, "reason": reason, "v": 1, **extra}
+    if bdigest is not None:
+        obj["body_digest"] = bdigest
+    return canonical(obj).decode("utf-8")
+
+
+def rs(name: str, note: str, status: int, body: str, cls: str, step: int, *, row: str | None = None,
+       headers: dict | None = None) -> None:
+    got = classify(body, status, REQ_DIGEST)
+    assert got[:2] == (cls, step), (name, got, cls, step)
+    case: dict = {"name": name, "note": note, "request_digest": REQ_DIGEST, "response": {
+        "status": status, "headers": {"Content-Type": "application/json", **(headers or {})}, "body": body},
+        "class": cls, "step": step, "classed_as": got[2]}
+    if row is not None:
+        case["row"] = row
+    RESPONSE_CASES.append(case)
+
+
+def responses_corpus() -> None:
+    # Each row of the table.
+    rs("row_200_stored", "ori-cloud holds the body's content durably.", 200, resp_body("stored"), "stored", 6,
+       row="200 stored")
+    rs("row_400_refused_unauthenticated", "A 400 from check 1 or 2: the unauthenticated form, exactly v, outcome "
+       "refused and an empty reason, with no body_digest.", 400, resp_body("refused", bdigest=None), "not_stored", 2,
+       row="400 refused \"\"")
+    rs("row_400_refused_malformed", "An authenticated 400 from check 6, naming the request's digest.", 400,
+       resp_body("refused", "malformed"), "not_stored", 6, row="400 refused malformed")
+    rs("row_400_refused_not_canonical", "An authenticated 400 from check 6, not_canonical, naming the request's "
+       "digest.", 400, resp_body("refused", "not_canonical"), "not_stored", 6, row="400 refused not_canonical")
+    rs("row_401_refused", "Transport authentication failed at check 3, 4 or 5: the unauthenticated form.", 401,
+       resp_body("refused", bdigest=None), "not_stored", 2, row="401 refused \"\"")
+    rs("row_429_retry_later", "A rate limit, with Retry-After.", 429, resp_body("retry_later"), "not_stored", 6,
+       row="429 retry_later", headers={"Retry-After": "30"})
+    rs("row_503_retry_later", "The receiver cannot commit durably.", 503, resp_body("retry_later"), "not_stored", 6,
+       row="503 retry_later")
+    rs("row_200_stored_parsed_not_bytes", "200 stored with whitespace and its members out of order: judged by its "
+       "members and their types, not by its bytes.", 200,
+       '{"v": 1, "body_digest": "' + REQ_DIGEST + '", "reason": "", "outcome": "stored"}', "stored", 6,
+       row="200 stored")
+    # Another digest.
+    rs("another_digest_stored", "200 stored naming another body's digest.", 200,
+       resp_body("stored", bdigest=OTHER_DIGEST), "not_stored", 3)
+    rs("another_digest_400_malformed", "An authenticated 400 malformed naming another body's digest.", 400,
+       resp_body("refused", "malformed", OTHER_DIGEST), "not_stored", 3)
+    # Does not parse: form and types.
+    for name, note, o, r, v in (
+        ("does_not_parse_v_string", "200 stored with v the string \"1\".", '"stored"', '""', '"1"'),
+        ("does_not_parse_v_fraction", "200 stored with v written 1.0: not the integer 1 written with no fraction.",
+         '"stored"', '""', "1.0"),
+        ("does_not_parse_reason_null", "200 stored with reason null, not a string.", '"stored"', "null", "1"),
+        ("does_not_parse_outcome_null", "200 with outcome null, not a string.", "null", '""', "1"),
+    ):
+        rs(name, note, 200, f'{{"body_digest":"{REQ_DIGEST}","outcome":{o},"reason":{r},"v":{v}}}', "not_stored",
+           1)
+    rs("does_not_parse_unauthenticated_reason_null", "A 401 of three members whose reason is null, not a string.",
+       401, '{"outcome":"refused","reason":null,"v":1}', "not_stored", 1)
+    rs("does_not_parse_unauthenticated_v_fraction", "A 400 of three members with v written 1.0.", 400,
+       '{"outcome":"refused","reason":"","v":1.0}', "not_stored", 1)
+    rs("does_not_parse_truncated", "A 200 body cut short.", 200, resp_body("stored")[:-1], "not_stored", 1)
+    rs("does_not_parse_empty", "A 200 with an empty body.", 200, "", "not_stored", 1)
+    rs("does_not_parse_text", "A 200 with a body that is not JSON.", 200, "OK", "not_stored", 1)
+    rs("does_not_parse_not_object", "A 200 whose body is a JSON array holding the response object.", 200,
+       "[" + resp_body("stored") + "]", "not_stored", 1)
+    rs("does_not_parse_extra_member", "200 stored with a fifth member: neither form's members.", 200,
+       resp_body("stored", held=True), "not_stored", 1)
+    rs("does_not_parse_outcome_absent", "200 with body_digest, reason and v but no outcome: neither form's "
+       "members.", 200, canonical({"body_digest": REQ_DIGEST, "reason": "", "v": 1}).decode(), "not_stored", 1)
+    rs("does_not_parse_digest_number", "200 stored whose body_digest is a number, not a string.", 200,
+       '{"body_digest":1,"outcome":"stored","reason":"","v":1}', "not_stored", 1)
+    # Does not parse: a reason its row does not name (step 5).
+    rs("reason_not_named_200_stored", "200 stored with reason malformed: the stored row names only an empty "
+       "reason.", 200, resp_body("stored", "malformed"), "not_stored", 5)
+    rs("reason_not_named_400_refused", "400 refused, naming the request's digest, with reason not_owned, which no "
+       "row names.", 400, resp_body("refused", "not_owned"), "not_stored", 5)
+    rs("reason_not_named_429", "429 retry_later with reason rate_limited: its row names only an empty reason.",
+       429, resp_body("retry_later", "rate_limited"), "not_stored", 5, headers={"Retry-After": "30"})
+    rs("reason_not_named_503", "503 retry_later with reason malformed.", 503, resp_body("retry_later", "malformed"),
+       "not_stored", 5)
+    # Unpaired.
+    rs("unpaired_200_refused", "200 with outcome refused: the table pairs 200 with no refused row.", 200,
+       resp_body("refused", "malformed"), "not_stored", 4)
+    rs("unpaired_200_retry_later", "200 with outcome retry_later.", 200, resp_body("retry_later"), "not_stored", 4)
+    rs("unpaired_201_stored", "201 with outcome stored: a status the table does not hold.", 201,
+       resp_body("stored"), "not_stored", 4)
+    rs("unpaired_400_stored", "400 with outcome stored, naming the request's digest.", 400, resp_body("stored"),
+       "not_stored", 4)
+    rs("unpaired_429_stored", "429 with outcome stored.", 429, resp_body("stored"), "not_stored", 4)
+    rs("unpaired_500_retry_later", "500 with outcome retry_later: a status the table does not hold.", 500,
+       resp_body("retry_later"), "not_stored", 4)
+    rs("unpaired_200_outcome_unknown", "200 with outcome duplicate, a string no row names: the table pairs 200 "
+       "with no row of that outcome.", 200, resp_body("duplicate"), "not_stored", 4)
+    rs("does_not_parse_v_2", "200 stored with v 2: v is the integer 1.", 200,
+       canonical({"body_digest": REQ_DIGEST, "outcome": "stored", "reason": "", "v": 2}).decode(), "not_stored", 1)
+    rs("does_not_parse_unauthenticated_v_2", "A 401 of three members with v 2: no form, so not unauthenticated "
+       "either.", 401, canonical({"outcome": "refused", "reason": "", "v": 2}).decode(), "not_stored", 1)
+    rs("does_not_parse_digest_upper", "200 stored naming the request's digest in upper-case hexadecimal: "
+       "body_digest's form is checked at step 1.", 200,
+       resp_body("stored", bdigest="sha256:" + REQ_DIGEST[7:].upper()), "not_stored", 1)
+    rs("does_not_parse_digest_short", "200 stored with a body_digest of 63 hexadecimal characters.", 200,
+       resp_body("stored", bdigest=REQ_DIGEST[:-1]), "not_stored", 1)
+    rs("reason_not_named_400_refused_empty", "An authenticated-form 400 refused with an empty reason, naming the "
+       "request's digest: the 400 row with an empty reason is the unauthenticated form's, and the authenticated "
+       "400 row names only malformed and not_canonical.", 400, resp_body("refused"), "not_stored", 5)
+    rs("unpaired_401_authenticated", "An authenticated-form 401 refused, naming the request's digest: the 401 row "
+       "is the unauthenticated form's, so no authenticated row pairs 401 with refused.", 401, resp_body("refused"),
+       "not_stored", 4)
+    # The order of the classes.
+    rs("order_does_not_parse_over_another_digest", "200 stored with v the string \"1\" and another body's digest: "
+       "the form is classed first.", 200,
+       '{"body_digest":"' + OTHER_DIGEST + '","outcome":"stored","reason":"","v":"1"}', "not_stored", 1)
+    rs("order_another_digest_over_unpaired", "200 refused naming another body's digest: another digest is "
+       "classed before unpaired.", 200, resp_body("refused", "malformed", OTHER_DIGEST), "not_stored", 3)
+    rs("order_unpaired_over_reason", "200 retry_later with reason rate_limited: unpaired is classed before the "
+       "reason.", 200, resp_body("retry_later", "rate_limited"), "not_stored", 4)
+    # Unauthenticated.
+    rs("unauthenticated_200_stored", "A 200 of exactly v, outcome stored and an empty reason: a form is told by its "
+       "members alone, so it is the unauthenticated form, whatever its status and values.", 200,
+       resp_body("stored", bdigest=None), "not_stored", 2)
+    rs("unauthenticated_400_reason_malformed", "A 400 of three members with reason malformed: the unauthenticated "
+       "form, whatever its values.", 400, resp_body("refused", "malformed", bdigest=None), "not_stored", 2)
+    rs("unauthenticated_429_retry_later", "A 429 retry_later of three members: the unauthenticated form, whatever "
+       "its status.", 429, resp_body("retry_later", bdigest=None), "not_stored", 2, headers={"Retry-After": "30"})
+    rs("unauthenticated_parsed_not_bytes", "A 401 in the unauthenticated form with whitespace and members out of "
+       "order: judged by its members.", 401, '{ "v": 1, "reason": "", "outcome": "refused" }', "not_stored", 2)
+
+
+# --- rows -----------------------------------------------------------------------------------------------------
+# Every member of a gateway-api/v2 tier_c_decision_log item, in that table's order.
+ITEM_MEMBERS = ("device_id", "site_type", "location", "timezone", "sensor_id", "sensor_type", "reading_value",
+                "reading_unit", "reading_timestamp", "history_window", "skill_name", "trigger_name",
+                "proposed_action", "reasoning_tier", "reasoning_model", "prompt_context_summary", "operator_decision",
+                "operator_response", "operator_response_channel", "operator_response_received_at_ms",
+                "decision_latency_ms", "approval_timeout_seconds", "safe_default_action", "safe_default_used",
+                "action_taken", "action_executed", "final_action_result", "later_outcome", "proposal_id",
+                "created_at")
+assert set(ROW_MEMBERS) <= set(ITEM_MEMBERS)
+
+
+def item(**over: object) -> dict:
+    it = {"device_id": DEVICE_A, "site_type": "farm", "location": "north field", "timezone": "Africa/Lagos",
+          "sensor_id": "soil-moisture-03", "sensor_type": "soil_moisture", "reading_value": 18,
+          "reading_unit": "percent", "reading_timestamp": T0 - 3_660_000,
+          "history_window": [{"t": T0 - 3_720_000, "v": 21}, {"t": T0 - 3_660_000, "v": 18}],
+          "skill_name": "irrigation", "trigger_name": "soil_dry", "proposed_action": "open_valve",
+          "reasoning_tier": "rule", "reasoning_model": "none", "prompt_context_summary": "moisture below threshold",
+          "operator_decision": "approved", "operator_response": "yes", "operator_response_channel": "sms",
+          "operator_response_received_at_ms": T0 - 3_540_000, "decision_latency_ms": 60_000,
+          "approval_timeout_seconds": 300, "safe_default_action": "keep_closed", "safe_default_used": False,
+          "action_taken": "open_valve", "action_executed": True, "final_action_result": {"status": "ok"},
+          "later_outcome": None, "proposal_id": "prop-7f3a91c2", "created_at": T0 - 3_600_000}
+    assert tuple(it) == ITEM_MEMBERS
+    for k, v in over.items():
+        if v is ABSENT:
+            it.pop(k)
+        else:
+            it[k] = v
+    return it
+
+
+ABSENT = object()
+ROW_CASES: list[dict] = []
+
+
+def reduce_row(it: dict, requested: str) -> dict | None:
+    """Tier C decision rows: the twelve members, each of its type, from an item for the requested device."""
+    for m, t in ROW_MEMBERS.items():
+        if m not in it or not member_ok(t, it[m]):
+            return None
+    if it["device_id"] != requested:
+        return None
+    return {m: as_written(it[m]) for m in ROW_MEMBERS}
+
+
+def rw(name: str, note: str, it: dict, expected: dict | None, why: str | None = None,
+       requested: str = DEVICE_A) -> None:
+    got = reduce_row(it, requested)
+    assert got == expected, (name, got, expected)
+    case: dict = {"name": name, "note": note, "requested_device_id": requested, "item": it}
+    if expected is None:
+        assert why is not None, name
+        case["outcome"] = "not_sent"
+        case["not_sent_because"] = why
+    else:
+        case["outcome"] = "sent"
+        case["row"] = expected
+        case["row_canonical"] = canonical(expected).decode("utf-8")
+    ROW_CASES.append(case)
+
+
+def rows_corpus() -> None:
+    rw("sent_extra_members_dropped", "An item with every member gateway-api/v2 names: the row keeps the twelve, "
+       "and every other member is dropped.", item(), row_obj())
+    rw("sent_only_row_members", "An item holding exactly the twelve members: the same row.",
+       {m: item()[m] for m in ROW_MEMBERS}, row_obj())
+    rw("sent_received_at_null_kept", "operator_response_received_at_ms null, as on a timeout: sent as null, never "
+       "filled in.", item(operator_decision="timeout", operator_response=None, operator_response_channel="none",
+                          operator_response_received_at_ms=None, safe_default_used=True, action_taken="keep_closed",
+                          action_executed=False),
+       row_obj(operator_decision="timeout", operator_response_channel="none", operator_response_received_at_ms=None,
+               safe_default_used=True, action_taken="keep_closed", action_executed=False))
+    rw("sent_integer_bounds", "Integers at the bounds of the range: approval_timeout_seconds 9007199254740991 and "
+       "operator_response_received_at_ms -9007199254740991.",
+       item(approval_timeout_seconds=MAX_INT, operator_response_received_at_ms=-MAX_INT),
+       row_obj(approval_timeout_seconds=MAX_INT, operator_response_received_at_ms=-MAX_INT))
+    rw("sent_dropped_members_of_any_type", "Members outside the twelve hold values of another type than "
+       "gateway-api/v2 gives them, or null: they are dropped, never judged.",
+       item(site_type=None, decision_latency_ms="slow", final_action_result=None, history_window=None),
+       row_obj())
+    rw("sent_integer_by_value", "approval_timeout_seconds 300.0: an integer is judged by its value, so it is the "
+       "integer 300, and the row writes it 300.", item(approval_timeout_seconds=300.0), row_obj())
+    rw("sent_unknown_member_dropped", "An item carrying a member no table names, as the Payload Member Rule "
+       "tolerates: members outside the table are dropped.", {**item(), "x_extension": {"note": "kept nowhere"}},
+       row_obj())
+    rw("not_sent_action_executed_absent", "No action_executed: not sent, and never sent as false.",
+       item(action_executed=ABSENT), None, "member_absent")
+    rw("not_sent_proposal_id_absent", "No proposal_id.", item(proposal_id=ABSENT), None, "member_absent")
+    rw("not_sent_received_at_absent", "No operator_response_received_at_ms: absent is not null.",
+       item(operator_response_received_at_ms=ABSENT), None, "member_absent")
+    rw("not_sent_created_at_string", "created_at a string of digits, not an integer.",
+       item(created_at=str(T0 - 3_600_000)), None, "member_type")
+    rw("not_sent_safe_default_used_integer", "safe_default_used the integer 0, not a boolean.",
+       item(safe_default_used=0), None, "member_type")
+    rw("not_sent_action_executed_string", "action_executed the string \"false\", not a boolean.",
+       item(action_executed="false"), None, "member_type")
+    rw("not_sent_approval_timeout_fraction", "approval_timeout_seconds 300.5, a number that is not an integer.",
+       item(approval_timeout_seconds=300.5), None, "member_type")
+    rw("not_sent_operator_decision_null", "operator_decision null, where only a string is allowed.",
+       item(operator_decision=None), None, "member_type")
+    rw("not_sent_created_at_null", "created_at null, where only an integer is allowed.", item(created_at=None), None,
+       "null_not_allowed")
+    rw("not_sent_approval_timeout_null", "approval_timeout_seconds null, where only an integer is allowed.",
+       item(approval_timeout_seconds=None), None, "null_not_allowed")
+    rw("not_sent_created_at_over_range", "created_at 9007199254740992, one past the range.",
+       item(created_at=MAX_INT + 1), None, "integer_out_of_range")
+    rw("not_sent_received_at_under_range", "operator_response_received_at_ms -9007199254740992, one past the range.",
+       item(operator_response_received_at_ms=-MAX_INT - 1), None, "integer_out_of_range")
+    rw("not_sent_device_not_requested", "An item naming another device of gateway.device_ids than the one the "
+       "export was requested for.", item(device_id=DEVICE_B), None, "device_not_requested")
+    rw("not_sent_device_case_differs", "An item whose device_id differs from the requested device only in case: "
+       "compared byte for byte, not the requested device.", item(device_id=DEVICE_A.upper()), None,
+       "device_not_requested")
+
+
+# --- config (gateway-config/v3 cloud_hop) ---------------------------------------------------------------------
+BASE_DOC = {
+    "gateway": {
+        "device_ids": [DEVICE_A, DEVICE_B],
+        "auth": {"shared_secret_env": "ORI_GATEWAY_SHARED_SECRET",
+                 "previous_shared_secret_env": "ORI_GATEWAY_PREVIOUS_SHARED_SECRET"},
+        "custody": {"secret_env": "ORI_GATEWAY_CUSTODY_SECRET"},
+    },
+    "evidence": {"enabled": True, "secret_env": "ORI_EVIDENCE_INGEST_SECRET"},
+    "alert_delivery": {"enabled": True, "secret_env": "ORI_ALERT_DELIVERY_SECRET"},
+    "reporting": {"weekly_report": {"enabled": True, "delivery": {"file": {"enabled": False}}}},
+    "cloud_hop": {
+        "enabled": True,
+        "endpoint_env": "ORI_CLOUD_HOP_ENDPOINT",
+        "client_id_env": "ORI_CLOUD_HOP_CLIENT_ID",
+        "secret_env": "ORI_CLOUD_HOP_SECRET",
+    },
+}
+ENV_KEYS = ("endpoint_env", "client_id_env", "secret_env")
+KIND_KEYS = ("site_health", "weekly_report", "tier_c_decisions")
+# Each variable rule 5 names outside the section, with its default when absent (None: no default, names nothing).
+SHARED_WITH = ((("gateway", "auth", "shared_secret_env"), "GATEWAY_SHARED_SECRET"),
+               (("gateway", "auth", "previous_shared_secret_env"), ""),
+               (("gateway", "custody", "secret_env"), None),
+               (("evidence", "secret_env"), None),
+               (("alert_delivery", "secret_env"), None))
+# The characters with the Unicode White_Space property.
+WS = set("\t\n\x0b\x0c\r \x85\xa0\u1680\u2028\u2029\u202f\u205f\u3000") | {chr(c) for c in range(0x2000, 0x200B)}
+CONFIG_CASES: list[dict] = []
+
+
+def get(doc: dict, path: tuple) -> object:
+    for p in path:
+        if not isinstance(doc, dict) or p not in doc:
+            return ABSENT
+        doc = doc[p]
+    return doc
+
+
+def cloud_hop_verdict(doc: dict) -> str | None:
+    ch = doc.get("cloud_hop")
+    if ch is None:
+        return None
+    if "enabled" in ch and not isinstance(ch["enabled"], bool):
+        return "type_mismatch"
+    if not ch.get("enabled", False):
+        return None
+    if any(k in ch and not isinstance(ch[k], bool) for k in KIND_KEYS) \
+            or any(k in ch and not isinstance(ch[k], str) for k in ENV_KEYS):
+        return "type_mismatch"
+    if any(ch.get(k, "") == "" for k in ENV_KEYS):
+        return "cloud_hop_incomplete"
+    if any(c in WS or c == "=" for k in ENV_KEYS for c in ch[k]):
+        return "env_name_malformed"
+    if not any(ch.get(k, True) for k in KIND_KEYS):
+        return "no_kind_enabled"
+    sec = ch["secret_env"].encode("utf-8")
+    if sec in (ch["endpoint_env"].encode("utf-8"), ch["client_id_env"].encode("utf-8")):
+        return "secret_env_shared"
+    for path, default in SHARED_WITH:
+        v = get(doc, path)
+        name = default if v is ABSENT else v
+        if isinstance(name, str) and name.encode("utf-8") == sec:
+            return "secret_env_shared"
+    return None
+
+
+def config_verdict(doc: dict) -> str | None:
+    # The removed key is refused before any rule of the cloud_hop section is judged.
+    if get(doc, ("reporting", "weekly_report", "delivery", "cloud")) is not ABSENT:
+        return "weekly_report_cloud_removed"
+    return cloud_hop_verdict(doc)
+
+
+def cf(name: str, note: str, edit, expected: str | None) -> None:
+    doc = copy.deepcopy(BASE_DOC)
+    edit(doc)
+    got = config_verdict(doc)
+    assert got == expected, (name, got, expected)
+    case: dict = {"name": name, "note": note, "document": doc, "valid": expected is None}
+    if expected is not None:
+        case["rule"] = expected
+    else:
+        ch = doc.get("cloud_hop", {})
+        case["enabled"] = ch.get("enabled", False)
+        case["kinds"] = [k for k in KIND_KEYS if ch.get(k, True)] if case["enabled"] else []
+    CONFIG_CASES.append(case)
+
+
+def ch_set(**kv):
+    def edit(doc: dict) -> None:
+        for k, v in kv.items():
+            if v is ABSENT:
+                doc["cloud_hop"].pop(k, None)
+            else:
+                doc["cloud_hop"][k] = v
+    return edit
+
+
+def at(path: tuple, value: object):
+    def edit(doc: dict) -> None:
+        d = doc
+        for p in path[:-1]:
+            d = d.setdefault(p, {})
+        if value is ABSENT:
+            d.pop(path[-1], None)
+        else:
+            d[path[-1]] = value
+    return edit
+
+
+def both(*edits):
+    def edit(doc: dict) -> None:
+        for e in edits:
+            e(doc)
+    return edit
+
+
+def config_corpus() -> None:
+    # Accepted.
+    cf("accepted_base", "Enabled, three distinct well-formed names, none shared with another credential's "
+       "variable, and every kind at its default, true.", ch_set(), None)
+    cf("accepted_one_kind", "Only tier_c_decisions enabled: one kind is enough.",
+       ch_set(site_health=False, weekly_report=False), None)
+    cf("accepted_kinds_explicit", "All three kind switches written true.",
+       ch_set(site_health=True, weekly_report=True, tier_c_decisions=True), None)
+    cf("accepted_section_absent", "No cloud_hop section: the hop is disabled by default.",
+       at(("cloud_hop",), ABSENT), None)
+    cf("accepted_enabled_absent", "A cloud_hop section without enabled: it takes its default, false, and the "
+       "other keys are not validated.", ch_set(enabled=ABSENT, endpoint_env="BAD NAME"), None)
+    cf("accepted_disabled_garbage", "Disabled: the other keys are not validated, whatever their type or form.",
+       ch_set(enabled=False, endpoint_env=123, client_id_env=None, secret_env="ORI_GATEWAY_SHARED_SECRET",
+              site_health="yes", weekly_report=None, tier_c_decisions=0), None)
+    cf("accepted_disabled_bad_names_no_kind", "Disabled with an empty endpoint_env, a name holding `=` and every "
+       "kind false: not validated.", ch_set(enabled=False, endpoint_env="", client_id_env="A=B", site_health=False,
+                                           weekly_report=False, tier_c_decisions=False), None)
+    cf("accepted_lowercase_dotted_names", "Names in lower case with dots and hyphens: the rules impose no pattern "
+       "beyond White_Space and `=`.", ch_set(endpoint_env="ori.cloud-endpoint", client_id_env="ori.cloud-client",
+                                            secret_env="ori.cloud-secret"), None)
+    cf("accepted_endpoint_and_client_shared", "endpoint_env and client_id_env name the same variable: rule 5 "
+       "judges only secret_env.", ch_set(client_id_env="ORI_CLOUD_HOP_ENDPOINT"), None)
+    cf("accepted_case_differs", "secret_env differs from gateway.auth.shared_secret_env only in case: compared "
+       "byte for byte, a different name.", ch_set(secret_env="ori_gateway_shared_secret"), None)
+    cf("accepted_other_credentials_absent", "gateway.auth.previous_shared_secret_env, gateway.custody.secret_env, "
+       "evidence.secret_env and alert_delivery.secret_env absent: the first defaults to empty and the others have "
+       "no default, so none names a variable secret_env could share.",
+       both(at(("gateway", "auth", "previous_shared_secret_env"), ABSENT), at(("gateway", "custody"), ABSENT),
+            at(("evidence", "secret_env"), ABSENT), at(("alert_delivery", "secret_env"), ABSENT)), None)
+    cf("accepted_zero_width_space", "secret_env with an interior U+200B ZERO WIDTH SPACE, which has no White_Space "
+       "property.", ch_set(secret_env="ORI_CLOUD\u200bSECRET"), None)
+    # Rule 1.
+    cf("rule1_enabled_string", "enabled the string \"true\", not a boolean.", ch_set(enabled="true"),
+       "type_mismatch")
+    cf("rule1_enabled_null", "enabled an explicit null.", ch_set(enabled=None), "type_mismatch")
+    cf("rule1_enabled_string_with_garbage", "enabled the string \"false\" and every other key malformed: enabled is "
+       "judged whenever the section is present.", ch_set(enabled="false", endpoint_env=123), "type_mismatch")
+    for k in KIND_KEYS:
+        cf(f"rule1_{k}_string", f"{k} the string \"true\", not a boolean.", ch_set(**{k: "true"}), "type_mismatch")
+    cf("rule1_tier_c_decisions_integer", "tier_c_decisions the integer 1, not a boolean.",
+       ch_set(tier_c_decisions=1), "type_mismatch")
+    cf("rule1_site_health_null", "site_health an explicit null: no value of the boolean type, and not absent.",
+       ch_set(site_health=None), "type_mismatch")
+    for k in ENV_KEYS:
+        cf(f"rule1_{k}_number", f"{k} a bare number where a string is required.", ch_set(**{k: 123}),
+           "type_mismatch")
+    cf("rule1_secret_env_null", "secret_env an explicit null.", ch_set(secret_env=None), "type_mismatch")
+    cf("precedence_rule1_over_rule2", "secret_env a number and endpoint_env absent: rule 1 precedes rule 2.",
+       ch_set(endpoint_env=ABSENT, secret_env=123), "type_mismatch")
+    # Rule 2.
+    for k in ENV_KEYS:
+        cf(f"rule2_{k}_absent", f"{k} absent.", ch_set(**{k: ABSENT}), "cloud_hop_incomplete")
+        cf(f"rule2_{k}_empty", f"{k} empty.", ch_set(**{k: ""}), "cloud_hop_incomplete")
+    cf("precedence_rule2_over_rule3", "endpoint_env holds `=` and secret_env is absent: rule 2 precedes rule 3.",
+       ch_set(endpoint_env="ORI=X", secret_env=ABSENT), "cloud_hop_incomplete")
+    # Rule 3.
+    for k in ENV_KEYS:
+        cf(f"rule3_{k}_space", f"{k} holds an interior space.", ch_set(**{k: "ORI CLOUD"}), "env_name_malformed")
+        cf(f"rule3_{k}_equals", f"{k} holds `=`.", ch_set(**{k: "ORI_CLOUD=1"}), "env_name_malformed")
+    cf("rule3_leading_space", "secret_env with a leading space: names are not trimmed.",
+       ch_set(secret_env=" ORI_CLOUD_HOP_SECRET"), "env_name_malformed")
+    cf("rule3_whitespace_only", "client_id_env of one space: present and not empty, so rule 2 holds, and rule 3 "
+       "refuses it.", ch_set(client_id_env=" "), "env_name_malformed")
+    cf("rule3_no_break_space", "secret_env with an interior U+00A0 NO-BREAK SPACE, a White_Space character.",
+       ch_set(secret_env="ORI_CLOUD\u00a0SECRET"), "env_name_malformed")
+    cf("rule3_line_feed", "endpoint_env with an interior line feed.", ch_set(endpoint_env="ORI_CLOUD\nENDPOINT"),
+       "env_name_malformed")
+    cf("precedence_rule3_over_rule4", "endpoint_env holds a space and every kind is false: rule 3 precedes rule 4.",
+       ch_set(endpoint_env="ORI CLOUD", site_health=False, weekly_report=False, tier_c_decisions=False),
+       "env_name_malformed")
+    # Rule 4.
+    cf("rule4_all_kinds_false", "site_health, weekly_report and tier_c_decisions all false.",
+       ch_set(site_health=False, weekly_report=False, tier_c_decisions=False), "no_kind_enabled")
+    cf("precedence_rule4_over_rule5", "Every kind false and secret_env names endpoint_env's variable: rule 4 "
+       "precedes rule 5.", ch_set(site_health=False, weekly_report=False, tier_c_decisions=False,
+                                  secret_env="ORI_CLOUD_HOP_ENDPOINT"), "no_kind_enabled")
+    # Rule 5.
+    cf("rule5_secret_is_endpoint_env", "secret_env names the same variable as this section's endpoint_env.",
+       ch_set(secret_env="ORI_CLOUD_HOP_ENDPOINT"), "secret_env_shared")
+    cf("rule5_secret_is_client_id_env", "secret_env names the same variable as this section's client_id_env.",
+       ch_set(secret_env="ORI_CLOUD_HOP_CLIENT_ID"), "secret_env_shared")
+    names = {("gateway", "auth", "shared_secret_env"): "ORI_GATEWAY_SHARED_SECRET",
+             ("gateway", "auth", "previous_shared_secret_env"): "ORI_GATEWAY_PREVIOUS_SHARED_SECRET",
+             ("gateway", "custody", "secret_env"): "ORI_GATEWAY_CUSTODY_SECRET",
+             ("evidence", "secret_env"): "ORI_EVIDENCE_INGEST_SECRET",
+             ("alert_delivery", "secret_env"): "ORI_ALERT_DELIVERY_SECRET"}
+    for path, value in names.items():
+        cf("rule5_" + "_".join(path), f"secret_env names the same variable as {'.'.join(path)}.",
+           ch_set(secret_env=value), "secret_env_shared")
+    cf("rule5_shared_secret_env_default", "gateway.auth.shared_secret_env absent, so its default "
+       "GATEWAY_SHARED_SECRET is the name in force, and secret_env names it.",
+       both(at(("gateway", "auth", "shared_secret_env"), ABSENT), ch_set(secret_env="GATEWAY_SHARED_SECRET")),
+       "secret_env_shared")
+    cf("rule5_evidence_disabled", "evidence.enabled false, and secret_env names evidence.secret_env's variable: it "
+       "counts whether or not its section is enabled.",
+       both(at(("evidence", "enabled"), False), ch_set(secret_env="ORI_EVIDENCE_INGEST_SECRET")),
+       "secret_env_shared")
+    cf("rule5_alert_delivery_disabled", "alert_delivery.enabled false, and secret_env names "
+       "alert_delivery.secret_env's variable: it counts whether or not its section is enabled.",
+       both(at(("alert_delivery", "enabled"), False), ch_set(secret_env="ORI_ALERT_DELIVERY_SECRET")),
+       "secret_env_shared")
+    # The removed reporting key.
+    cf("weekly_report_cloud_removed", "reporting.weekly_report.delivery.cloud set, with cloud_hop otherwise valid: "
+       "the removed key is refused at load.",
+       at(("reporting", "weekly_report", "delivery", "cloud"), {"enabled": False}), "weekly_report_cloud_removed")
+    cf("weekly_report_cloud_removed_hop_disabled", "reporting.weekly_report.delivery.cloud set to an empty object "
+       "with cloud_hop disabled: refused with any value, whatever the hop's state.",
+       both(at(("reporting", "weekly_report", "delivery", "cloud"), {}), ch_set(enabled=False)),
+       "weekly_report_cloud_removed")
+    cf("precedence_cloud_removed_over_cloud_hop_rules", "reporting.weekly_report.delivery.cloud set, and cloud_hop "
+       "enabled with enabled-section garbage that breaks rule 1: the removed key is judged before any cloud_hop "
+       "rule.", both(at(("reporting", "weekly_report", "delivery", "cloud"), {"enabled": True}),
+                     ch_set(site_health="yes", secret_env=ABSENT)), "weekly_report_cloud_removed")
+
+
+# --- the corpus -----------------------------------------------------------------------------------------------
+def build() -> dict:
+    for group in (REQUEST_CASES, RESPONSE_CASES, ROW_CASES, CONFIG_CASES):
+        group.clear()
+    requests_accepted()
+    requests_refused()
+    responses_corpus()
+    rows_corpus()
+    config_corpus()
+    for group in (REQUEST_CASES, RESPONSE_CASES, ROW_CASES, CONFIG_CASES):
+        names = [c["name"] for c in group]
+        assert len(names) == len(set(names)), "case names are unique within a group"
+    return {
+        "contract": "gateway-cloud-hop/v1",
+        "description": {
+            "key_ids": ("Test secrets, each the SHA-256 of the ASCII label `ori gateway-cloud-hop/v1 <name> test "
+                        "secret` written as 64 lowercase hexadecimal characters, with the key_id derived by "
+                        "HKDF-SHA256 over the secret's UTF-8 bytes. The HMAC key is the same UTF-8 bytes. Test "
+                        "secrets only."),
+            "requests": ("Requests as an exact request line, every header received in order, and body (`body` as text, "
+                         "or `body_hex` where the bytes are not UTF-8), with the HMAC "
+                         "input as hex wherever every required header is present once and X-Ori-Hop-Sent-At-Ms "
+                         "carries an integer's own spelling, and the receiver's verdict at checks 1 to 6 of Order. "
+                         "`receiver` gives the receiver's clock, the (client_id, key_id) credentials it holds, and "
+                         "the (client_id, key_id, nonce) triples already reserved. A verdict names its check (null "
+                         "when every check passes), HTTP status, whether the response is authenticated, and the "
+                         "exact response body; a refusal names its reason, empty at checks 1 to 5. An accepted "
+                         "request's response is the one a receiver that commits durably sends. A case that fails "
+                         "more than one check declares `precedence`."),
+            "responses": ("A response to a request whose body digest is `request_digest`, with the gateway's class, "
+                          "stored or not_stored, the step of Response's classing order that decides it, its name "
+                          "(`does_not_parse` at steps 1 and 5, `unauthenticated`, `another_digest`, `unpaired`, or "
+                          "`row` at step 6), and the table row a case on one names. A form is told by its members "
+                          "alone, so any three-member response of the right types is unauthenticated."),
+            "rows": ("tier_c_decision_log items as admitted under gateway-api/v2, each for the device the export "
+                     "was requested for, with the row the gateway sends and its canonical bytes, or not_sent with "
+                     "the one way it fails: member_absent, member_type, null_not_allowed, integer_out_of_range or "
+                     "device_not_requested."),
+            "config": ("gateway-config/v3 documents, judged under the cloud_hop load rules 1 to 5 and the removed "
+                       "reporting.weekly_report.delivery.cloud key. A refused case names the rule; an accepted "
+                       "case says whether the hop is enabled and which kinds it sends."),
+        },
+        "endpoint": {"method": METHOD, "paths": KIND_BY_PATH, "request_content_type": CONTENT_TYPE,
+                     "max_request_line_bytes": MAX_REQUEST_LINE, "max_headers": MAX_HEADERS,
+                     "max_header_bytes": MAX_HEADER_BYTES, "max_body_bytes": MAX_BODY, "skew_ms": SKEW_MS,
+                     "hmac_domain_hex": HMAC_DOMAIN.hex(), "authorization_prefix": AUTH_PREFIX,
+                     "key_id_salt": KEY_ID_SALT.decode("ascii"), "key_id_info": KEY_ID_INFO.decode("ascii")},
+        "key_ids": [{"name": n, "label": label(n), "secret": SECRETS[n], "key_id": KEY_IDS[n]}
+                    for n in SECRET_NAMES],
+        "requests": REQUEST_CASES,
+        "responses": RESPONSE_CASES,
+        "rows": ROW_CASES,
+        "config": CONFIG_CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main(argv: list[str]) -> int:
+    data = render()
+    if argv[1:] == ["--check"]:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
