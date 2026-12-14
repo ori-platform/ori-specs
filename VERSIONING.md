@@ -462,15 +462,16 @@ refusals above for the named fields only. A replacement freeze event must name
 commits in this repository's history, its freeze revision must be its pinned
 revision (or its contract revision where nothing pins) and in the history
 basis, its contract revision must be the last commit that changed the contract
-in that basis, and an adoption entry must record the event. A correction never unfreezes, never
-replaces a shipment event other than with an earlier shipment, never removes a
-divergence, and is never changed or removed once recorded. The checker cannot verify a sibling repository's commit
+in that basis, and an adoption entry must record the event. A correction never unfreezes, replaces
+a shipment event except with an earlier shipment of the same repository, never
+removes a divergence, and is never changed or removed once recorded. The checker cannot verify a sibling repository's commit
 or release; `--verify-siblings` does. A shipment attributed to a
 later release than the first that implements the version is corrected by
 replacing it with that earlier shipment: the same repository, another release,
-dated strictly before it. The freezing repository's adoption entry then names
-that release and its commit as its `implementation`, the one shipped release a
-change may rewrite, and only in the change that records the correction. An
+dated strictly before it. Each adoption entry that recorded the replaced event,
+at its commit and release, may then name the earlier release and its commit as
+its `implementation`: the one shipped release a change may rewrite, and only in
+the change that records the correction. An
 assessment of the replaced `implementation` snapshot no longer names its
 commit, so a reassessment supersedes it under *Assessment History*. A
 shipment attributed to the wrong repository cannot be corrected.
