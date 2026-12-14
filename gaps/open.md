@@ -19,6 +19,14 @@ New implementation gaps should be added here, naming the owning repository.
   The runtime remains the sole admission authority; a future contract needs
   a runtime-authenticated display representation if the application must
   prove exactly what the person saw.
+- **An aged revocation set is applied as complete**
+  ([lan-app-api/v1.md](../lan-app-api/v1.md#revocation),
+  [ori-specs#726](https://github.com/ori-platform/ori-specs/issues/726)):
+  the gateway applies the set of its latest `stored` `site_binding` answer
+  whatever its age, so a cutoff recorded after it is missed until the next
+  `stored` answer. The grant validity interval, the 30-minute session
+  deadline and restart bound the exposure. No age bound exists; one would
+  be a new `ori-gateway` obligation and needs a ruling.
 
 ## tier-c-approvers/v1 ratification and adoption
 
@@ -58,11 +66,17 @@ New implementation gaps should be added here, naming the owning repository.
   consumer serves them yet. No authenticated automatic disclosure to the product or
   remote revocation route exists, including after recovery. A compromised
   credential stays active until someone can reach the site for local delivery.
-- **LAN approval reply dependency**
+- **LAN approval reply is on main but in no release**
   ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): the signed LAN reply
-  lives in the still-open `lan-app-api/v1` PR #344. A locally seeded or
-  recovered registry cannot approve Tier C until that contract and its runtime
-  consumer exist; the safe default remains non-actuating.
+  is defined, in `lan-app-api/v1` (PR #344, merged 2026-10-19) and its
+  successor `lan-app-api/v2`. `ori-runtime` decides a relayed reply under
+  lan-app-api/v2's pre-admission (`ori/security/approvers/lan_reply.py`, from
+  358918da) and records, hears and admits it (`ori/state/_lan_replies.py`, from
+  2c51e147); `ori-gateway` relays customer replies through a durable outbox
+  (7b91b9d). No release tag of either repository contains these commits, and
+  neither lan-app-api status record records an adoption, so a locally seeded
+  or recovered registry cannot approve Tier C over a released runtime and
+  gateway until both ship; the safe default remains non-actuating.
 - **Webhook bridge signing has no contract**
   ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md#limits-and-later-versions)):
   no contract fixes the exact input the `ori-gateway` webhook bridge signs and
@@ -764,12 +778,11 @@ accurate description of what a repo implements.
 
 ## gateway-api/v2 implementation targets
 
-- **Neither side enforces the payload member rule yet**
-  ([gateway-api/v2.md](../gateway-api/v2.md#payload-member-rule)): several of
-  the gateway's decoders match member names without regard to case, U+017F and
-  U+212A included, and keep the last of a duplicated name, and the runtime
-  keeps the last duplicate on its gateway envelope and inbound evidence paths
-  while refusing duplicates on some other paths through local hooks. Both
-  adopt the rule and vendor its corpus, `ori-runtime` on every gateway path and
-  `ori-gateway` on every decoder, through the shared canonical JSON library in
-  `ori-canonicaljson`.
+- **The gateway parses a message over the Payload Volume bound**
+  ([gateway-api/v2.md](../gateway-api/v2.md#payload-member-rule)): both sides
+  enforce the payload member rule on their main branches, `ori-runtime` from
+  d9f66378 and `ori-gateway` from 243ebb7. The gateway's adoption record states
+  the one deviation left: "A message over that bound is dropped unanswered and
+  counted as volume_dropped, but only after the Payload Member Rule has parsed
+  it, where Payload Volume drops without reading past the size check, a
+  deviation the gateway has still to remove."
