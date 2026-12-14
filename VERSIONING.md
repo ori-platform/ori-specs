@@ -435,7 +435,7 @@ the default branch, and refuses:
 - a shipped or claimed adoption entry removed or moved to an earlier
   lifecycle, a claim changed from `claimed` to `none`, an assessed conformance
   downgraded to `unassessed`, a recorded divergence erased, and a shipped
-  release rewritten.
+  release rewritten, outside the earlier-shipment correction below.
 
 A record that is new in the change has no merge-base version and cannot be
 compared.
@@ -463,11 +463,17 @@ commits in this repository's history, its freeze revision must be its pinned
 revision (or its contract revision where nothing pins) and in the history
 basis, its contract revision must be the last commit that changed the contract
 in that basis, and an adoption entry must record the event. A correction never unfreezes, never
-replaces a shipment event, never removes a divergence, and is never changed or
-removed once recorded. The checker cannot verify a sibling repository's commit
-or release; `--verify-siblings` does. A shipment attributed to the wrong
-release or repository is not a misclassification and cannot be corrected this
-way; it needs a later, separately ratified change to this schema.
+replaces a shipment event other than with an earlier shipment, never removes a
+divergence, and is never changed or removed once recorded. The checker cannot verify a sibling repository's commit
+or release; `--verify-siblings` does. A shipment attributed to a
+later release than the first that implements the version is corrected by
+replacing it with that earlier shipment: the same repository, another release,
+dated strictly before it. The freezing repository's adoption entry then names
+that release and its commit as its `implementation`, the one shipped release a
+change may rewrite, and only in the change that records the correction. An
+assessment of the replaced `implementation` snapshot no longer names its
+commit, so a reassessment supersedes it under *Assessment History*. A
+shipment attributed to the wrong repository cannot be corrected.
 
 A **transcription** is the one other correction of `frozen_by`, recorded with
 `class: "transcription"`. It corrects `frozen_by.commit` alone, where the
@@ -480,7 +486,7 @@ freezing repository records the corrected commit at that release. The checker
 enforces these conditions. That the recorded ID names no commit and the tag
 resolves to the corrected one are in the sibling repository, so
 `--verify-siblings` checks them and CI cannot. A transcription may correct a
-shipment, because it replaces no event. The bar on a wrong release or
+shipment, because it replaces no event. The bar on a wrong
 repository stands.
 
 When an audit is **complete**, the checker reads `freeze_revision` from
