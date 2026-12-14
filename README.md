@@ -117,7 +117,7 @@ whole contract.
 | Supply transfer | [supply-transfer/v1.md](supply-transfer/v1.md) | `draft` | none recorded | `amendable` |
 | Tier C Approval | [tier-c-approval/v1.md](tier-c-approval/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.12, `unassessed` | `frozen` (2026-10-01), audit `complete` |
 | Tier C Approval (next) | [tier-c-approval/v2.md](tier-c-approval/v2.md) | `draft` | none recorded | `amendable` |
-| Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `pending` |
+| Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Tier C approver registry (signature suite) | [tier-c-approvers/v2.md](tier-c-approvers/v2.md) | `draft` | none recorded | `amendable` |
 | Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | none recorded | `amendable` |
 
