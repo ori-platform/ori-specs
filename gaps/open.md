@@ -19,6 +19,14 @@ New implementation gaps should be added here, naming the owning repository.
   The runtime remains the sole admission authority; a future contract needs
   a runtime-authenticated display representation if the application must
   prove exactly what the person saw.
+- **An aged revocation set is applied as complete**
+  ([lan-app-api/v1.md](../lan-app-api/v1.md#revocation),
+  [ori-specs#726](https://github.com/ori-platform/ori-specs/issues/726)):
+  the gateway applies the set of its latest `stored` `site_binding` answer
+  whatever its age, so a cutoff recorded after it is missed until the next
+  `stored` answer. The grant validity interval, the 30-minute session
+  deadline and restart bound the exposure. No age bound exists; one would
+  be a new `ori-gateway` obligation and needs a ruling.
 
 ## tier-c-approvers/v1 ratification and adoption
 
