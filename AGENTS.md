@@ -11,7 +11,7 @@ the golden vector corpora that prove an implementation conforms.
 
 It is not documentation of what the code does. It is the authority for what the
 code must do. Implementations in `ori-runtime`, `ori-gateway`, `ori-cli` and
-`ori-edge-firmware` vendor these vectors and are expected to fail their own CI
+the device firmware vendor these vectors and are expected to fail their own CI
 when they diverge.
 
 ## What that means for a change here
