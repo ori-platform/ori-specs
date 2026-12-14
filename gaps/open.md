@@ -4,17 +4,6 @@ New implementation gaps should be added here, naming the owning repository.
 
 ## lan-app-api/v1 adoption
 
-- **First locally seeded key has no authenticated gateway pin handoff**
-  ([lan-app-api/v1.md](../lan-app-api/v1.md),
-  [ori-specs#362](https://github.com/ori-platform/ori-specs/issues/362)):
-  `ori-gateway` and the customer
-  application must agree on a locally authenticated way to deliver the
-  gateway's TLS SPKI pin to an application whose key was seeded directly at
-  the runtime and which has no product pairing grant. Until that path is
-  specified and implemented, the application must refuse the unpinned local
-  proposal session; offline renewal is possible only after an authenticated
-  pin has been retained. Runtime credential enrolment by itself does not
-  authenticate the gateway to the application.
 - **Read shapes are defined; consumers are not built**
   ([lan-app-api/v1.md](../lan-app-api/v1.md),
   [ori-specs#363](https://github.com/ori-platform/ori-specs/issues/363)):
