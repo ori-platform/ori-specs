@@ -563,8 +563,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | device-policy | v4 | `draft` | `amendable` | — |
 | device-provisioning | v1 | `draft` | `frozen` | claiming-merge, runtime `2ed10df`, 2026-07-21; audit complete |
 | device-provisioning | v2 | `draft` | `amendable` | — |
-| ed25519-key-admission | v1 | `draft` | `amendable` | — |
-| ed25519-verification | v1 | `draft` | `amendable` | — |
+| ed25519-key-admission | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
+| ed25519-verification | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
 | events | v1 | `draft` | `frozen` | shipment, runtime `eee40d3`, 2026-05-08; audit complete |
 | events | v2 | `draft` | `amendable` | — |
 | evidence | v1 | `draft` | `frozen` | shipment, runtime `ee242ed`, 2026-07-24; audit complete |
@@ -578,15 +578,16 @@ Validated against `status/`; the records carry adoption and proof in full.
 | evidence-transport | v1 | `draft` | `frozen` | shipment, evidence-authority `43f03e8`, 2026-10-01; audit complete |
 | evidence-transport | v2 | `draft` | `frozen` | shipment, evidence-authority `43f03e8`, 2026-10-01; audit complete |
 | firmware-commands | v1 | `draft` | `frozen` | claiming-merge, runtime `95a08b7`, 2026-07-17; audit complete |
-| firmware-commands | v2 | `draft` | `amendable` | — |
+| firmware-commands | v2 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
 | firmware-commands | v3 | `draft` | `amendable` | — |
 | firmware-command-result | v1 | `draft` | `amendable` | — |
 | firmware-mqtt-provisioning | v1 | `draft` | `frozen` | claiming-merge, runtime `92e8620`, 2026-07-23; audit complete |
 | firmware-mqtt-provisioning | v2 | `draft` | `amendable` | — |
 | firmware-telemetry | v1 | `draft` | `frozen` | claiming-merge, runtime `8aefc63`, 2026-07-16; audit complete |
-| firmware-telemetry | v2 | `draft` | `amendable` | — |
+| firmware-telemetry | v2 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit complete |
+| firmware-telemetry | v3 | `draft` | `amendable` | — |
 | gateway-api | v1 | `draft` | `frozen` | claiming-merge, gateway `663c99f`, 2026-06-04; audit complete |
-| gateway-api | v2 | `draft` | `amendable` | — |
+| gateway-api | v2 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit pending |
 | gateway-cloud-hop | v1 | `draft` | `amendable` | — |
 | gateway-config | v1 | `draft` | `frozen` | conservative-baseline, gateway `a2e462d`, 2026-06-09; audit complete |
 | gateway-config | v2 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
@@ -615,7 +616,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-health | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | runtime-health | v2 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | runtime-health | v3 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
-| runtime-health | v4 | `draft` | `amendable` | — |
+| runtime-health | v4 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit pending |
 | runtime-mobile | v1 | `draft` | `frozen` | shipment, runtime `aa970be`, 2026-07-10; audit complete |
 | runtime-mobile | v2 | `draft` | `frozen` | claiming-merge, runtime `1f7fe6c`, 2026-09-16; audit complete |
 | runtime-posture | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
@@ -642,7 +643,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | supply-transfer | v1 | `draft` | `amendable` | — |
 | tier-c-approval | v1 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
 | tier-c-approval | v2 | `draft` | `amendable` | — |
-| tier-c-approvers | v1 | `draft` | `amendable` | — |
+| tier-c-approvers | v1 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
 | tier-c-approvers | v2 | `draft` | `amendable` | — |
 | transport-security | v1 | `draft` | `amendable` | — |
 

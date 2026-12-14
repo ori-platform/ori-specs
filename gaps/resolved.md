@@ -109,7 +109,7 @@ gateway SMS webhook signing bridge for providers that cannot sign webhooks.
 Resolved: `gateway-api/v1.md` and `gateway-config/v1.md` document the gateway
 site-health HTTP projection, runtime posture enrichment, weekly report delivery
 channels (`log`, `file`, `cloud`), customer-safe report payload constraints, and
-ori-cloud identity ownership rules for report persistence.
+the cloud service identity ownership rules for report persistence.
 
 ## G-21 — Runtime public integration boundary
 
@@ -160,7 +160,7 @@ Tracked in `ori-runtime` and `ori-cli`.
 ## G-26 — `storage_degraded` producer adoption
 
 Implemented: firmware emits `storage_degraded` from a latch held outside the
-failed store (`ori-edge-firmware`), and the runtime verifies it against a
+failed store (the device firmware), and the runtime verifies it against a
 shared vector. Hardware-in-the-loop proof pending. See
 `firmware-telemetry/v2.md`.
 
