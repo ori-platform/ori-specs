@@ -18,7 +18,8 @@ whole contract.
 
 | Contract | File | Maturity | Adoption | Compatibility |
 | --- | --- | --- | --- | --- |
-| Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed`, runtime `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-14), audit `pending` |
+| Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed`, runtime `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-14), audit `complete` |
+| Alert delivery report (shared node-state enrolment) | [alert-delivery/v2.md](alert-delivery/v2.md) | `draft` | none recorded | `amendable` |
 | Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Capability grant | [capability-grant/v1.md](capability-grant/v1.md) | `draft` | none recorded | `amendable` |
 | Capability grant (signature suite) | [capability-grant/v2.md](capability-grant/v2.md) | `draft` | none recorded | `amendable` |
