@@ -560,14 +560,14 @@ accurate description of what a repo implements.
 ## firmware-telemetry/v1 proof targets
 
 - **Layer 1 real-device proof** ([firmware-telemetry/v1.md](../firmware-telemetry/v1.md)):
-  the producer (`ori-edge-firmware`) and the consumer (`ori-runtime`) implement
+  the producer (the device firmware) and the consumer (`ori-runtime`) implement
   and cite this contract — the signed telemetry envelope, capability manifest,
   heartbeat, `(boot_id, seq)` replay defence, signed fault events, and the
   local-interlock boundary — against shared cross-language golden vectors, and
   the anchor lifecycle and cross-store confirmation surface it resolves against
   are implemented in the runtime and the private evidence-store implementation.
   What remains is proof rather than definition: the live factory-fresh ESP32-S3
-  provisioning and broker path, tracked in `ori-edge-firmware`.
+  provisioning and broker path, tracked in the device firmware.
 
 ## firmware-commands/v1 implementation targets
 
@@ -580,7 +580,7 @@ accurate description of what a repo implements.
   the signal as **shadow observability only**.
 
   So the definition and both implementations exist; what is missing is that
-  nothing yet *acts* on it. `ori-edge-firmware` still derives
+  nothing yet *acts* on it. The device firmware still derives
   `runtime_reachable` from broker connectivity, so a live broker with a dead
   runtime would leave the Local Interlock suppressed, once an image evaluates
   one, while nothing upstream can respond — the supervision gap this signal exists to close remains open in
@@ -595,7 +595,7 @@ accurate description of what a repo implements.
   or the load held safe by means outside the device. A device that gates its
   interlock on liveness also needs a decided way to clear a latched trip,
   which this contract does not define.
-  Tracked in `ori-edge-firmware` and `ori-specs`.
+  Tracked in the device firmware and `ori-specs`.
 
 ## firmware-commands/v1 protocol targets
 
@@ -611,7 +611,7 @@ accurate description of what a repo implements.
   them in every manifest. Declaring the domains also declares that the device
   accepts runtime liveness at `v` `2`, and an edge firmware host test ties the
   declaration to that acceptance. Tracked in `ori-runtime` and
-  `ori-edge-firmware`.
+  the device firmware.
 
 ## firmware-mqtt-provisioning/v1 implementation targets
 
@@ -621,7 +621,7 @@ accurate description of what a repo implements.
   shared vectors, bounded device verifier, and concrete delivery adapter are
   implemented and host-tested. What remains is the hardware-gated
   factory-fresh provisioning and broker-path proof tracked in
-  `ori-edge-firmware`.
+  the device firmware.
 
 ## signing/v1 implementation targets
 
@@ -642,7 +642,7 @@ accurate description of what a repo implements.
 - **No consumer, no producer** ([runtime-config/v2.md](../runtime-config/v2.md)):
   the closed provisioning document is a pre-ratification design target with a
   machine schema and a corpus. `ori-runtime` is the intended consumer and
-  `ori-cloud` the intended producer; neither has started. Every shipped
+  the cloud service the intended producer; neither has started. Every shipped
   runtime still loads the open v1 surface, in which an undeclared nested key
   is carried silently and `device.rated_capacity_amps` is a provisioning-signed
   value.
@@ -763,11 +763,11 @@ accurate description of what a repo implements.
   commissioning-signed object it verifies itself, because a manifest
   `binding_ref` proves only that the firmware claims a relationship to a
   binding. Nothing on the device verifies anything of the kind today. Tracked
-  in `ori-edge-firmware`.
+  in the device firmware.
 
 - **Firmware board profiles are literals, not commissioned artifacts**
   ([commissioned-safety-binding/v1.md](../commissioned-safety-binding/v1.md)):
-  `ori-edge-firmware` honours D-021 structurally — the relay driver has no
+  The device firmware honours D-021 structurally — the relay driver has no
   default mapping — but the ESP32 build supplies that mapping as a compile-time
   literal in `device/main/app_main.c`, and both `boards/` profile directories
   are empty. The bench value is annotated as unconfirmed by a terminal-state
