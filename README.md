@@ -43,8 +43,8 @@ whole contract.
 | Device provisioning lifecycle (next) | [device-provisioning/v2.md](device-provisioning/v2.md) | `draft` | none recorded | `amendable` |
 | Event schema | [events/v1.md](events/v1.md) | `draft` | producer (runtime) `shipped` in v0.9.0-beta.1, `unassessed` | `frozen` (2026-05-08), audit `complete` |
 | Event schema | [events/v2.md](events/v2.md) | `draft` | none recorded | `amendable` |
-| Ed25519 key admission | [ed25519-key-admission/v1.md](ed25519-key-admission/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `pending` |
-| Ed25519 verification | [ed25519-verification/v1.md](ed25519-verification/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `pending` |
+| Ed25519 key admission | [ed25519-key-admission/v1.md](ed25519-key-admission/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `pending` |
+| Ed25519 verification | [ed25519-verification/v1.md](ed25519-verification/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `pending` |
 | Evidence chain (previous) | [evidence/v1.md](evidence/v1.md) | `draft` | runtime `shipped` in v2.1.0, `unassessed`, producer (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-07-24), audit `complete` |
 | Evidence chain | [evidence/v2.md](evidence/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.3, `unassessed`, verifier (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | Evidence chain | [evidence/v3.md](evidence/v3.md) | `draft` | none recorded | `amendable` |
@@ -89,7 +89,7 @@ whole contract.
 | Runtime health socket RPC (previous) | [runtime-health/v1.md](runtime-health/v1.md) | `draft` | producer (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, consumer (sdk-python) `implemented-unreleased`, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Runtime health socket RPC | [runtime-health/v2.md](runtime-health/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.3, `non-conforming` at assessed current snapshot `d2aba48` (2 divergences), cli `implemented-unreleased`, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | Runtime health socket RPC | [runtime-health/v3.md](runtime-health/v3.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.12, `non-conforming` at assessed current snapshot `3ec61ee` (2 divergences, 2 prior assessments) | `frozen` (2026-10-01), audit `complete` |
-| Runtime health socket RPC (next) | [runtime-health/v4.md](runtime-health/v4.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `pending` |
+| Runtime health socket RPC (next) | [runtime-health/v4.md](runtime-health/v4.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, consumer (gateway) `shipped` in v1.0.0-rc.1, `unassessed` | `frozen` (2026-12-02), audit `pending` |
 | Android runtime mobile payload | [runtime-mobile/v1.md](runtime-mobile/v1.md) | `draft` | producer (runtime) `shipped` in v2.0.0, `unassessed` | `frozen` (2026-07-10), audit `complete` |
 | Android runtime payload publication | [runtime-mobile/v2.md](runtime-mobile/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.10, claimed, `unassessed`, verifier (runtime) `shipped` in v2.5.0-rc.10, claimed, `unassessed` | `frozen` (2026-09-16), audit `complete` |
 | Runtime posture record | [runtime-posture/v1.md](runtime-posture/v1.md) | `draft` | producer (runtime) `shipped` in v2.5.1, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `complete` |

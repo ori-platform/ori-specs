@@ -554,8 +554,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | device-policy | v4 | `draft` | `amendable` | — |
 | device-provisioning | v1 | `draft` | `frozen` | claiming-merge, runtime `2ed10df`, 2026-07-21; audit complete |
 | device-provisioning | v2 | `draft` | `amendable` | — |
-| ed25519-key-admission | v1 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
-| ed25519-verification | v1 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
+| ed25519-key-admission | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit pending |
+| ed25519-verification | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit pending |
 | events | v1 | `draft` | `frozen` | shipment, runtime `eee40d3`, 2026-05-08; audit complete |
 | events | v2 | `draft` | `amendable` | — |
 | evidence | v1 | `draft` | `frozen` | shipment, runtime `ee242ed`, 2026-07-24; audit complete |
@@ -606,7 +606,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-health | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | runtime-health | v2 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | runtime-health | v3 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
-| runtime-health | v4 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
+| runtime-health | v4 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit pending |
 | runtime-mobile | v1 | `draft` | `frozen` | shipment, runtime `aa970be`, 2026-07-10; audit complete |
 | runtime-mobile | v2 | `draft` | `frozen` | claiming-merge, runtime `1f7fe6c`, 2026-09-16; audit complete |
 | runtime-posture | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
