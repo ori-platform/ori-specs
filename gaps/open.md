@@ -15,16 +15,13 @@ New implementation gaps should be added here, naming the owning repository.
   proposal session; offline renewal is possible only after an authenticated
   pin has been retained. Runtime credential enrolment by itself does not
   authenticate the gateway to the application.
-- **HTTP response and write shapes remain incomplete**
+- **Read shapes are defined; consumers are not built**
   ([lan-app-api/v1.md](../lan-app-api/v1.md),
   [ori-specs#363](https://github.com/ori-platform/ori-specs/issues/363)):
-  `ori-gateway` and the customer
-  application still need exact bounded payload schemas for site health,
-  posture, readings, events, alerts and preferences, including refusal and
-  pagination behavior. The proposal response is specified in this draft;
-  the remaining endpoint names are not complete interoperable HTTP contracts.
-  Adoption and conformance claims must wait for these schemas and independent
-  consumer tests.
+  site health, posture and readings now have exact shapes, and v1 defines no
+  events, alerts or preference endpoints. `ori-gateway` and the customer
+  application still need to implement them and run the corpus as consumers;
+  adoption and conformance claims wait for that.
 - **Proposal summary is not authenticated end to end**
   ([lan-app-api/v1.md](../lan-app-api/v1.md)): the customer application signs
   the runtime proposal's authority snapshot digest, epoch and ID, but the
