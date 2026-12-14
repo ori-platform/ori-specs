@@ -555,8 +555,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | device-policy | v4 | `draft` | `amendable` | — |
 | device-provisioning | v1 | `draft` | `frozen` | claiming-merge, runtime `2ed10df`, 2026-07-21; audit complete |
 | device-provisioning | v2 | `draft` | `amendable` | — |
-| ed25519-key-admission | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit pending |
-| ed25519-verification | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit pending |
+| ed25519-key-admission | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
+| ed25519-verification | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
 | events | v1 | `draft` | `frozen` | shipment, runtime `eee40d3`, 2026-05-08; audit complete |
 | events | v2 | `draft` | `amendable` | — |
 | evidence | v1 | `draft` | `frozen` | shipment, runtime `ee242ed`, 2026-07-24; audit complete |
