@@ -44,8 +44,8 @@ whole contract.
 | Device provisioning lifecycle (next) | [device-provisioning/v2.md](device-provisioning/v2.md) | `draft` | none recorded | `amendable` |
 | Event schema | [events/v1.md](events/v1.md) | `draft` | producer (runtime) `shipped` in v0.9.0-beta.1, `unassessed` | `frozen` (2026-05-08), audit `complete` |
 | Event schema | [events/v2.md](events/v2.md) | `draft` | none recorded | `amendable` |
-| Ed25519 key admission | [ed25519-key-admission/v1.md](ed25519-key-admission/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `pending` |
-| Ed25519 verification | [ed25519-verification/v1.md](ed25519-verification/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `pending` |
+| Ed25519 key admission | [ed25519-key-admission/v1.md](ed25519-key-admission/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `complete` |
+| Ed25519 verification | [ed25519-verification/v1.md](ed25519-verification/v1.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `complete` |
 | Evidence chain (previous) | [evidence/v1.md](evidence/v1.md) | `draft` | runtime `shipped` in v2.1.0, `unassessed`, producer (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-07-24), audit `complete` |
 | Evidence chain | [evidence/v2.md](evidence/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.3, `unassessed`, verifier (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | Evidence chain | [evidence/v3.md](evidence/v3.md) | `draft` | none recorded | `amendable` |
@@ -63,14 +63,15 @@ whole contract.
 | Firmware MQTT transport-identity provisioning | [firmware-mqtt-provisioning/v1.md](firmware-mqtt-provisioning/v1.md) | `draft` | issuer (runtime) `shipped` in v2.1.0, claimed, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-07-23), audit `complete` |
 | Firmware MQTT transport-identity provisioning (certificate lifecycle) | [firmware-mqtt-provisioning/v2.md](firmware-mqtt-provisioning/v2.md) | `draft` | none recorded | `amendable` |
 | Firmware telemetry / evidence Layer 1 | [firmware-telemetry/v1.md](firmware-telemetry/v1.md) | `draft` | producer (edge-firmware) `implemented-unreleased`, claimed, `unassessed`, verifier (runtime) `shipped` in v2.1.0, claimed, `unassessed`, verifier (sdk-python) `implemented-unreleased`, `unassessed`, verifier (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-07-16), audit `complete` |
-| Firmware telemetry / evidence Layer 1 | [firmware-telemetry/v2.md](firmware-telemetry/v2.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, producer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-12-07), audit `pending` |
+| Firmware telemetry / evidence Layer 1 | [firmware-telemetry/v2.md](firmware-telemetry/v2.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, producer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-12-07), audit `complete` |
+| Firmware telemetry / evidence Layer 1 (signature suite) | [firmware-telemetry/v3.md](firmware-telemetry/v3.md) | `draft` | verifier (runtime) `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway API | [gateway-api/v1.md](gateway-api/v1.md) | `draft` | runtime `shipped` in v1.0.0, `unassessed`, gateway `implemented-unreleased`, claimed, `unassessed`, consumer (sdk-python) `implemented-unreleased`, `unassessed` | `frozen` (2026-06-04), audit `complete` |
 | Gateway API | [gateway-api/v2.md](gateway-api/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, gateway `shipped` in v1.0.0-rc.1, `unassessed` | `frozen` (2026-12-02), audit `pending` |
 | Gateway cloud hop | [gateway-cloud-hop/v1.md](gateway-cloud-hop/v1.md) | `draft` | none recorded | `amendable` |
 | Gateway config surface | [gateway-config/v1.md](gateway-config/v1.md) | `draft` | gateway `implemented-unreleased`, `non-conforming` at assessed current snapshot `4c28c93` (1 divergence) | `frozen` (2026-06-09), audit `complete` |
 | Gateway config surface | [gateway-config/v2.md](gateway-config/v2.md) | `draft` | gateway `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `e75a964` (2 divergences, 3 missing requirements, 1 prior assessment); current `97e1b39` unassessed | `frozen` (2026-12-05), audit `complete` |
 | Gateway config surface (next) | [gateway-config/v3.md](gateway-config/v3.md) | `draft` | none recorded | `amendable` |
-| Gateway Evidence Carriage | [gateway-evidence-carriage/v1.md](gateway-evidence-carriage/v1.md) | `draft` | gateway `shipped` in v1.0.0, claimed, `unassessed` | `frozen` (2026-12-05), audit `complete` |
+| Gateway Evidence Carriage | [gateway-evidence-carriage/v1.md](gateway-evidence-carriage/v1.md) | `draft` | gateway `shipped` in v1.0.0-rc.1, claimed, `unassessed` | `frozen` (2026-12-02), audit `complete` |
 | Gateway Evidence Carriage (next) | [gateway-evidence-carriage/v2.md](gateway-evidence-carriage/v2.md) | `draft` | none recorded | `amendable` |
 | Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway MQTT canonical JSON | [gateway-mqtt-canonical-json/v1.md](gateway-mqtt-canonical-json/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.3, `unassessed`, gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-08-25), audit `complete` |
@@ -117,7 +118,7 @@ whole contract.
 | Supply transfer | [supply-transfer/v1.md](supply-transfer/v1.md) | `draft` | none recorded | `amendable` |
 | Tier C Approval | [tier-c-approval/v1.md](tier-c-approval/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.12, `unassessed` | `frozen` (2026-10-01), audit `complete` |
 | Tier C Approval (next) | [tier-c-approval/v2.md](tier-c-approval/v2.md) | `draft` | none recorded | `amendable` |
-| Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `pending` |
+| Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Tier C approver registry (signature suite) | [tier-c-approvers/v2.md](tier-c-approvers/v2.md) | `draft` | none recorded | `amendable` |
 | Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | none recorded | `amendable` |
 
