@@ -129,6 +129,11 @@ Where a runtime defect is the obstacle, the dossier names it and the argument
 stays open until the defect is fixed and the fix is proven on the target — not
 on a host.
 
+The argument also shows that the reading comes from a source v2's
+[Source classes](v2.md#source-classes) delivers to evaluation, and that the
+consumer withholds every `unauthenticated` source. It stays open until a
+consumer does.
+
 ### 3. Trip Point
 
 **A number reproducing a legacy trigger has been shown equivalent to it, not
