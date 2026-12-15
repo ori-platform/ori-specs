@@ -47,7 +47,7 @@ and a profile may be ratified only when all six are closed.
 | # | Argument | Closes when |
 | ---: | --- | --- |
 | 1 | Quantity | The condition's inputs are identified as specific physical quantities, and the one that limits the circuit is the one the condition uses |
-| 2 | Measurement | The sensing path is shown to report that quantity, in that unit, to an accuracy and over a window the condition needs |
+| 2 | Measurement | The sensing path is shown to report that quantity, in that unit, to an accuracy and over a window the condition needs, from a source v2 delivers to evaluation |
 | 3 | Trip point | The number, and the characteristic it is applied through, are shown to protect the hazard without nuisance-tripping the load |
 | 4 | Latency | Total decision-to-command latency, measured, is shown tolerable for the hazard |
 | 5 | Failure modes | The consequences of a missed trip, a spurious trip, and an unexecutable trip are stated and accepted for the zone population |
@@ -128,6 +128,11 @@ consumes and show that the adapter produces it.
 Where a runtime defect is the obstacle, the dossier names it and the argument
 stays open until the defect is fixed and the fix is proven on the target — not
 on a host.
+
+The argument also shows that the reading comes from a source v2's
+[Source classes](v2.md#source-classes) delivers to evaluation, and that the
+consumer withholds every `unauthenticated` source. It stays open until a
+consumer does.
 
 ### 3. Trip Point
 
@@ -261,7 +266,7 @@ state of each argument, as of this document:
 | Argument | State | Blocker |
 | --- | --- | --- |
 | 1 Quantity | **Supported** | Semantic pinned to the most limiting series element's continuous rating, with a required `limiting_element`; the binding amendment and its regenerated corpus are unmerged |
-| 2 Measurement | **Open** | The adapter now requires `sensitivity_v_per_amp` and `mains_frequency_hz` and reduces a frequency-aligned window to an RMS current, so the quantity is no longer an uncalibrated instantaneous sample. What remains open is target validation: measured accuracy on the supported hardware, adequacy of the window geometry, clipping behaviour at and above the declared range, and the hardware population the result covers (owned by `ori-runtime`) |
+| 2 Measurement | **Open** | The adapter now requires `sensitivity_v_per_amp` and `mains_frequency_hz` and reduces a frequency-aligned window to an RMS current, so the quantity is no longer an uncalibrated instantaneous sample. What remains open is target validation: measured accuracy on the supported hardware, adequacy of the window geometry, clipping behaviour at and above the declared range, and the hardware population the result covers (owned by `ori-runtime`); and withholding every `unauthenticated` source under v2's [Source classes](v2.md#source-classes), which no consumer does yet (owned by `ori-runtime`) |
 | 3 Trip point | **Open** | `2.0` was chosen for equivalence with the legacy trip point and observability on the documented sensor. Neither is a protection or discrimination argument. Whether an instantaneous characteristic suffices is undecided |
 | 4 Latency | **Open** | No measured latency exists on the target. Requires qualification sessions, which require the fixture, which requires its ceilings |
 | 5 Failure modes | **Open** | Not stated for any load class |
@@ -279,7 +284,7 @@ point would be unknown.
 | Argument | State | Blocker |
 | --- | --- | --- |
 | 1 Quantity | **Open** | The threshold names no nominal voltage and no tolerance band. `260.0` means one thing on a 230 V nominal supply and another on a 240 V one |
-| 2 Measurement | **Open** | Instantaneous versus RMS is unstated, and the two differ by a factor of √2 on a sinusoid — a distinction that decides whether this threshold is high or unreachable |
+| 2 Measurement | **Open** | Instantaneous versus RMS is unstated, and the two differ by a factor of √2 on a sinusoid — a distinction that decides whether this threshold is high or unreachable; and withholding every `unauthenticated` source under v2's [Source classes](v2.md#source-classes), which no consumer does yet (owned by `ori-runtime`) |
 | 3–6 | **Open** | Not begun |
 
 ### `gas.concentration.v1` — `400.0 ppm`
@@ -287,7 +292,7 @@ point would be unknown.
 | Argument | State | Blocker |
 | --- | --- | --- |
 | 1 Quantity | **Open** | The threshold names no gas. 400 ppm is roughly ambient for carbon dioxide and far above the alarm level for carbon monoxide |
-| 2 Measurement | **Open** | Sensor class, cross-sensitivity and warm-up behaviour unstated |
+| 2 Measurement | **Open** | Sensor class, cross-sensitivity and warm-up behaviour unstated; and withholding every `unauthenticated` source under v2's [Source classes](v2.md#source-classes), which no consumer does yet (owned by `ori-runtime`) |
 | 3–6 | **Open** | Not begun |
 
 ### The two Tier D removals
