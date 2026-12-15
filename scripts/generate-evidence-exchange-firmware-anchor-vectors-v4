@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the evidence-exchange/v4 firmware anchor registration corpus.
+
+Writes evidence-exchange/vectors/firmware-anchor-registration-v4.json. Each
+case is a firmware anchor registration's exact bytes, the commissioning
+authorisation it names (or none held), the anchor kind the authority already
+holds for the device, and the outcome the authority reaches under
+evidence-exchange/v4 *Verification at the authority* and v3's *Resolution at
+the authority*. A second table holds the anchor-kind refusal of a runtime
+artifact for a device holding a firmware anchor.
+
+Signing material is read from published corpora; nothing new is minted. The
+firmware key is firmware-telemetry/manifest-vectors-v3.json's test seed, and
+the commissioning key is evidence-exchange/vectors/commissioning-authorization.json's.
+The checker is written separately and shares no code with this file.
+
+Run from the repository root:
+
+    python3 scripts/generate-evidence-exchange-firmware-anchor-vectors-v4          # write
+    python3 scripts/generate-evidence-exchange-firmware-anchor-vectors-v4 --check  # compare
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+import pathlib
+import sys
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "evidence-exchange" / "vectors" / "firmware-anchor-registration-v4.json"
+MANIFESTS = ROOT / "firmware-telemetry" / "manifest-vectors-v3.json"
+COMMISSIONING = ROOT / "evidence-exchange" / "vectors" / "commissioning-authorization.json"
+AUTH_DOMAIN = b"ori.evidence_commissioning_authorization.v1\x00"
+# A second Ed25519 key, published here as a test value, that never holds an anchor.
+FOREIGN_SEED = "f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff000102030405060708090a0b0c0d0e0f"
+
+
+def canonical(obj: Any) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def key(seed_hex: str) -> Ed25519PrivateKey:
+    return Ed25519PrivateKey.from_private_bytes(bytes.fromhex(seed_hex))
+
+
+def raw_public(k: Ed25519PrivateKey) -> bytes:
+    return k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+
+
+def sign_manifest(manifest: dict, k: Ed25519PrivateKey) -> dict:
+    body = canonical(manifest)
+    return {"manifest": manifest, "manifest_hash": digest(body),
+            "signature": "ed25519:" + base64.b64encode(k.sign(body)).decode()}
+
+
+def epoch(manifest: dict, manifest_hash: str) -> str:
+    return digest(canonical({"capability_hash": manifest_hash, "device_id": manifest["device_id"],
+                             "posture": manifest["posture"], "public_key_b64": manifest["public_key_b64"],
+                             "v": 1}))
+
+
+def authorization(device_id: str, pubkey_hex: str, epoch_id: str, signer: Ed25519PrivateKey,
+                  key_id: str) -> dict:
+    body = {"v": 1, "device_id": device_id, "pubkey_hex": pubkey_hex, "anchor_epoch_id": epoch_id,
+            "actor": "commissioning@site", "reason": "firmware node commissioning",
+            "issued_at_ms": 1787000000000, "key_id": key_id}
+    sig = signer.sign(AUTH_DOMAIN + canonical(body))
+    return {**body, "signature": "ed25519:" + base64.b64encode(sig).decode()}
+
+
+def registration(message: dict, commissioning_digest: str, device_id: str | None = None,
+                 epoch_id: str | None = None) -> dict:
+    m = message["manifest"]
+    return {"v": 1, "device_id": device_id or m["device_id"],
+            "anchor_epoch_id": epoch_id or epoch(m, message["manifest_hash"]),
+            "capability_manifest": message, "commissioning_digest": commissioning_digest}
+
+
+def build() -> dict:
+    manifests = json.loads(MANIFESTS.read_text(encoding="utf-8"))
+    comm = json.loads(COMMISSIONING.read_text(encoding="utf-8"))
+    fw = key(manifests["test_seed_hex"])
+    fw_hex = raw_public(fw).hex()
+    signer = key(comm["signing_key_seed_hex"])
+    comm_key_id = comm["cases"][0]["artifact"]["key_id"]
+    foreign = key(FOREIGN_SEED)
+    base_message = next(c["message"] for c in manifests["cases"] if c["name"] == "sensor_node")
+    assert base64.b64decode(base_message["manifest"]["public_key_b64"]) == raw_public(fw)
+    base_manifest = base_message["manifest"]
+    device = base_manifest["device_id"]
+
+    def authorised(message: dict) -> tuple[dict, str]:
+        m = message["manifest"]
+        pub = base64.b64decode(m["public_key_b64"]).hex()
+        auth = authorization(m["device_id"], pub, epoch(m, message["manifest_hash"]), signer, comm_key_id)
+        return auth, digest(canonical(auth))
+
+    cases: list[dict] = []
+
+    def add(name: str, note: str, reg: Any, auth: dict | None, expected: dict, *, held: str = "none",
+            auth_state: str = "held", raw: bytes | None = None) -> None:
+        body = raw if raw is not None else canonical(reg)
+        cases.append({
+            "name": name, "note": note,
+            "registration_b64": base64.b64encode(body).decode(),
+            "authorization": auth, "authorization_state": auth_state if auth else "absent",
+            "held_anchor_kind": held, "expected": expected})
+
+    def accepted(message: dict, auth: dict) -> dict:
+        m = message["manifest"]
+        return {"status": 200, "outcome": "accepted", "reason": "", "disposition": None,
+                "confirmation": {"device_id": m["device_id"],
+                                 "anchor_epoch_id": epoch(m, message["manifest_hash"]),
+                                 "pubkey_hex": base64.b64decode(m["public_key_b64"]).hex(),
+                                 "actor": auth["actor"]}}
+
+    def refused(status: int, reason: str, disposition: str | None = "artifact_terminal") -> dict:
+        outcome = "refused_retained" if disposition == "artifact_terminal" else "refused"
+        return {"status": status, "outcome": outcome, "reason": reason, "disposition": disposition,
+                "confirmation": None}
+
+    # Valid: the published sealed_flash manifest, and a development one signed with the same key.
+    auth, dig = authorised(base_message)
+    add("valid_sealed_flash", "The published sensor_node manifest, authorised for its recomputed epoch.",
+        registration(base_message, dig), auth, accepted(base_message, auth))
+    dev_manifest = {**copy.deepcopy(base_manifest), "posture": "development", "secure_boot_enabled": False,
+                    "flash_encryption_enabled": False, "key_storage": "dev_flash"}
+    dev_message = sign_manifest(dev_manifest, fw)
+    dev_auth, dev_dig = authorised(dev_message)
+    add("valid_development", "Same key and device in development posture: a different epoch, confirmed under its own authorisation.",
+        registration(dev_message, dev_dig), dev_auth, accepted(dev_message, dev_auth))
+    add("valid_pending", "No authorisation held under the digest: retained pending, accepted, no confirmation.",
+        registration(base_message, dig), None,
+        {"status": 200, "outcome": "accepted", "reason": "", "disposition": "retained_pending",
+         "confirmation": None})
+
+    base_reg = registration(base_message, dig)
+
+    def variant(mutate) -> dict:
+        reg = copy.deepcopy(base_reg)
+        mutate(reg)
+        return reg
+
+    # Step 1, form.
+    add("reject_extra_field", "A field the artifact does not define.",
+        variant(lambda r: r.__setitem__("key_id", "fw-key")), auth, refused(400, "malformed"))
+    add("reject_missing_digest", "commissioning_digest absent.",
+        variant(lambda r: r.pop("commissioning_digest")), auth, refused(400, "malformed"))
+    add("reject_digest_uppercase", "commissioning_digest in uppercase hex.",
+        variant(lambda r: r.__setitem__("commissioning_digest", "sha256:" + dig[7:].upper())), auth,
+        refused(400, "malformed"))
+    add("reject_wrapper_extra_member", "capability_manifest carries a fourth member.",
+        variant(lambda r: r["capability_manifest"].__setitem__("received_at_ms", 1)), auth,
+        refused(400, "malformed"))
+    add("reject_device_id_slash", "device_id outside the routing domain.",
+        variant(lambda r: r.__setitem__("device_id", "ori-fw/7c9f2b3a")), auth, refused(400, "malformed"))
+    add("reject_non_canonical_bytes", "The registration bytes carry whitespace, so they do not re-canonicalise to themselves.",
+        None, auth, refused(400, "malformed"),
+        raw=json.dumps(base_reg, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+    add("reject_unsupported_version", "A positive v this version does not define: decided before its grammar.",
+        variant(lambda r: r.__setitem__("v", 2)), auth, refused(422, "unrecognised_version", None))
+
+    # Step 2, the members the authority reads. Each manifest is re-signed, so only the named member differs.
+    def resigned(change, name: str, note: str, reason_status=(400, "malformed")) -> None:
+        m = copy.deepcopy(base_manifest)
+        change(m)
+        message = sign_manifest(m, fw)
+        a = authorization(device, fw_hex, base_reg["anchor_epoch_id"], signer, comm_key_id)
+        add(name, note, registration(message, digest(canonical(a)), device_id=device,
+                                     epoch_id=base_reg["anchor_epoch_id"]),
+            a, refused(*reason_status))
+
+    resigned(lambda m: m.__setitem__("alg", "ed448"), "reject_alg_not_ed25519", "manifest.alg is not ed25519.")
+    resigned(lambda m: m.__setitem__("posture", "hardware_key"), "reject_posture_hardware_key",
+             "hardware_key is reserved and refused for now.")
+    resigned(lambda m: m.__setitem__("public_key_b64", m["public_key_b64"].rstrip("=")),
+             "reject_public_key_unpadded", "public_key_b64 without its padding: never normalised.")
+    resigned(lambda m: m.__setitem__("public_key_b64", base64.b64encode(raw_public(fw)[:31]).decode()),
+             "reject_public_key_short", "public_key_b64 decodes to 31 bytes.")
+    add("reject_signature_wrong_shape", "signature is not ed25519: plus 64 bytes in Base64.",
+        variant(lambda r: r["capability_manifest"].__setitem__("signature", "ed25519:AAAA")), auth,
+        refused(400, "malformed"))
+    add("reject_manifest_hash_uppercase", "manifest_hash in uppercase hex.",
+        variant(lambda r: r["capability_manifest"].__setitem__(
+            "manifest_hash", "sha256:" + r["capability_manifest"]["manifest_hash"][7:].upper())),
+        auth, refused(400, "malformed"))
+
+    # Step 3, possession.
+    def foreign_signed(r: dict) -> None:
+        body = canonical(r["capability_manifest"]["manifest"])
+        r["capability_manifest"]["signature"] = "ed25519:" + base64.b64encode(foreign.sign(body)).decode()
+
+    add("reject_signature_other_key", "A well-formed signature by a key other than the one the manifest carries.",
+        variant(foreign_signed), auth, refused(422, "bad_authenticator"))
+
+    def tampered(r: dict) -> None:
+        m = r["capability_manifest"]["manifest"]
+        m["firmware_version"] = "0.1.1"
+        r["capability_manifest"]["manifest_hash"] = digest(canonical(m))
+
+    add("reject_manifest_altered_after_signing", "firmware_version changed and the hash recomputed; the signature no longer covers the bytes.",
+        variant(tampered), auth, refused(422, "bad_authenticator"))
+
+    # Step 4, the manifest's hash.
+    add("reject_manifest_hash_mismatch", "The signature verifies, but manifest_hash names other bytes.",
+        variant(lambda r: r["capability_manifest"].__setitem__("manifest_hash", digest(b"other"))), auth,
+        refused(422, "binding_mismatch"))
+
+    # Step 5, the device.
+    add("reject_device_mismatch", "The registration names a device the manifest does not.",
+        variant(lambda r: r.__setitem__("device_id", "ori-fw-00000000")), auth,
+        refused(422, "binding_mismatch"))
+
+    # Step 6, the epoch.
+    add("reject_epoch_claimed_for_other_posture", "anchor_epoch_id is the development epoch, the manifest sealed_flash.",
+        variant(lambda r: r.__setitem__("anchor_epoch_id", dev_auth["anchor_epoch_id"])), auth,
+        refused(422, "binding_mismatch"))
+
+    # Step 7, the anchor kind.
+    add("reject_runtime_anchor_held", "The device already holds a runtime anchor.",
+        copy.deepcopy(base_reg), auth, refused(422, "binding_mismatch"), held="runtime_anchor")
+    add("reject_runtime_registration_pending", "The device retains a runtime registration pending.",
+        copy.deepcopy(base_reg), auth, refused(422, "binding_mismatch"), held="runtime_pending")
+    add("valid_firmware_anchor_held", "The device already holds a firmware anchor: no kind conflict; an identical binding applies idempotently.",
+        copy.deepcopy(base_reg), auth, accepted(base_message, auth), held="firmware_anchor")
+
+    # Resolution under v3.
+    wrong_key_auth = authorization(device, raw_public(foreign).hex(), base_reg["anchor_epoch_id"], signer,
+                                   comm_key_id)
+    add("reject_authorisation_binds_other_key", "The named authorisation licenses another key for this epoch.",
+        registration(base_message, digest(canonical(wrong_key_auth))), wrong_key_auth,
+        refused(422, "commissioning_digest_mismatch"))
+    add("reject_authorisation_revoked", "The named authorisation is held revoked.",
+        copy.deepcopy(base_reg), auth, refused(422, "commissioning_digest_mismatch"), auth_state="revoked")
+
+    kind_cases = []
+    for artifact in ("anchor_registration", "delivery_envelope", "checkpoint"):
+        for held in ("firmware_anchor", "firmware_pending"):
+            kind_cases.append({"name": f"reject_{artifact}_for_{held}", "artifact_type": artifact,
+                               "held_anchor_kind": held,
+                               "expected": {"status": 422, "reason": "binding_mismatch",
+                                            "disposition": "artifact_terminal"}})
+
+    return {
+        "contract": "evidence-exchange/v4",
+        "artifact": "firmware_anchor_registration",
+        "comment": ("Each case is one firmware anchor registration offered to the evidence authority. "
+                    "registration_b64 is the exact request body. authorization is the commissioning "
+                    "authorisation the registration's commissioning_digest names, held by the authority in "
+                    "authorization_state (held, revoked) or absent. held_anchor_kind is what the authority "
+                    "already holds for the device: none, runtime_anchor, runtime_pending or firmware_anchor. "
+                    "expected is the authority's answer on evidence-transport/v3 and, for an applied "
+                    "registration, the binding its epoch confirmation carries. kind_cases are runtime "
+                    "artifacts for a device holding a firmware anchor; each is refused by anchor kind once its "
+                    "form is verified, before any key is selected."),
+        "warning": "Seeds are published test values and must never sign anything real.",
+        "firmware_key_source": "firmware-telemetry/manifest-vectors-v3.json test_seed_hex",
+        "commissioning_key_source": "evidence-exchange/vectors/commissioning-authorization.json signing_key_seed_hex",
+        "commissioning_key_id": comm_key_id,
+        "commissioning_public_hex": raw_public(signer).hex(),
+        "foreign_seed_hex": FOREIGN_SEED,
+        "cases": cases,
+        "kind_cases": kind_cases,
+    }
+
+
+def main(args: list[str]) -> int:
+    if args and args != ["--check"]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    text = json.dumps(build(), indent=2, ensure_ascii=False) + "\n"
+    if args == ["--check"]:
+        if OUT.read_text(encoding="utf-8") != text:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces")
+        return 0
+    OUT.write_text(text, encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

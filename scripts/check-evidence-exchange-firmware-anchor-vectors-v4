@@ -1,0 +1,389 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the evidence-exchange/v4 firmware anchor registration corpus.
+
+Replays every case in evidence-exchange/vectors/firmware-anchor-registration-v4.json
+through a verifier written from the contract, independently of the generator:
+
+- the order of the checks in *Verification at the authority*, and the refusal
+  each check names, are read from evidence-exchange/v4.md, never hard-coded;
+- the postures admitted are read from step 2;
+- the disposition each refusal produces is read from evidence-exchange/v3's
+  emission table;
+- resolution follows v3's *Resolution at the authority* for the three states
+  the corpus holds: held, revoked, absent.
+
+It also requires every check's refusal to be exercised, each reject case to
+differ in bytes from the published valid case, and the anchor-kind refusal to
+be shown for every runtime artifact type against both firmware states.
+
+    python3 scripts/check-evidence-exchange-firmware-anchor-vectors-v4
+    python3 scripts/check-evidence-exchange-firmware-anchor-vectors-v4 --mutations
+
+`--mutations` corrupts the corpus and weakens the contract, and requires every
+mutant to be refused. A held sentence guards an edit to itself only; it cannot
+detect a contradicting sentence added elsewhere, so contract review remains
+necessary.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+import unicodedata
+
+try:
+    from cryptography.exceptions import InvalidSignature
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+except ImportError:  # pragma: no cover
+    print("check-evidence-exchange-firmware-anchor-vectors-v4 needs the cryptography package", file=sys.stderr)
+    sys.exit(2)
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "evidence-exchange" / "v4.md"
+V3 = ROOT / "evidence-exchange" / "v3.md"
+CORPUS = ROOT / "evidence-exchange" / "vectors" / "firmware-anchor-registration-v4.json"
+AUTH_DOMAIN = b"ori.evidence_commissioning_authorization.v1\x00"
+FIELDS = {"v", "device_id", "anchor_epoch_id", "capability_manifest", "commissioning_digest"}
+WRAPPER = {"manifest", "manifest_hash", "signature"}
+HELD_SENTENCES = {
+    "hardware_key": "`hardware_key` is refused here",
+    "kind_order": "the anchor kind is decided once the artifact's form is verified and before any key is selected",
+    "no_key_id": "It is the one artifact of this contract that names no key by `key_id`",
+}
+RUNTIME_TYPES = ("anchor_registration", "delivery_envelope", "checkpoint")
+
+
+class Failure(Exception):
+    pass
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def section(text: str, heading: str) -> str:
+    start = text.find(heading)
+    if start < 0:
+        raise Failure(f"evidence-exchange/v4 lacks {heading!r}")
+    end = text.find("\n### ", start + len(heading))
+    end2 = text.find("\n## ", start + len(heading))
+    ends = [e for e in (end, end2) if e > 0]
+    return text[start:min(ends) if ends else len(text)]
+
+
+def load_contract(text: str, v3: str) -> dict:
+    block = section(text, "### Verification at the authority")
+    items = re.findall(r"^(\d)\. \*\*([^*]+)\*\*(.*?)(?=^\d\. \*\*|\Z)", block, re.MULTILINE | re.DOTALL)
+    if [int(n) for n, _t, _b in items] != list(range(1, len(items) + 1)) or len(items) != 7:
+        raise Failure("Verification at the authority no longer lists seven numbered checks")
+    steps = []
+    for _n, title, body in items:
+        found = re.findall(r"Otherwise `(\d{3}) (\w+)`", flat(body))
+        if len(found) != 1:
+            raise Failure(f"check {title!r} does not name exactly one refusal")
+        steps.append((title.strip().rstrip(".").lower(), int(found[0][0]), found[0][1]))
+    wanted = ["form", "the members the authority reads", "possession", "the manifest's hash", "the device",
+              "the epoch", "the anchor kind"]
+    if [s[0] for s in steps] != wanted:
+        raise Failure(f"the checks are no longer in the order this verifier models: {[s[0] for s in steps]}")
+    postures = re.search(r"`posture` is ((?:`\w+`(?:, | or )?)+)\.", flat(items[1][2]))
+    if postures is None:
+        raise Failure("step 2 no longer states the admitted postures")
+    whole = flat(text)
+    for name, sentence in HELD_SENTENCES.items():
+        if whole.count(flat(sentence)) != 1:
+            raise Failure(f"evidence-exchange/v4 no longer states the {name} rule exactly once")
+    emission = {}
+    for status, reason in (("400", "malformed"), ("422", "bad_authenticator"), ("422", "binding_mismatch")):
+        row = re.search(rf"^\| `{status} {reason}` \| `(\w+)` \| `(\w+)` \|", v3, re.MULTILINE)
+        if row is None:
+            raise Failure(f"evidence-exchange/v3's emission table lacks {status} {reason}")
+        emission[reason] = row.group(2)
+    row = re.search(r"^\| Registration refused `commissioning_digest_mismatch`[^|]*\| `(\w+)` \| `(\w+)` \|", v3,
+                    re.MULTILINE)
+    pending = re.search(r"^\| Registration retained pending \| `(\w+)` \| `(\w+)` \|", v3, re.MULTILINE)
+    if row is None or pending is None:
+        raise Failure("evidence-exchange/v3's emission table lacks the registration rows")
+    emission["commissioning_digest_mismatch"] = row.group(2)
+    emission["pending"] = pending.group(2)
+    return {"steps": steps, "postures": set(re.findall(r"`(\w+)`", postures.group(1))), "emission": emission}
+
+
+def canon(value) -> bytes:
+    """Canonical bytes, written from v3 *Canonical encoding* (code-point key order)."""
+    def enc(v) -> str:
+        if v is None:
+            return "null"
+        if v is True:
+            return "true"
+        if v is False:
+            return "false"
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, float):
+            return repr(v)
+        if isinstance(v, str):
+            out = ['"']
+            for ch in v:
+                o = ord(ch)
+                if ch == '"':
+                    out.append('\\"')
+                elif ch == "\\":
+                    out.append("\\\\")
+                elif o < 0x20:
+                    out.append({8: "\\b", 9: "\\t", 10: "\\n", 12: "\\f", 13: "\\r"}.get(o, f"\\u{o:04x}"))
+                else:
+                    out.append(ch)
+            out.append('"')
+            return "".join(out)
+        if isinstance(v, list):
+            return "[" + ",".join(enc(x) for x in v) + "]"
+        if isinstance(v, dict):
+            return "{" + ",".join(enc(k) + ":" + enc(v[k]) for k in sorted(v)) + "}"
+        raise Failure(f"unencodable value {v!r}")
+    return enc(value).encode("utf-8")
+
+
+def sha(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def is_hexdigest(value) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", value) is not None
+
+
+def in_routing_domain(value) -> bool:
+    if not isinstance(value, str) or not 1 <= len(value) <= 128:
+        return False
+    return all(unicodedata.category(c) != "Cc" and not c.isspace() and c not in "/+#" for c in value)
+
+
+def strict_b64(value: str, length: int) -> bytes | None:
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    if len(raw) != length or base64.b64encode(raw).decode() != value:
+        return None
+    return raw
+
+
+def verify(case: dict, model: dict) -> dict:
+    """The authority's answer to one case, from the contract model alone."""
+    body = base64.b64decode(case["registration_b64"])
+    emission = model["emission"]
+
+    def refuse(status: int, reason: str) -> dict:
+        disposition = emission.get(reason)
+        return {"status": status, "outcome": "refused_retained" if disposition else "refused", "reason": reason,
+                "disposition": disposition, "confirmation": None}
+
+    step = {name: (status, reason) for name, status, reason in model["steps"]}
+    try:
+        reg = json.loads(body)
+    except ValueError:
+        return refuse(*step["form"])
+    if isinstance(reg, dict) and isinstance(reg.get("v"), int) and not isinstance(reg.get("v"), bool) \
+            and reg["v"] > 1:
+        return {"status": 422, "outcome": "refused", "reason": "unrecognised_version", "disposition": None,
+                "confirmation": None}
+    # Step 1, form.
+    ok = (isinstance(reg, dict) and canon(reg) == body and set(reg) == FIELDS and reg["v"] == 1
+          and not isinstance(reg["v"], bool) and in_routing_domain(reg["device_id"])
+          and is_hexdigest(reg["anchor_epoch_id"]) and is_hexdigest(reg["commissioning_digest"])
+          and isinstance(reg["capability_manifest"], dict) and set(reg["capability_manifest"]) == WRAPPER
+          and isinstance(reg["capability_manifest"]["manifest"], dict)
+          and isinstance(reg["capability_manifest"]["manifest_hash"], str)
+          and isinstance(reg["capability_manifest"]["signature"], str))
+    if not ok:
+        return refuse(*step["form"])
+    wrapper = reg["capability_manifest"]
+    manifest = wrapper["manifest"]
+    # Step 2, the members the authority reads.
+    public = strict_b64(manifest.get("public_key_b64"), 32) if isinstance(manifest.get("public_key_b64"), str) \
+        else None
+    sig = wrapper["signature"]
+    sig_raw = strict_b64(sig[len("ed25519:"):], 64) if sig.startswith("ed25519:") else None
+    if (manifest.get("alg") != "ed25519" or not isinstance(manifest.get("device_id"), str) or public is None
+            or manifest.get("posture") not in model["postures"] or not is_hexdigest(wrapper["manifest_hash"])
+            or sig_raw is None):
+        return refuse(*step["the members the authority reads"])
+    signed = canon(manifest)
+    # Step 3, possession.
+    try:
+        Ed25519PublicKey.from_public_bytes(public).verify(sig_raw, signed)
+    except InvalidSignature:
+        return refuse(*step["possession"])
+    # Step 4, the manifest's hash.
+    if wrapper["manifest_hash"] != sha(signed):
+        return refuse(*step["the manifest's hash"])
+    # Step 5, the device.
+    if reg["device_id"] != manifest["device_id"]:
+        return refuse(*step["the device"])
+    # Step 6, the epoch (device-provisioning/v2 anchor_epoch_id).
+    recomputed = sha(canon({"capability_hash": wrapper["manifest_hash"], "device_id": manifest["device_id"],
+                            "posture": manifest["posture"], "public_key_b64": manifest["public_key_b64"], "v": 1}))
+    if reg["anchor_epoch_id"] != recomputed:
+        return refuse(*step["the epoch"])
+    # Step 7, the anchor kind.
+    if case["held_anchor_kind"] in ("runtime_anchor", "runtime_pending"):
+        return refuse(*step["the anchor kind"])
+    # Resolution, v3.
+    auth = case["authorization"]
+    if case["authorization_state"] == "absent" or auth is None:
+        return {"status": 200, "outcome": "accepted", "reason": "", "disposition": emission["pending"],
+                "confirmation": None}
+    if sha(canon(auth)) != reg["commissioning_digest"]:
+        raise Failure(f"{case['name']}: the authorisation given is not the one the registration names")
+    pubkey_hex = public.hex()
+    if case["authorization_state"] == "revoked" or (auth["device_id"], auth["pubkey_hex"], auth["anchor_epoch_id"]) \
+            != (reg["device_id"], pubkey_hex, recomputed):
+        return refuse(422, "commissioning_digest_mismatch")
+    return {"status": 200, "outcome": "accepted", "reason": "", "disposition": None,
+            "confirmation": {"device_id": reg["device_id"], "anchor_epoch_id": recomputed,
+                             "pubkey_hex": pubkey_hex, "actor": auth["actor"]}}
+
+
+def check(corpus: dict, model: dict) -> None:
+    comm_public = bytes.fromhex(corpus["commissioning_public_hex"])
+    names = [c["name"] for c in corpus["cases"]]
+    if len(set(names)) != len(names):
+        raise Failure("case names repeat")
+    by_name = {c["name"]: c for c in corpus["cases"]}
+    valid = by_name.get("valid_sealed_flash")
+    if valid is None:
+        raise Failure("the corpus lacks valid_sealed_flash")
+    seen_reasons, postures = set(), set()
+    for case in corpus["cases"]:
+        auth = case["authorization"]
+        if auth is not None:
+            body = {k: v for k, v in auth.items() if k != "signature"}
+            try:
+                Ed25519PublicKey.from_public_bytes(comm_public).verify(
+                    base64.b64decode(auth["signature"][len("ed25519:"):]), AUTH_DOMAIN + canon(body))
+            except InvalidSignature:
+                raise Failure(f"{case['name']}: the authorisation's signature does not verify") from None
+        answer = verify(case, model)
+        if answer != case["expected"]:
+            raise Failure(f"{case['name']}: the contract gives {answer}, the corpus {case['expected']}")
+        if case["name"].startswith("reject_"):
+            if answer["outcome"] == "accepted":
+                raise Failure(f"{case['name']} is accepted")
+            if case["registration_b64"] == valid["registration_b64"] and case["held_anchor_kind"] == "none" \
+                    and case["authorization_state"] == "held":
+                raise Failure(f"{case['name']} no longer differs from valid_sealed_flash")
+            seen_reasons.add((answer["status"], answer["reason"]))
+        elif case["name"].startswith("valid_"):
+            if answer["outcome"] != "accepted":
+                raise Failure(f"{case['name']} is refused")
+            reg = json.loads(base64.b64decode(case["registration_b64"]))
+            postures.add(reg["capability_manifest"]["manifest"]["posture"])
+        else:
+            raise Failure(f"{case['name']} is neither valid_ nor reject_")
+    for _name, status, reason in model["steps"]:
+        if (status, reason) not in seen_reasons:
+            raise Failure(f"no reject case is refused {status} {reason}")
+    if (422, "commissioning_digest_mismatch") not in seen_reasons:
+        raise Failure("no reject case is refused commissioning_digest_mismatch")
+    if postures != model["postures"]:
+        raise Failure(f"valid cases cover postures {sorted(postures)}, the contract admits {sorted(model['postures'])}")
+    kinds = {(k["artifact_type"], k["held_anchor_kind"]) for k in corpus["kind_cases"]}
+    wanted = {(a, h) for a in RUNTIME_TYPES for h in ("firmware_anchor", "firmware_pending")}
+    if kinds != wanted:
+        raise Failure("kind_cases do not cover every runtime artifact against both firmware states")
+    kind_step = dict((n, (s, r)) for n, s, r in model["steps"])["the anchor kind"]
+    for k in corpus["kind_cases"]:
+        expected = {"status": kind_step[0], "reason": kind_step[1], "disposition": model["emission"][kind_step[1]]}
+        if k["expected"] != expected:
+            raise Failure(f"{k['name']}: the contract gives {expected}")
+
+
+def main() -> int:
+    text = CONTRACT.read_text(encoding="utf-8")
+    v3 = V3.read_text(encoding="utf-8")
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    try:
+        check(corpus, load_contract(text, v3))
+    except Failure as error:
+        print(f"check-evidence-exchange-firmware-anchor-vectors-v4: {error}", file=sys.stderr)
+        return 1
+    if "--mutations" in sys.argv[1:]:
+        survived, total = [], 0
+
+        def refused(doc: dict, contract: str) -> bool:
+            try:
+                check(doc, load_contract(contract, v3))
+            except Failure:
+                return True
+            return False
+
+        for i, case in enumerate(corpus["cases"]):
+            for field, value in (("status", 418), ("reason", "conflict"), ("disposition", "epoch_reprovisioning_required")):
+                bad = copy.deepcopy(corpus)
+                bad["cases"][i]["expected"][field] = value
+                total += 1
+                if not refused(bad, text):
+                    survived.append(f"{case['name']}: expected {field} changed")
+            bad = copy.deepcopy(corpus)
+            # Bytes a form check refuses, or for a case a form check already refuses, the valid bytes.
+            source = "valid_sealed_flash" if case["expected"]["reason"] == "malformed" else "reject_extra_field"
+            bad["cases"][i]["registration_b64"] = next(
+                c["registration_b64"] for c in corpus["cases"] if c["name"] == source)
+            total += 1
+            if not refused(bad, text):
+                survived.append(f"{case['name']}: bytes replaced")
+        for i, case in enumerate(corpus["kind_cases"]):
+            bad = copy.deepcopy(corpus)
+            bad["kind_cases"][i]["expected"]["status"] = 401
+            total += 1
+            if not refused(bad, text):
+                survived.append(f"{case['name']}: status changed")
+        bad = copy.deepcopy(corpus)
+        bad["kind_cases"].pop()
+        total += 1
+        if not refused(bad, text):
+            survived.append("a kind case removed")
+        for reason in {r for _n, _s, r in load_contract(text, v3)["steps"]}:
+            bad = copy.deepcopy(corpus)
+            bad["cases"] = [c for c in corpus["cases"] if c["expected"]["reason"] != reason]
+            total += 1
+            if not refused(bad, text):
+                survived.append(f"every {reason} case removed")
+        contract_mutants = {
+            "hardware_key admitted": ("`posture` is `development` or\n   `sealed_flash`.",
+                                      "`posture` is `development`, `sealed_flash` or\n   `hardware_key`."),
+            "possession refused as binding": ("over the canonical bytes of `manifest` as\n   [firmware-telemetry/v1.md](../firmware-telemetry/v1.md#capability-manifest)\n   signs them. Otherwise `422 bad_authenticator`.",
+                                              "over the canonical bytes of `manifest` as\n   [firmware-telemetry/v1.md](../firmware-telemetry/v1.md#capability-manifest)\n   signs them. Otherwise `422 binding_mismatch`."),
+            "kind refused as unknown key": ("registration retained pending, per\n   [One anchor kind per device](#one-anchor-kind-per-device). Otherwise\n   `422 binding_mismatch`.",
+                                            "registration retained pending, per\n   [One anchor kind per device](#one-anchor-kind-per-device). Otherwise\n   `422 unknown_key`."),
+            "form refused as 422": ("strings. Otherwise `400 malformed`.", "strings. Otherwise `422 malformed`."),
+            "kind order dropped": ("the anchor kind is\ndecided once the artifact's form is verified and before any key is selected",
+                                   "the anchor kind is\ndecided after the key is selected"),
+            "hardware_key sentence dropped": ("`hardware_key` is refused here", "`hardware_key` is admitted here"),
+        }
+        for label, (old, new) in contract_mutants.items():
+            total += 1
+            if text.count(old) != 1:
+                survived.append(f"contract mutant {label!r} matches {text.count(old)} places")
+            elif not refused(corpus, text.replace(old, new)):
+                survived.append(f"contract mutant: {label}")
+        if survived:
+            for label in survived:
+                print(f"mutant survived: {label}", file=sys.stderr)
+            return 1
+        print(f"firmware anchor registration mutations: {total} refused")
+    print(f"firmware anchor registration vectors: {len(corpus['cases'])} cases and "
+          f"{len(corpus['kind_cases'])} kind cases hold to evidence-exchange/v4")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

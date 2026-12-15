@@ -575,8 +575,10 @@ Validated against `status/`; the records carry adoption and proof in full.
 | evidence-exchange | v1 | `draft` | `frozen` | claiming-merge, gateway `1d46303`, 2026-08-25; audit complete |
 | evidence-exchange | v2 | `draft` | `frozen` | shipment, evidence-authority `43f03e8`, 2026-10-01; audit complete |
 | evidence-exchange | v3 | `draft` | `amendable` | — |
+| evidence-exchange | v4 | `draft` | `amendable` | — |
 | evidence-transport | v1 | `draft` | `frozen` | shipment, evidence-authority `43f03e8`, 2026-10-01; audit complete |
 | evidence-transport | v2 | `draft` | `frozen` | shipment, evidence-authority `43f03e8`, 2026-10-01; audit complete |
+| evidence-transport | v3 | `draft` | `amendable` | — |
 | firmware-commands | v1 | `draft` | `frozen` | claiming-merge, runtime `95a08b7`, 2026-07-17; audit complete |
 | firmware-commands | v2 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
 | firmware-commands | v3 | `draft` | `amendable` | — |
