@@ -77,6 +77,21 @@ New implementation gaps should be added here, naming the owning repository.
   neither lan-app-api status record records an adoption, so a locally seeded
   or recovered registry cannot approve Tier C over a released runtime and
   gateway until both ship; the safe default remains non-actuating.
+- **SMS phone enrolment and Tier C replies over an unauthenticated provider
+  ingress**
+  ([webhook-bridge/v1.md](../webhook-bridge/v1.md#what-this-contract-is-not)):
+  the webhook bridge verifies no provider signature. tier-c-approvers/v1
+  states that "The registry cannot make an asserted SMS sender number stronger
+  than the carrier or webhook authentication that supplied it". Over such an
+  ingress:
+  - phone enrolment proves knowledge of the challenge, not that the existing
+    approver holds their phone;
+  - anyone who can reach the bridge and has seen the outbound ask, which
+    carries the proposal id, can forge a scoped `YES-<proposal_id>` Tier C
+    reply.
+
+  Any enforcement would live in `ori-runtime`. Whether either step is
+  restricted over such an ingress is pending a maintainer ruling.
 
 ## skills-package/v2 adoption targets
 
