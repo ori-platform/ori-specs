@@ -12,7 +12,9 @@ its own contract returns.
 a `key` collide. `initial` is the durable set state: the accepted provisioning
 document (generation, content, whether it declares actuating hardware), the
 accepted binding (generation, `binding_seq`), any pending binding, whether an
-entitlement is held, and whether the latch is set.
+entitlement is held, and whether the latch is set. An optional
+`withdrawn_binding` holds a binding the latch withdrew; it licenses nothing and
+stays the `binding_seq` freshness reference.
 
 A provisioning document's `content` labels its signed payload's `config`
 member, the only part freshness compares at an equal generation. A document may
