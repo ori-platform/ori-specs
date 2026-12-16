@@ -1,8 +1,25 @@
 #!/usr/bin/env python3
-"""Independently verify the tier-c-approvers/v1 transition corpus.
+"""Independently verify the tier-c-approvers/v1 transition corpus, and the
+tier-c-approvers/v2 cases for SMS received on the runtime's SMS webhook.
 
 The generator is not imported. This is a small state model, not a runtime,
 gateway, channel-authenticator or database consumer test.
+
+The v2 pass replays `tier-c-approvers/vectors/sms-webhook-v2.json` through the
+same model, with v2's rule for the SMS webhook. Each SMS message carries
+`receive_path`, the configured ingress that received it (`webhook` or
+`modem`), as bounded test context. The model decides by the message's purpose
+and that path alone: on the webhook a Tier C `yes` or `no` is refused
+`ingress_unauthenticated` with no state change, and an `ORI-ENROL-V1` text is
+not received on an authenticated ingress, so it authorizes nothing and is not
+the first text for its challenge; a candidate's possession reply is decided as
+v1 decides it. Through the modem every purpose is decided as v1 decides it.
+Neither the `authenticated` flag nor any claim the message makes about its
+origin changes a decision: every webhook message replays the same with no
+claims and with every claim. `--mutations` adds the v2 defects (each refusal
+removed, the refusal applied to possession or to the modem, a webhook text
+reserving the first slot, a claim honoured) and requires a named case to
+refuse each.
 """
 
 from __future__ import annotations
@@ -23,6 +40,15 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CORPUS = ROOT / "tier-c-approvers" / "vectors" / "transitions.json"
 CONTRACT = ROOT / "tier-c-approvers" / "v1.md"
+CORPUS_V2 = ROOT / "tier-c-approvers" / "vectors" / "sms-webhook-v2.json"
+CONTRACT_V2 = ROOT / "tier-c-approvers" / "v2.md"
+# tier-c-approvers/v2, SMS received on the webhook: the configured SMS ingress a message arrived on, and what a
+# message may assert about its own origin. The path is the runtime's own configuration; no claim moves a message
+# off the webhook.
+RECEIVE_PATHS = ("webhook", "modem")
+REQUEST_CLAIMS = frozenset({"bridge_authenticated", "provider_verified_body", "provider_verified_header"})
+# Members only a v2 case carries.
+V2_MEMBERS = frozenset({"receive_path", "claims", "decision", "enrol_texts"})
 # The sentences of v1.md that make binding the rules this checker evaluates with its own
 # code, each beside its inversion. A pin guards an edit to its own sentence; it cannot detect
 # a contradicting sentence added elsewhere, so contract review remains necessary.
@@ -326,6 +352,7 @@ UNPINNED_TOKENS = {
     "seeded": "a commit's outcome; the rules that refuse it are pinned under their codes",
     "opened": "a proposal's outcome; tier-c-approval/v1 governs opening",
     "approved": "an admission's outcome; the rules that refuse it are pinned under their codes",
+    "rejected": "a `no` admission's outcome under tier-c-approvers/v2; the rules that refuse it are pinned under their codes",
     "unknown_signer": "operator-socket/v3 names it (a key recognised as no configured anchor); v1 states only how the key is selected",
     "proposal_unavailable": "governed by tier-c-approval/v1",
     "already_decided": "governed by tier-c-approval/v1",
@@ -873,10 +900,11 @@ def credential_channel_of_reply(channel: Any) -> Any:
 
 
 class Registry:
-    def __init__(self, initial_mode: str, disabled: frozenset[str] = frozenset()) -> None:
+    def __init__(self, initial_mode: str, disabled: frozenset[str] = frozenset(), version: int = 1) -> None:
         if initial_mode != "locked":
             raise ValueError("invalid initial mode")
         self.disabled = disabled
+        self.version = version
         self.authenticated_channels = set(AUTHENTICATED_PHONE_CHANNELS)
         self.channels: dict[str, str] = {}
         self.initialized = False
@@ -948,6 +976,58 @@ class Registry:
         if failing:
             raise AssertionError(f"defence-in-depth recheck failed with revision unchanged: {failing}")
 
+    def webhook_refused(self, message: dict[str, Any], purpose: str) -> bool:
+        """tier-c-approvers/v2, SMS received on the webhook. On the SMS webhook the
+        runtime "refuses every Tier C reply ... a `yes` or a `no`", takes no
+        `ORI-ENROL-V1` text as an authorization, and keeps the candidate's
+        possession proof. "The runtime decides by the ingress a message arrived
+        on": the purpose and the configured path decide, never the message's
+        `authenticated` flag or its claims. Through the modem, v1 decides."""
+        path, claims = message.get("receive_path"), message.get("claims", [])
+        if path not in RECEIVE_PATHS:
+            raise AssertionError(f"SMS message whose receive_path {path!r} is outside {RECEIVE_PATHS}")
+        if not isinstance(claims, list) or len(set(claims)) != len(claims) or not set(claims) <= REQUEST_CLAIMS:
+            raise AssertionError(f"claims {claims!r} outside the closed set")
+        if purpose not in ("tier_c_yes", "tier_c_no", "enrol_text", "possession"):
+            raise ValueError(f"unknown purpose {purpose}")
+        if "sms_refused_whole" in self.disabled:
+            return True
+        if path == "modem":
+            return "modem_refused" in self.disabled and purpose != "possession"
+        if purpose == "possession":
+            return "webhook_refuses_possession" in self.disabled
+        if claims and "webhook_claims_honoured" in self.disabled:
+            return False
+        return not (
+            (purpose == "tier_c_yes" and "webhook_yes_admitted" in self.disabled)
+            or (purpose == "tier_c_no" and "webhook_no_admitted" in self.disabled)
+            or (purpose == "enrol_text" and "webhook_text_authorizes" in self.disabled)
+        )
+
+    def text_authorizer(self, operation: dict[str, Any]) -> str | None:
+        """v1 Site enrolment: "The first ORI-ENROL-V1 text received on an
+        authenticated ingress for a challenge ID, whoever its sender, is its
+        authorization". v2: a text received on the SMS webhook "is not the first
+        text for its challenge ID, so it can neither authorize an enrolment nor
+        displace a text that can". The first text that counts must be attributed
+        to a phone credential; None is "absent" or unattributed."""
+        texts = operation["enrol_texts"]
+        if not isinstance(texts, list) or not texts:
+            raise AssertionError("enrol_texts must list at least one text")
+        for text in texts:
+            if (not isinstance(text, dict) or "authorizer_credential_id" not in text
+                    or not set(text) <= {"authorizer_credential_id", "receive_path", "claims"}):
+                raise AssertionError(f"enrol text members: {text!r}")
+            if self.webhook_refused(text, "enrol_text"):
+                if "webhook_text_reserves" in self.disabled and text["receive_path"] == "webhook":
+                    return None      # the webhook text takes the first slot and authorizes nothing
+                continue
+            credential = text["authorizer_credential_id"]
+            if credential is None or self.channels.get(credential) not in PHONE_CHANNELS:
+                return None
+            return credential
+        return None
+
     def phone_possession_refusal(self, operation: dict[str, Any], pending: dict[str, Any]) -> str | None:
         """Step 4: "the reply carries no possession text: `possession_required`; or
         it is not on an authenticated ingress, or its code's digest, sender or
@@ -961,6 +1041,14 @@ class Registry:
             return "possession_required"
         if operation.get("value") != candidate["value"] or operation.get("channel") != candidate["channel"]:
             return "possession_invalid"
+        if self.version >= 2 and isinstance(reply, dict) and reply.get("channel") == "sms":
+            # v2: an SMS possession reply states its receive path; on the webhook it is kept.
+            if "receive_path" not in reply or not set(reply) - {"sender", "channel", "text", "authenticated"} <= {
+                    "receive_path", "claims"}:
+                raise AssertionError(f"SMS possession reply without its receive path: {sorted(reply)}")
+            if self.webhook_refused(reply, "possession"):
+                return "possession_invalid"
+            reply = {key: value for key, value in reply.items() if key not in {"receive_path", "claims"}}
         if not isinstance(reply, dict) or set(reply) != {"sender", "channel", "text", "authenticated"}:
             return "possession_invalid"
         prefix = f"ORI-POSSESS-V1 {challenge_id} "
@@ -1043,6 +1131,17 @@ class Registry:
 
     def apply(self, operation: dict[str, Any]) -> str:
         kind = operation["op"]
+        present = V2_MEMBERS & set(operation)
+        if present and self.version < 2:
+            raise AssertionError(f"a v1 step carries {sorted(present)}, which only v2's cases define")
+        if self.version >= 2:
+            if ("receive_path" in operation or "claims" in operation) and (
+                    kind != "admit" or operation.get("channel") != "sms"):
+                raise AssertionError(f"receive_path on a {kind} step that is no sms Tier C reply")
+            if "decision" in operation and (kind != "admit" or operation["decision"] not in ("yes", "no")):
+                raise AssertionError(f"decision {operation['decision']!r} on a {kind} step")
+            if "enrol_texts" in operation and (kind not in {"enrol", "phone_authorize"} or "authorizer" in operation):
+                raise AssertionError(f"enrol_texts on a {kind} step, or beside an authorizer")
         # Revoke judges its document, signer and signature and a locked registry
         # first (operator-socket/v3 Revoke); `revoke_document_first` off puts the
         # bindings ahead of them.
@@ -1291,9 +1390,15 @@ class Registry:
             # nothing." This model carries one
             # authorizer per presentation, so it has no multi-text case; that
             # rule is exercised by operator-socket/v3's corpus, not here.
-            if operation["authorizer"] not in self.active:
+            if "enrol_texts" in operation:
+                authorizer = self.text_authorizer(operation)
+            else:
+                authorizer = operation["authorizer"]
+                if self.version >= 2 and self.channels.get(authorizer) in PHONE_CHANNELS:
+                    raise AssertionError("a v2 phone authorizer named without its texts states no receive path")
+            if authorizer not in self.active:
                 return "authorizer_unavailable"
-            if self.active[operation["authorizer"]] > challenge["sequence"]:
+            if self.active[authorizer] > challenge["sequence"]:
                 return "authorizer_not_preexisting"
             # "An enrolment that names an existing approver must be authorised
             # by one of that approver's own active credentials." The tier C
@@ -1301,7 +1406,7 @@ class Registry:
             # placed there after authorizer_not_preexisting.
             named = challenge["candidate"].get("approver_id") if isinstance(challenge["candidate"], dict) else None
             if (named in self.active_approvers()
-                    and self.approvers.get(operation["authorizer"]) != named
+                    and self.approvers.get(authorizer) != named
                     and "authorizer_same_approver" not in self.disabled):
                 return "authorizer_not_approver"
             if operation.get("local_request") is not True:
@@ -1319,7 +1424,7 @@ class Registry:
                     return "phone_pending_for_value"
                 self.pending_phone[challenge_id] = {
                     "candidate": candidate,
-                    "authorizer": operation["authorizer"],
+                    "authorizer": authorizer,
                     "revision": self.revision,
                     "epoch": self.epoch,
                     "phone_code_sha256": challenge["phone_code_sha256"],
@@ -1431,7 +1536,7 @@ class Registry:
             proposal = self.proposals.get(operation["proposal"])
             if proposal is None:
                 return "proposal_unavailable"
-            if proposal["approved"]:
+            if proposal["approved"] or proposal.get("rejected"):
                 return "already_decided"
             if operation.get("channel") == "local_console" and operation.get("authenticated") is not True:
                 return "ingress_unauthenticated"
@@ -1445,6 +1550,9 @@ class Registry:
                 if (operation.get("authenticated") is not True
                         and "admit_auth_flag" not in self.disabled):
                     return "ingress_unauthenticated"
+                if self.version >= 2 and reply_channel == "sms" and self.webhook_refused(
+                        operation, "tier_c_no" if operation.get("decision") == "no" else "tier_c_yes"):
+                    return "ingress_unauthenticated"
             if proposal["epoch"] != self.epoch:
                 return "epoch_changed"
             sequence = self.active.get(operation["credential"])
@@ -1457,6 +1565,13 @@ class Registry:
                 return "credential_unavailable"
             if sequence > proposal["cutoff"]:
                 return "enrolled_after_proposal"
+            if operation.get("decision") == "no":
+                # v2 Offline tokens and unapproved replies: a `no` passes the same mapping and cutoff and "closes
+                # the proposal `rejected`", recording the credential, epoch, revision and channel.
+                proposal["rejected"] = True
+                proposal["credential_id"] = operation["credential"]
+                proposal["registry_revision"] = self.revision
+                return "rejected"
             proposal["approved"] = True
             proposal["credential_id"] = operation["credential"]
             proposal["registry_revision"] = self.revision
@@ -1642,6 +1757,7 @@ SUCCESS_FIELDS: dict[tuple[str, str], set[str]] = {
     },
     ("open", "opened"): {"proposals"},
     ("admit", "approved"): {"proposals"},
+    ("admit", "rejected"): {"proposals"},
     ("lose", "locked"): {
         "initialized", "device_binding", "site_binding", "active", "values", "channels",
         "approvers", "tombstones", "approver_tombstones", "challenges",
@@ -2405,6 +2521,191 @@ def mutations(corpus: dict[str, Any]) -> None:
     )
 
 
+# tier-c-approvers/v2.md sentences the v2 pass evaluates with its own code, each beside its inversion. As for v1's
+# pins, a pin guards an edit to its own sentence only.
+V2_CLAUSES = (
+    (("**refuses every Tier C reply** as `ingress_unauthenticated`, a `yes` or a `no`, scoped or not, even when the "
+      "token, the bridge signature and the nonce all verify."),
+     ("**refuses a Tier C reply** as `ingress_unauthenticated` only when the token, the bridge signature or the "
+      "nonce fails.")),
+    (("It authorizes nothing, and is not the first text for its challenge ID, so it can neither authorize an "
+      "enrolment nor displace a text that can."),
+     "It authorizes nothing, but is the first text for its challenge ID, so it displaces any later text."),
+    ("An enrolment resting on it is refused `authorizer_unavailable`,",
+     "An enrolment resting on it is accepted,"),
+    ("the SMS webhook stays an authenticated ingress of the `sms` channel, and v1 decides both unchanged.",
+     "the SMS webhook is not an authenticated ingress of the `sms` channel, and both are refused."),
+    (("The runtime decides by the ingress a message arrived on, which its own verified configuration fixes for a "
+      "run, as v1 states."),
+     "The runtime decides by what the message states about its ingress."),
+    (("Nothing in a request moves a message off the SMS webhook or marks it as provider-verified: no header, no "
+      "body member, no value the bridge sets, and no flag or member named for authentication."),
+     "A header or body member the bridge sets may mark a message as provider-verified."),
+    (("A reply from a registry credential ends a proposal unapproved when it is a `no`, which closes the proposal "
+      "`rejected`,"),
+     ("A reply from a registry credential ends a proposal unapproved when it is a `no`, which leaves the proposal "
+      "open,")),
+)
+NAMES_V2 = {
+    "webhook_tier_c_yes_refused",
+    "webhook_tier_c_no_refused",
+    "webhook_enrol_text_reserves_nothing",
+    "webhook_enrol_text_authorizes_nothing",
+    "webhook_possession_reply_kept",
+}
+# Each defect a conforming runtime must not have: a refusal removed, a refusal applied where v2 keeps v1's decision,
+# a webhook text holding the first-text slot, or a claim honoured.
+V2_DEFECTS = (
+    "webhook_yes_admitted",
+    "webhook_no_admitted",
+    "webhook_text_authorizes",
+    "webhook_text_reserves",
+    "webhook_claims_honoured",
+    "webhook_refuses_possession",
+    "modem_refused",
+    "sms_refused_whole",
+)
+
+
+def check_text_v2(text: str) -> None:
+    flat = _flat(text)
+    for sentence, _ in V2_CLAUSES:
+        count = flat.count(_flat(sentence))
+        if count != 1:
+            raise AssertionError(f"tier-c-approvers/v2.md states {count} times: {sentence!r}; the v2 pass "
+                                 "evaluates it once, with its own code")
+
+
+def sms_messages(operation: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Each SMS message a step carries, with its purpose."""
+    messages = []
+    if operation["op"] == "admit" and operation.get("channel") == "sms":
+        messages.append(("tier_c_no" if operation.get("decision") == "no" else "tier_c_yes", operation))
+    reply = operation.get("phone_reply")
+    if isinstance(reply, dict) and reply.get("channel") == "sms":
+        messages.append(("possession", reply))
+    for text in operation.get("enrol_texts", []) or []:
+        messages.append(("enrol_text", text))
+    return messages
+
+
+def run_v2(scenario: dict[str, Any], disabled: frozenset[str] = frozenset()) -> list[str]:
+    """One v2 scenario's verdicts, each step's state change held to the text as in v1's pass."""
+    if set(scenario) != {"name", "initial_mode", "steps"}:
+        raise AssertionError(f"{scenario.get('name')}: scenario members")
+    model = Registry(scenario["initial_mode"], disabled, version=2)
+    verdicts = []
+    for operation in scenario["steps"]:
+        before = snapshot(model)
+        verdict = model.apply(operation)
+        verify_state_change(scenario["name"], operation, verdict, before, snapshot(model))
+        verdicts.append(verdict)
+    return verdicts
+
+
+def check_v2(corpus: dict[str, Any], *, announce: bool = True, disabled: frozenset[str] = frozenset()) -> None:
+    if corpus.get("contract") != "tier-c-approvers/v2" or set(corpus) != {"contract", "note", "scenarios"}:
+        raise AssertionError("v2 cases: wrong contract or members")
+    scenarios = corpus["scenarios"]
+    if len(scenarios) != len(NAMES_V2) or {x["name"] for x in scenarios} != NAMES_V2:
+        raise AssertionError("v2 cases: required scenarios changed")
+    require_channel_flags(scenarios)
+    shown: set[tuple[str, str]] = set()
+    total = 0
+    for scenario in scenarios:
+        for operation in scenario["steps"]:
+            for purpose, message in sms_messages(operation):
+                if message.get("receive_path") not in RECEIVE_PATHS:
+                    raise AssertionError(f"{scenario['name']} {operation['op']}: SMS message without receive_path")
+                shown.add((purpose, message["receive_path"]))
+        verdicts = run_v2(scenario, disabled)
+        for operation, verdict in zip(scenario["steps"], verdicts):
+            if verdict != operation["expect"]:
+                raise AssertionError(f"{scenario['name']} {operation['op']}: {verdict} != {operation['expect']}")
+        total += len(verdicts)
+        # No claim changes a decision: each webhook message replays the same with no claims and with every claim.
+        for index, operation in enumerate(scenario["steps"]):
+            for position, (_, message) in enumerate(sms_messages(operation)):
+                if message["receive_path"] != "webhook":
+                    continue
+                for claims in ([], sorted(REQUEST_CLAIMS)):
+                    variant = copy.deepcopy(scenario)
+                    sms_messages(variant["steps"][index])[position][1]["claims"] = claims
+                    if run_v2(variant, disabled) != verdicts:
+                        raise AssertionError(f"{scenario['name']} {operation['op']}: claims {claims} change a decision")
+    missing = {(purpose, path) for purpose in ("tier_c_yes", "tier_c_no", "enrol_text", "possession")
+               for path in RECEIVE_PATHS} - shown
+    if missing:
+        raise AssertionError(f"v2 cases: no SMS message for {sorted(missing)}")
+    if announce:
+        print(f"tier-c-approvers/v2: {len(scenarios)} SMS webhook scenarios, {total} transitions verified")
+
+
+def defect_case(corpus: dict[str, Any], defect: str) -> str | None:
+    """The case that refuses a model with this defect, or None when every case passes."""
+    try:
+        check_v2(corpus, announce=False, disabled=frozenset({defect}))
+    except AssertionError as exc:
+        return str(exc)
+    return None
+
+
+def mutations_v2(corpus: dict[str, Any], text: str) -> None:
+    mutants: list[tuple[str, dict[str, Any]]] = []
+    for i, scenario in enumerate(corpus["scenarios"]):
+        dropped = copy.deepcopy(corpus)
+        del dropped["scenarios"][i]
+        mutants.append((f"without {scenario['name']}", dropped))
+        for j, operation in enumerate(scenario["steps"]):
+            flipped = copy.deepcopy(corpus)
+            flipped["scenarios"][i]["steps"][j]["expect"] = (
+                "ingress_unauthenticated" if operation["expect"] != "ingress_unauthenticated" else "approved")
+            mutants.append((f"{scenario['name']} step {j} expects another verdict", flipped))
+            for position, (purpose, message) in enumerate(sms_messages(operation)):
+                where = f"{scenario['name']} step {j} {purpose}"
+                removed = copy.deepcopy(corpus)
+                del sms_messages(removed["scenarios"][i]["steps"][j])[position][1]["receive_path"]
+                mutants.append((f"{where} without receive_path", removed))
+                if purpose == "possession":
+                    continue  # v2 keeps the possession reply on either path; swapping it must change nothing
+                swapped = copy.deepcopy(corpus)
+                target = sms_messages(swapped["scenarios"][i]["steps"][j])[position][1]
+                target["receive_path"] = "modem" if message["receive_path"] == "webhook" else "webhook"
+                mutants.append((f"{where} on the other path", swapped))
+    for name, mutant in mutants:
+        try:
+            check_v2(mutant, announce=False)
+        except AssertionError:
+            continue
+        raise AssertionError(f"v2 mutation accepted: {name}")
+    # A possession reply is decided the same on either path.
+    kept = 0
+    for i, scenario in enumerate(corpus["scenarios"]):
+        for j, operation in enumerate(scenario["steps"]):
+            for position, (purpose, message) in enumerate(sms_messages(operation)):
+                if purpose != "possession":
+                    continue
+                swapped = copy.deepcopy(corpus)
+                target = sms_messages(swapped["scenarios"][i]["steps"][j])[position][1]
+                target["receive_path"] = "modem" if message["receive_path"] == "webhook" else "webhook"
+                check_v2(swapped, announce=False)
+                kept += 1
+    for defect in V2_DEFECTS:
+        if defect_case(corpus, defect) is None:
+            raise AssertionError(f"v2 defect {defect} was accepted")
+    for sentence, inverted in V2_CLAUSES:
+        edited = _flat(text).replace(_flat(sentence), _flat(inverted))
+        if edited == _flat(text):
+            raise AssertionError(f"v2 text mutant matches nothing: {sentence[:60]!r}")
+        try:
+            check_text_v2(edited)
+        except AssertionError:
+            continue
+        raise AssertionError(f"v2 text mutant accepted: {inverted[:60]!r}")
+    print(f"tier-c-approvers/v2: {len(mutants)} mutations refused, {kept} possession replies kept on either path, "
+          f"{len(V2_DEFECTS)} model defects and {len(V2_CLAUSES)} inverted contract sentences refused")
+
+
 if __name__ == "__main__":
     try:
         text = CONTRACT.read_text(encoding="utf-8")
@@ -2415,6 +2716,12 @@ if __name__ == "__main__":
         if "--mutations" in sys.argv[1:]:
             mutations(source)
             text_mutations(text)
+        text_v2 = CONTRACT_V2.read_text(encoding="utf-8")
+        check_text_v2(text_v2)
+        source_v2 = json.loads(CORPUS_V2.read_text())
+        check_v2(source_v2)
+        if "--mutations" in sys.argv[1:]:
+            mutations_v2(source_v2, text_v2)
     except (AssertionError, KeyError, TypeError, ValueError) as exc:
         print(f"tier-c-approvers vectors failed: {exc}", file=sys.stderr)
         raise SystemExit(1) from exc
