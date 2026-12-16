@@ -195,3 +195,21 @@ inputs, and binds one ingress to one channel, so a second channel on one
 ingress waits for a later version. The authenticated WhatsApp ingress still
 belongs at the runtime's provider seam
 ([runtime #887](https://github.com/ori-platform/ori-runtime/issues/887)).
+
+## SMS phone enrolment and Tier C replies over an unauthenticated provider ingress
+
+Resolved in the contracts:
+[tier-c-approvers/v2.md](../tier-c-approvers/v2.md#sms-received-on-the-webhook)
+and [tier-c-approval/v2.md](../tier-c-approval/v2.md#admission) refuse SMS
+approval evidence received on the runtime's SMS webhook, where no provider
+signature is verified, directly or behind the
+[webhook bridge](../webhook-bridge/v1.md). A Tier C reply there is refused,
+even with a valid bridge signature; an `ORI-ENROL-V1` text there authorizes
+nothing, so an existing approver authorizes an enrolment with a LAN
+credential; a candidate's possession reply is kept. An SMS the runtime
+receives through its own modem, with no forwarding hop, stays approval
+evidence, and carrier delivery proves neither the human sender nor resistance
+to SIM takeover. An installation whose approvers hold only phone credentials
+and whose only SMS ingress is the webhook loses the SMS route for enrolment
+authorization, and gains no bootstrap or recovery bypass. Enforcement lives in
+`ori-runtime`, which records no adoption of either version.
