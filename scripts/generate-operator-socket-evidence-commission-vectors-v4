@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the operator-socket/v4 evidence commission corpus.
+
+Writes operator-socket/vectors/evidence-commission-v4.json. Each case is the
+runtime's state, one `evidence_commission` request on the operator socket, and
+the runtime's answer: v3's Commissioning Reference Delivery for a request
+without `device`, and operator-socket/v4's Commissioning reference for a
+firmware device for one with it. The checker is written separately and shares
+no code with this file.
+
+Run from the repository root:
+
+    python3 scripts/generate-operator-socket-evidence-commission-vectors-v4          # write
+    python3 scripts/generate-operator-socket-evidence-commission-vectors-v4 --check  # compare
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "operator-socket" / "vectors" / "evidence-commission-v4.json"
+ORDER = ("payload_too_large", "invalid_arguments", "invalid_reference", "unauthenticated", "unmanaged_device",
+         "evidence_epoch_unavailable", "reference_device_mismatch", "reference_already_recorded")
+BOUND = 16384
+RUNTIME = "site-a-edge-01"
+FW = "ori-fw-7c9f2b3a"
+
+
+def label(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.encode()).hexdigest()
+
+
+OWN_EPOCH = label("runtime epoch")
+FW_EPOCH_1 = label("firmware epoch before re-provisioning")
+FW_EPOCH_2 = label("firmware epoch after re-provisioning")
+REF_A = label("authorisation a")
+REF_B = label("authorisation b")
+
+
+def base_state() -> dict:
+    return {"caller": "operator", "evidence_enabled": True, "own_device_id": RUNTIME, "own_epoch": OWN_EPOCH,
+            "firmware_devices": {FW: {"revoked": False, "pending_epoch": FW_EPOCH_2},
+                                 "ori-fw-00000002": {"revoked": True, "pending_epoch": label("revoked epoch")},
+                                 "ori-fw-00000003": {"revoked": False, "pending_epoch": None}},
+            "references": []}
+
+
+def request(reference: str = REF_A, force: bool = False, device: object = ..., extra: dict | None = None) -> str:
+    body: dict = {"operation": "evidence_commission", "reference": reference, "force": force}
+    if device is not ...:
+        body["device"] = device
+    body.update(extra or {})
+    return json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+
+
+def answer(state: dict, raw: str) -> dict:
+    """The runtime's answer, from operator-socket/v3 and v4 as this generator reads them."""
+    def refuse(code: str) -> dict:
+        return {"ok": False, "code": code, "changes": []}
+    if len(raw.encode()) + 1 > BOUND:
+        return refuse("payload_too_large")
+    try:
+        pairs = json.loads(raw, object_pairs_hook=lambda p: p)
+    except ValueError:
+        return refuse("invalid_arguments")
+    names = [k for k, _ in pairs]
+    body = dict(pairs)
+    allowed = {"operation", "reference", "force", "device"}
+    if len(names) != len(set(names)) or not {"operation", "reference", "force"} <= set(names) \
+            or set(names) - allowed or type(body["force"]) is not bool:
+        return refuse("invalid_arguments")
+    device = body.get("device", ...)
+    if device is not ... and (type(device) is not str or not re.fullmatch(r"[^\s/+#\x00-\x1f\x7f-\x9f]{1,128}", device)):
+        return refuse("invalid_arguments")
+    if type(body["reference"]) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", body["reference"]):
+        return refuse("invalid_reference")
+    if state["caller"] not in ("operator", "root"):
+        return refuse("unauthenticated")
+    if device is not ...:
+        entry = state["firmware_devices"].get(device)
+        if entry is None or entry["revoked"]:
+            return refuse("unmanaged_device")
+        if not state["evidence_enabled"] or entry["pending_epoch"] is None:
+            return refuse("evidence_epoch_unavailable")
+        target, epoch = device, entry["pending_epoch"]
+    else:
+        if not state["evidence_enabled"] or state["own_epoch"] is None:
+            return refuse("evidence_epoch_unavailable")
+        target, epoch = state["own_device_id"], state["own_epoch"]
+    held = [r for r in state["references"] if r["anchor_epoch_id"] == epoch]
+    if any(r["device_id"] != target for r in held):
+        return refuse("reference_device_mismatch")
+    replaced = False
+    if held and held[0]["reference"] != body["reference"]:
+        if not body["force"]:
+            return refuse("reference_already_recorded")
+        replaced = True
+    record = {"device_id": target, "anchor_epoch_id": epoch, "reference": body["reference"]}
+    return {"ok": True, "result": {"device_id": target, "anchor_epoch_id": epoch,
+                                   "commissioning_reference": body["reference"], "replaced": replaced,
+                                   "registration_status": "pending_confirmation"},
+            "changes": [] if held and not replaced else [record]}
+
+
+def build() -> dict:
+    cases: list[dict] = []
+
+    def add(name: str, note: str, state: dict, raw: str) -> None:
+        cases.append({"name": name, "note": note, "state": state, "request": raw, "expected": answer(state, raw)})
+
+    s = base_state()
+    add("own_epoch_without_device", "No device member: v3's command, recorded against the runtime's own epoch.",
+        s, request())
+    add("firmware_device_pending", "A managed firmware device with a pending grant: recorded against that epoch.",
+        s, request(device=FW))
+    reprov = base_state()
+    reprov["references"] = [{"device_id": FW, "anchor_epoch_id": FW_EPOCH_1, "reference": REF_A}]
+    add("reprovisioned_epoch_not_rebound",
+        "A reference recorded for the epoch re-provisioning replaced stays with that epoch; the command records "
+        "against the device's current pending epoch and the earlier record is unchanged.",
+        reprov, request(reference=REF_B, device=FW))
+    held = base_state()
+    held["references"] = [{"device_id": FW, "anchor_epoch_id": FW_EPOCH_2, "reference": REF_A}]
+    add("firmware_reference_already_recorded", "A different reference is recorded for that device's epoch, no --force.",
+        held, request(reference=REF_B, device=FW))
+    add("firmware_reference_replaced_with_force", "The same, with --force: replaced and reported.",
+        held, request(reference=REF_B, force=True, device=FW))
+    add("firmware_reference_identical", "The identical reference again: recorded already, no change.",
+        held, request(reference=REF_A, device=FW))
+    add("unmanaged_device", "A device the runtime does not manage.", base_state(), request(device="ori-fw-99999999"))
+    add("revoked_device_unmanaged", "A revoked firmware device is no longer managed.", base_state(),
+        request(device="ori-fw-00000002"))
+    add("firmware_device_no_pending_epoch", "A managed device holding no grant confirmation_pending.", base_state(),
+        request(device="ori-fw-00000003"))
+    off = base_state()
+    off["evidence_enabled"] = False
+    add("unmanaged_before_epoch_unavailable", "Evidence disabled and the device unmanaged: unmanaged_device decides first.",
+        off, request(device="ori-fw-99999999"))
+    add("own_epoch_unavailable_without_device", "Evidence disabled, no device member: v3's refusal, unchanged.",
+        off, request())
+    other = base_state()
+    other["caller"] = "other"
+    add("unauthenticated_before_unmanaged", "An unadmitted caller naming an unmanaged device: unauthenticated first.",
+        other, request(device="ori-fw-99999999"))
+    add("device_outside_routing_domain", "A device member with a topic separator.", base_state(),
+        request(device="ori-fw/7c9f2b3a"))
+    add("device_not_a_string", "A device member that is not a string.", base_state(), request(device=7))
+    add("device_named_twice", "The device member named twice.", base_state(),
+        request(device=FW)[:-1] + ',"device":"' + FW + '"}')
+    add("unknown_member_with_device", "A member neither form accepts.", base_state(),
+        request(device=FW, extra={"epoch": FW_EPOCH_2}))
+    add("invalid_reference_with_device", "An uppercase reference, decided before the device is read.", base_state(),
+        request(reference="sha256:" + "AB" * 32, device="ori-fw-99999999"))
+    add("payload_too_large_with_device", "Over the request bound.", base_state(),
+        request(device=FW, extra={"pad": "x" * BOUND}))
+    return {
+        "contract": "operator-socket/v4 evidence commission",
+        "comment": ("Each case is the runtime's state, one evidence_commission request sent as its UTF-8 bytes and "
+                    "one LF, and the runtime's answer. state.caller is operator, root or other; "
+                    "state.firmware_devices are the firmware devices the runtime holds a provisioning anchor for, "
+                    "each with whether its identity is revoked and the epoch of the grant it holds "
+                    "confirmation_pending, or null; state.references are the recorded commissioning references. "
+                    "changes are the reference records the answer adds or replaces."),
+        "cases": cases,
+    }
+
+
+def main(args: list[str]) -> int:
+    if args and args != ["--check"]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    text = json.dumps(build(), indent=2, ensure_ascii=False) + "\n"
+    if args == ["--check"]:
+        if OUT.read_text(encoding="utf-8") != text:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces")
+        return 0
+    OUT.write_text(text, encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

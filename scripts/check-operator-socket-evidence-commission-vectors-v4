@@ -1,0 +1,244 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the operator-socket/v4 evidence commission corpus against the contracts.
+
+Every case in operator-socket/vectors/evidence-commission-v4.json is decided
+independently of the generator. Each check of the command is evaluated on its
+own, and the answer is the first failing check in the order of refusal, read
+from the text, never hard-coded:
+
+- v3's order, from *Commissioning Reference Delivery* in operator-socket/v3.md;
+- v4's added code and its place, from *Commissioning reference for a firmware
+  device* in operator-socket/v4.md;
+- the request members of both forms, from those two sections.
+
+It also requires the cases the firmware form must show: accepted for a managed
+device with a pending epoch, refused `unmanaged_device`, refused for a device
+with no pending epoch, a reference recorded for a replaced epoch left with that
+epoch, and the form without `device` unchanged.
+
+    python3 scripts/check-operator-socket-evidence-commission-vectors-v4
+    python3 scripts/check-operator-socket-evidence-commission-vectors-v4 --mutations
+
+A held sentence guards an edit to itself only; it cannot detect a
+contradicting sentence added elsewhere, so contract review remains necessary.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import pathlib
+import re
+import sys
+import unicodedata
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+V3 = ROOT / "operator-socket" / "v3.md"
+V4 = ROOT / "operator-socket" / "v4.md"
+CORPUS = ROOT / "operator-socket" / "vectors" / "evidence-commission-v4.json"
+
+
+class Failure(Exception):
+    pass
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def between(text: str, start: str, end: str) -> str:
+    a = text.find(start)
+    b = text.find(end, a + 1)
+    if a < 0 or b < 0:
+        raise Failure(f"the contract lacks the section {start!r}")
+    return flat(text[a:b])
+
+
+def load(v3: str, v4: str) -> dict:
+    s3 = between(v3, "## Commissioning Reference Delivery", "## Tier C Reconciliation")
+    s4 = between(v4, "## Commissioning reference for a firmware device", "## Codes")
+    order = re.search(r"Checks run in this order, and the first that fails is the answer: ((?:`\w+`(?:, | and )?)+)\.", s3)
+    if order is None:
+        raise Failure("operator-socket/v3 no longer states the order of refusal")
+    codes = re.findall(r"`(\w+)`", order.group(1))
+    added = re.search(r"The order of refusal is v3's, with one code added after `(\w+)`:", s4)
+    row = re.findall(r"^\| `(\w+)` \|", v4[v4.find("## Commissioning reference for a firmware device"):
+                                         v4.find("## Codes")], re.MULTILINE)
+    if added is None or len(row) != 1 or added.group(1) not in codes:
+        raise Failure("operator-socket/v4 no longer adds exactly one code at a named place")
+    codes.insert(codes.index(added.group(1)) + 1, row[0])
+    base = re.search(r"with `operation` `evidence_commission`, `reference` and `force` and no other member, and no "
+                     r"member named twice", s3)
+    extra = re.search(r"the request carries the member `(\w+)` beside `operation`, `reference` and `force`, and no "
+                      r"other\.", s4)
+    bound = re.search(r"its 16,384-byte bound", flat(v4))
+    if base is None or extra is None or bound is None:
+        raise Failure("the request members or the bound are no longer stated as this checker reads them")
+    unmanaged = re.search(r"names no firmware device this runtime manages, a revoked one included", s4)
+    pending = re.search(r"`evidence_epoch_unavailable` also covers a managed device for which the runtime holds no "
+                        r"grant `confirmation_pending`", s4)
+    fixed = re.search(r"That epoch is fixed then\. If re-provisioning later replaces the pending grant, the "
+                      r"reference stays recorded for the epoch it named and is never used for the new one\.", s4)
+    if unmanaged is None or pending is None or fixed is None:
+        raise Failure("operator-socket/v4 no longer states the firmware form's rules as this checker reads them")
+    return {"order": codes, "members": {"operation", "reference", "force"}, "device": extra.group(1),
+            "bound": 16384}
+
+
+def routing(value: str) -> bool:
+    return 1 <= len(value) <= 128 and all(
+        unicodedata.category(c) != "Cc" and not c.isspace() and c not in "/+#" for c in value)
+
+
+def decide(case: dict, model: dict) -> dict:
+    state, raw = case["state"], case["request"]
+    failing: set[str] = set()
+    if len(raw.encode("utf-8")) + 1 > model["bound"]:
+        failing.add("payload_too_large")
+    try:
+        pairs = json.loads(raw, object_pairs_hook=list)
+        obj = dict(pairs)
+    except ValueError:
+        pairs, obj = [], {}
+        failing.add("invalid_arguments")
+    keys = [k for k, _ in pairs]
+    allowed = model["members"] | {model["device"]}
+    if len(keys) != len(set(keys)) or not model["members"] <= set(keys) or not set(keys) <= allowed \
+            or not isinstance(obj.get("force"), bool):
+        failing.add("invalid_arguments")
+    named = model["device"] in obj
+    device = obj.get(model["device"])
+    if named and not (isinstance(device, str) and routing(device)):
+        failing.add("invalid_arguments")
+    if not (isinstance(obj.get("reference"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", obj["reference"])):
+        failing.add("invalid_reference")
+    if state["caller"] not in {"root", "operator"}:
+        failing.add("unauthenticated")
+    managed = {d for d, e in state["firmware_devices"].items() if not e["revoked"]}
+    if named and device not in managed:
+        failing.add("unmanaged_device")
+    if named and isinstance(device, str) and device in managed:
+        subject, epoch = device, state["firmware_devices"][device]["pending_epoch"]
+    else:
+        subject, epoch = state["own_device_id"], state["own_epoch"]
+    if not state["evidence_enabled"] or epoch is None:
+        failing.add("evidence_epoch_unavailable")
+    records = [r for r in state["references"] if r["anchor_epoch_id"] == epoch]
+    if any(r["device_id"] != subject for r in records):
+        failing.add("reference_device_mismatch")
+    differs = any(r["reference"] != obj.get("reference") for r in records)
+    if differs and obj.get("force") is not True:
+        failing.add("reference_already_recorded")
+    for code in model["order"]:
+        if code in failing:
+            return {"ok": False, "code": code, "changes": []}
+    new = {"device_id": subject, "anchor_epoch_id": epoch, "reference": obj["reference"]}
+    return {"ok": True,
+            "result": {"device_id": subject, "anchor_epoch_id": epoch, "commissioning_reference": obj["reference"],
+                       "replaced": differs, "registration_status": "pending_confirmation"},
+            "changes": [] if records and not differs else [new]}
+
+
+def parsed(case: dict) -> dict:
+    return json.loads(case["request"]) if case["expected"].get("code") != "invalid_arguments" else {}
+
+
+def wanted(device: str) -> dict:
+    """The cases the firmware form must show, each a predicate over a case and its parsed request."""
+    def fws(c: dict) -> dict:
+        return c["state"]["firmware_devices"]
+    return {
+        "accepted for a managed device with a pending epoch": lambda c, r: c["expected"]["ok"] and device in r
+        and c["expected"]["result"]["device_id"] == r[device] and bool(c["expected"]["changes"]),
+        "refused unmanaged_device": lambda c, r: c["expected"].get("code") == "unmanaged_device",
+        "refused for a device with no pending epoch": lambda c, r: c["expected"].get("code") ==
+        "evidence_epoch_unavailable" and r.get(device) in fws(c) and fws(c)[r[device]]["pending_epoch"] is None,
+        "a replaced epoch's reference left with that epoch": lambda c, r: c["expected"]["ok"] and device in r
+        and any(x["device_id"] == r[device] and x["anchor_epoch_id"] != fws(c)[r[device]]["pending_epoch"]
+                for x in c["state"]["references"])
+        and c["expected"]["result"]["anchor_epoch_id"] == fws(c)[r[device]]["pending_epoch"],
+        "the form without device unchanged": lambda c, r: c["expected"]["ok"] and bool(r) and device not in r
+        and c["expected"]["result"]["device_id"] == c["state"]["own_device_id"],
+    }
+
+
+def check(corpus: dict, model: dict) -> None:
+    names = [c["name"] for c in corpus["cases"]]
+    if len(names) != len(set(names)):
+        raise Failure("case names repeat")
+    for case in corpus["cases"]:
+        got = decide(case, model)
+        if got != case["expected"]:
+            raise Failure(f"{case['name']}: the contract gives {got}, the corpus {case['expected']}")
+    for label, pred in wanted(model["device"]).items():
+        if not any(pred(c, parsed(c)) for c in corpus["cases"]):
+            raise Failure(f"no case shows {label}")
+    for code in model["order"]:
+        if not any(c["expected"].get("code") == code for c in corpus["cases"]) and code != "reference_device_mismatch":
+            raise Failure(f"no case is refused {code}")
+
+
+def main() -> int:
+    v3, v4 = V3.read_text(encoding="utf-8"), V4.read_text(encoding="utf-8")
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    try:
+        check(corpus, load(v3, v4))
+    except Failure as error:
+        print(f"check-operator-socket-evidence-commission-vectors-v4: {error}", file=sys.stderr)
+        return 1
+    if "--mutations" in sys.argv[1:]:
+        survived, total = [], 0
+
+        def refused(doc: dict, text4: str) -> bool:
+            try:
+                check(doc, load(v3, text4))
+            except Failure:
+                return True
+            return False
+
+        for i, case in enumerate(corpus["cases"]):
+            bad = copy.deepcopy(corpus)
+            if case["expected"]["ok"]:
+                bad["cases"][i]["expected"] = {"ok": False, "code": "unmanaged_device", "changes": []}
+            else:
+                bad["cases"][i]["expected"]["code"] = "invalid_reference" if case["expected"]["code"] != \
+                    "invalid_reference" else "unauthenticated"
+            total += 1
+            if not refused(bad, v4):
+                survived.append(f"{case['name']}: answer changed")
+        for label, pred in wanted(load(v3, v4)["device"]).items():
+            bad = copy.deepcopy(corpus)
+            bad["cases"] = [c for c in corpus["cases"] if not pred(c, parsed(c))]
+            total += 1
+            if not refused(bad, v4):
+                survived.append(f"every case showing {label} removed")
+        mutants = {
+            "added before unauthenticated": ("with one code added after `unauthenticated`",
+                                             "with one code added after `invalid_reference`"),
+            "revoked device managed": ("a revoked one included", "a revoked one excluded"),
+            "epoch re-bound": ("is never used for the new one", "is used for the new one"),
+            "device member dropped": ("the request carries the member `device` beside",
+                                      "the request carries the member `target` beside"),
+        }
+        for label, (old, new) in mutants.items():
+            total += 1
+            if flat(v4).count(old) != 1:
+                survived.append(f"mutant {label!r} matches {flat(v4).count(old)} places")
+                continue
+            pattern = r"\s+".join(re.escape(w) for w in old.split())
+            edited = re.sub(pattern, new, v4, count=1)
+            if not refused(corpus, edited):
+                survived.append(f"contract mutant: {label}")
+        if survived:
+            for label in survived:
+                print(f"mutant survived: {label}", file=sys.stderr)
+            return 1
+        print(f"evidence commission mutations: {total} refused")
+    print(f"evidence commission vectors: {len(corpus['cases'])} cases hold to operator-socket/v3 and v4")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
