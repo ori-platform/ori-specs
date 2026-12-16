@@ -646,6 +646,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | tier-c-approvers | v1 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit complete |
 | tier-c-approvers | v2 | `draft` | `amendable` | — |
 | transport-security | v1 | `draft` | `amendable` | — |
+| webhook-bridge | v1 | `draft` | `amendable` | — |
 
 ## Deprecation
 

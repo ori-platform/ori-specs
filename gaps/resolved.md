@@ -185,3 +185,13 @@ Resolved: the Go verifier in `ori-cli` enforces the closed grammar of
 
 Resolved: `ori-cli` reproduces the `commissioned-safety-binding/v1.md` corpus
 in Go as producer and verifier, sharing no code with the Python generator.
+
+## Webhook bridge signing has no contract
+
+Resolved: [webhook-bridge/v1.md](../webhook-bridge/v1.md) fixes the exact input
+the gateway webhook bridge signs and the runtime verifies: the timestamp,
+nonce and raw body. It also states the path and `Content-Type` as unsigned
+inputs, and binds one ingress to one channel, so a second channel on one
+ingress waits for a later version. The authenticated WhatsApp ingress still
+belongs at the runtime's provider seam
+([runtime #887](https://github.com/ori-platform/ori-runtime/issues/887)).

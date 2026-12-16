@@ -121,6 +121,7 @@ whole contract.
 | Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Tier C approver registry (signature suite) | [tier-c-approvers/v2.md](tier-c-approvers/v2.md) | `draft` | none recorded | `amendable` |
 | Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | none recorded | `amendable` |
+| Webhook bridge | [webhook-bridge/v1.md](webhook-bridge/v1.md) | `draft` | none recorded | `amendable` |
 
 Companion documents carry no record of their own; see
 [VERSIONING.md](VERSIONING.md#companion-documents):
