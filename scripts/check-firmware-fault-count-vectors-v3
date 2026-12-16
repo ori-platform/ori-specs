@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the firmware-telemetry/v3 refusal-count corpus against the contracts.
+
+Shares no code with scripts/generate-firmware-fault-count-vectors-v3. The key
+is re-derived from the disclosed seed and every signature verified with this
+script's own affine curve arithmetic. The counted verdicts, the verdicts that
+stay per message, the count bounds, the refusal reasons and the corpus digest
+are read from the contract documents, never from the corpus or the generator.
+
+Held to:
+
+- each case: canonical bytes, digest, wire message and signature reproduce
+  from its input; the consumer model accepts it;
+- each refusal: signature valid, refused for its declared reason, and accepted
+  once that one rule is switched off, so no other rule refuses it;
+- the counted verdicts and the per-message verdicts are disjoint and together
+  are exactly firmware-commands/v3's verdicts;
+- coverage: every counted verdict, a count of 1 and of the ceiling accepted;
+  every per-message verdict refused as a count; every reason exercised; a
+  count of 0, above the ceiling and a boolean refused;
+- the digest firmware-telemetry/v3.md pins is the corpus's.
+
+    python3 scripts/check-firmware-fault-count-vectors-v3
+    python3 scripts/check-firmware-fault-count-vectors-v3 --mutations
+
+`--mutations` corrupts the corpus, the contract text and the model, and
+switches off each rule in turn; every mutant must be refused.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+from typing import Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "firmware-telemetry" / "fault-count-vectors-v3.json"
+TELEMETRY_V3 = ROOT / "firmware-telemetry" / "v3.md"
+COMMANDS_V3 = ROOT / "firmware-commands" / "v3.md"
+SECTION = "### Refusal Counts at `v` 3"
+
+P = 2**255 - 19
+D = (-121665 * pow(121666, -1, P)) % P
+L = 2**252 + 27742317777372353535851937790883648493
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+BY = 4 * pow(5, -1, P) % P
+FLEET = re.compile(r"[A-Za-z0-9._-]*\Z")
+BASE_KEYS = frozenset({
+    "v", "alg", "device_id", "boot_id", "seq", "capability_hash", "posture",
+    "device_uptime_ms", "code", "subject", "detail",
+})
+RULES = ("unexpected_field", "unsupported_version", "detail_not_in_closed_set",
+         "invalid_count")
+# Sentences of the section whose rules this checker evaluates by its own code,
+# or which carry an obligation no corpus case can show. Held verbatim.
+NORMATIVE = (
+    "A device that implements this version MUST NOT sign a `command_rejected` "
+    "fault for a counted verdict. It adds one to that verdict's count instead.",
+    "Its members are those of a fault at `v` `2`, plus `count`, and no others:",
+    "At the end of each 60,000 ms interval of `device_uptime_ms`, it signs one "
+    "count fault for each verdict whose count is not zero, then sets that count "
+    "to zero.",
+    "A count saturates: it stays at 2147483647 until it is reported",
+    "A device starts every count at zero when it boots",
+    "Neither a count nor its absence is an input to any safety condition, to "
+    "command dispatch, or to device health.",
+    "The same command, re-sent after the device's storage recovers, is judged "
+    "as a new command and can execute.",
+    "- with `unexpected_field`, a fault whose members are not those of its `v`. "
+    "This covers a fault at `v` `1` or `v` `2` that carries `count`, and a fault "
+    "at `v` `3` without one;",
+    "- with `unsupported_version`, a fault whose `v` and `code` disagree: a fault "
+    "at `v` `3` whose `code` is not `command_refusals_counted`, or a "
+    "`command_refusals_counted` fault at `v` `1` or `v` `2`;",
+    "- with `detail_not_in_closed_set`, a count fault whose `detail` is not one "
+    "of the ten counted verdicts;",
+    "- with `invalid_count`, a count fault whose `count` is not a JSON integer "
+    "from 1 to 2147483647.",
+    "A consumer that implements this version refuses:",
+    "Refusals counted but not yet reported when the device reboots or loses "
+    "power are never reported.",
+    "It is never converted into a `SensorReading`.",
+    "The runtime verifier adopts this section, and the corpus below, before any "
+    "edge firmware release signs a count.",
+    "A producer MUST set it. A consumer does not judge it at `v` `3`, beyond the "
+    "bounds of [Fault Fields](#fault-fields).",
+)
+
+
+class Failure(Exception):
+    pass
+
+
+# --- Ed25519, affine, verification only --------------------------------------
+
+def _add(p: tuple[int, int], q: tuple[int, int]) -> tuple[int, int]:
+    x1, y1 = p
+    x2, y2 = q
+    t = D * x1 * x2 * y1 * y2 % P
+    x3 = (x1 * y2 + x2 * y1) * pow(1 + t, -1, P) % P
+    y3 = (y1 * y2 + x1 * x2) * pow(1 - t, -1, P) % P
+    return x3, y3
+
+
+def _mul(k: int, p: tuple[int, int]) -> tuple[int, int]:
+    acc = (0, 1)
+    while k:
+        if k & 1:
+            acc = _add(acc, p)
+        p = _add(p, p)
+        k >>= 1
+    return acc
+
+
+def _recover_x(y: int, sign: int) -> int | None:
+    if y >= P:
+        return None
+    u = (y * y - 1) % P
+    v = (D * y * y + 1) % P
+    x = u * pow(v, 3, P) * pow(u * pow(v, 7, P), (P - 5) // 8, P) % P
+    if v * x * x % P == (P - u) % P:
+        x = x * SQRT_M1 % P
+    elif v * x * x % P != u:
+        return None
+    if x == 0 and sign:
+        return None
+    if x & 1 != sign:
+        x = P - x
+    return x
+
+
+def _decode(raw: bytes) -> tuple[int, int] | None:
+    n = int.from_bytes(raw, "little")
+    y = n & ((1 << 255) - 1)
+    x = _recover_x(y, n >> 255)
+    return None if x is None else (x, y)
+
+
+def _encode(point: tuple[int, int]) -> bytes:
+    x, y = point
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+BASE = (_recover_x(BY, 0), BY)
+
+
+def public_key(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _encode(_mul(a, BASE))  # type: ignore[arg-type]
+
+
+def verify(public: bytes, message: bytes, signature: bytes) -> bool:
+    if len(signature) != 64 or len(public) != 32:
+        return False
+    a = _decode(public)
+    r = _decode(signature[:32])
+    s = int.from_bytes(signature[32:], "little")
+    if a is None or r is None or s >= L or _encode(r) != signature[:32]:
+        return False
+    h = int.from_bytes(
+        hashlib.sha512(signature[:32] + public + message).digest(), "little"
+    )
+    left = _mul(s, BASE)  # type: ignore[arg-type]
+    right = _add(r, _mul(h, a))
+    return left == right
+
+
+# --- contract text ------------------------------------------------------------
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _section(text: str, heading: str) -> str:
+    if text.count(heading) != 1:
+        raise Failure(f"heading {heading!r} is not present exactly once")
+    rest = text[text.index(heading) + len(heading):]
+    end = re.search(r"\n#{2,3} ", rest)
+    return rest if end is None else rest[: end.start()]
+
+
+def contract_texts() -> dict[str, str]:
+    return {"t3": TELEMETRY_V3.read_text(), "c3": COMMANDS_V3.read_text()}
+
+
+def contract_model(texts: dict[str, str] | None = None) -> dict:
+    texts = contract_texts() if texts is None else texts
+    t3, c3 = texts["t3"], texts["c3"]
+    section = _section(t3, SECTION)
+    flat = _flat(section)
+    counted_block = flat.split("**The counted verdicts.**", 1)[1].split(
+        "The first eight", 1)[0]
+    # The list's items name verdicts; the clause after `malformed` is prose.
+    counted = re.findall(r"`([a-z_]+)`", counted_block)
+    per_message_block = flat.split("**What stays per message.**", 1)[1].split(
+        "That is the residual limit.", 1)[0]
+    per_message = re.findall(r"`([a-z_]+)`", per_message_block)
+    per_message = [t for t in per_message if t != "command_rejected"]
+    all_verdicts = re.findall(
+        r"^\| `([a-z_]+)` \|", _section(c3, "## Error Semantics"), re.M)
+    if len(set(counted)) != len(counted) or not counted:
+        raise Failure("the counted verdicts are empty or repeat")
+    if set(counted) & set(per_message):
+        raise Failure("a verdict is both counted and per message")
+    if sorted(set(counted) | set(per_message)) != sorted(set(all_verdicts)):
+        raise Failure(
+            "counted and per-message verdicts are not exactly firmware-commands/v3's")
+    stated = re.search(r"These are exactly (\w+) verdicts", flat)
+    numbers = {"nine": 9, "ten": 10, "eleven": 11, "twelve": 12}
+    if stated is None or numbers.get(stated.group(1)) != len(counted):
+        raise Failure("the section's verdict count disagrees with its list")
+    if f"at most {stated.group(1)} count faults per interval" not in flat:
+        raise Failure("the per-interval bound is not the number of counted verdicts")
+    row = re.search(r"^\| `count` \| `int` \| (.*) \|\s*$", section, re.M)
+    if row is None:
+        raise Failure("no `count` row")
+    bounds = re.search(r"from (\d+) to (\d+) \(2\^31 - 1\)", row.group(1))
+    if bounds is None:
+        raise Failure("the `count` row states no bounds")
+    low, high = int(bounds.group(1)), int(bounds.group(2))
+    if high != 2**31 - 1 or "never 0 and never a boolean" not in row.group(1):
+        raise Failure("the `count` row's ceiling or exclusions changed")
+    code_row = re.search(r"^\| `code` \| `string` \| `([a-z_]+)`, the only code at `v` `3`\. \|",
+                         section, re.M)
+    if code_row is None:
+        raise Failure("no `code` row naming the only code at v 3")
+    consumers = flat.split("**Consumers.**", 1)[1].split("**What stays per message.**", 1)[0]
+    reasons = re.findall(r"- with `([a-z_]+)`", consumers)
+    if sorted(reasons) != sorted(RULES):
+        raise Failure(f"the section's refusal reasons are {reasons}, not {list(RULES)}")
+    for sentence in NORMATIVE:
+        if sentence not in flat:
+            raise Failure(f"firmware-telemetry/v3.md no longer says: {sentence!r}")
+    pin = re.search(
+        r"\[fault-count-vectors-v3\.json\]\(fault-count-vectors-v3\.json\), held beside "
+        r"it\. Its SHA-256 is `([0-9a-f]{64})`", _flat(t3))
+    if pin is None:
+        raise Failure("firmware-telemetry/v3.md pins no count corpus digest")
+    return {
+        "counted": counted,
+        "per_message": per_message,
+        "low": low,
+        "high": high,
+        "code": code_row.group(1),
+        "pin": pin.group(1),
+    }
+
+
+# --- consumer model -----------------------------------------------------------
+
+def judge(fault: dict, context: dict, model: dict, off: frozenset[str]) -> str | None:
+    """Return None to accept, or the reason the first failing rule names."""
+    v = fault.get("v")
+    if type(v) is not int or v not in (1, 2, 3):
+        return "version_type"
+    expected = BASE_KEYS | {"count"} if v == 3 else BASE_KEYS
+    keys = set(fault)
+    if keys != expected:
+        if "unexpected_field" not in off:
+            return "unexpected_field"
+        if not BASE_KEYS <= keys or not keys <= BASE_KEYS | {"count"}:
+            return "fields"
+    if (v == 3) != (fault["code"] == model["code"]):
+        if "unsupported_version" not in off:
+            return "unsupported_version"
+    if fault["alg"] != "ed25519":
+        return "alg"
+    for name in ("device_id", "capability_hash", "posture"):
+        if fault[name] != context[name]:
+            return name
+    for name in ("boot_id", "seq", "device_uptime_ms"):
+        if type(fault[name]) is not int or not 0 <= fault[name] <= 2**53 - 1:
+            return name
+    for name in ("subject", "detail"):
+        token = fault[name]
+        if type(token) is not str or len(token) > 63 or not FLEET.match(token):
+            return name
+    if v != 3 or fault["code"] != model["code"]:
+        # The v 1 and v 2 rules are the fault corpus's; nothing here judges them.
+        return None
+    # `subject` is the producer's to set; a consumer does not judge it at v 3
+    # beyond the Fault Fields bounds checked above.
+    if fault["detail"] not in model["counted"] and "detail_not_in_closed_set" not in off:
+        return "detail_not_in_closed_set"
+    if "count" in fault and "invalid_count" not in off:
+        count = fault["count"]
+        if type(count) is not int or not model["low"] <= count <= model["high"]:
+            return "invalid_count"
+    return None
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+    ).encode("utf-8")
+
+
+def check(corpus: dict, model: dict, off: frozenset[str] = frozenset()) -> None:
+    seed = bytes.fromhex(corpus["test_seed_hex"])
+    public = public_key(seed)
+    if corpus["public_key_hex"] != public.hex():
+        raise Failure("public key does not derive from the seed")
+    context = corpus["verifier_context"]
+    if base64.b64decode(context["public_key_b64"], validate=True) != public:
+        raise Failure("verifier context names another key")
+    if base64.b64decode(corpus["public_key_b64"], validate=True) != public:
+        raise Failure("public_key_b64 names another key")
+
+    def common(case: dict) -> None:
+        body = canonical(case["input"])
+        if bytes.fromhex(case["canonical_hex"]) != body:
+            raise Failure(f"{case['name']}: canonical bytes")
+        if case["canonical_sha256_hex"] != hashlib.sha256(body).hexdigest():
+            raise Failure(f"{case['name']}: digest")
+        wire = case["signature"]
+        if not wire.startswith("ed25519:"):
+            raise Failure(f"{case['name']}: signature encoding")
+        raw = base64.b64decode(wire[len("ed25519:"):], validate=True)
+        if base64.b64encode(raw).decode() != wire[len("ed25519:"):]:
+            raise Failure(f"{case['name']}: non-canonical base64")
+        if not verify(public, body, raw):
+            raise Failure(f"{case['name']}: signature does not verify")
+        message = canonical({"fault": case["input"], "signature": wire})
+        if bytes.fromhex(case["message_hex"]) != message:
+            raise Failure(f"{case['name']}: wire message")
+
+    names = set()
+    for case in corpus["cases"] + corpus["reject_cases"]:
+        if case["name"] in names:
+            raise Failure(f"duplicate case {case['name']}")
+        names.add(case["name"])
+
+    for case in corpus["cases"]:
+        common(case)
+        verdict = judge(case["input"], context, model, off)
+        if verdict is not None:
+            raise Failure(f"{case['name']}: refused ({verdict})")
+
+    for case in corpus["reject_cases"]:
+        common(case)
+        if case["signature_valid"] is not True:
+            raise Failure(f"{case['name']}: a refusal here must carry a valid signature")
+        if case["reason"] not in corpus["reasons"] or case["reason"] not in RULES:
+            raise Failure(f"{case['name']}: undeclared reason {case['reason']}")
+        verdict = judge(case["input"], context, model, off)
+        if verdict != case["reason"]:
+            raise Failure(f"{case['name']}: refused for {verdict}, not {case['reason']}")
+        if judge(case["input"], context, model, off | {case["reason"]}) is not None:
+            raise Failure(f"{case['name']}: refused for more than its declared reason")
+
+    accepted = [c["input"] for c in corpus["cases"]]
+    for verdict in model["counted"]:
+        if not any(f["v"] == 3 and f["detail"] == verdict for f in accepted):
+            raise Failure(f"coverage: no count of {verdict}")
+    for bound in (model["low"], model["high"]):
+        if not any(f.get("count") == bound and type(f.get("count")) is int for f in accepted):
+            raise Failure(f"coverage: no accepted count of {bound}")
+    refused = [c for c in corpus["reject_cases"]]
+    for verdict in model["per_message"]:
+        if not any(c["input"].get("v") == 3 and c["input"].get("detail") == verdict
+                   and c["reason"] == "detail_not_in_closed_set" for c in refused):
+            raise Failure(f"coverage: a count of {verdict} is not refused")
+    for reason in RULES:
+        if not any(c["reason"] == reason for c in refused):
+            raise Failure(f"coverage: no refusal for {reason}")
+    counts = [c["input"].get("count", None) for c in refused if c["reason"] == "invalid_count"]
+    for label, test in (
+        ("zero", lambda x: type(x) is int and x == 0),
+        ("above the ceiling", lambda x: type(x) is int and x == model["high"] + 1),
+        ("boolean", lambda x: type(x) is bool),
+    ):
+        if not any(test(x) for x in counts):
+            raise Failure(f"coverage: no {label} count refused")
+    for v, has_count in ((2, True), (3, False)):
+        if not any(c["reason"] == "unexpected_field" and c["input"]["v"] == v
+                   and ("count" in c["input"]) == has_count for c in refused):
+            raise Failure(f"coverage: no v {v} member-set refusal")
+    for v in (2, 3):
+        if not any(c["reason"] == "unsupported_version" and c["input"]["v"] == v
+                   for c in refused):
+            raise Failure(f"coverage: no v {v} version-and-code refusal")
+
+
+def run(corpus_bytes: bytes, model: dict, off: frozenset[str] = frozenset()) -> None:
+    if hashlib.sha256(corpus_bytes).hexdigest() != model["pin"]:
+        raise Failure("corpus digest differs from the one firmware-telemetry/v3.md pins")
+    check(json.loads(corpus_bytes), model, off)
+
+
+def mutations(corpus_bytes: bytes, model: dict) -> int:
+    base = json.loads(corpus_bytes)
+
+    def corpus_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            mutated = copy.deepcopy(base)
+            edit(mutated)
+            check(mutated, model)
+        return go
+
+    def find(collection: str, name: str) -> Callable[[dict], dict]:
+        return lambda c: next(x for x in c[collection] if x["name"] == name)
+
+    def text_mutant(key: str, old: str, new: str) -> Callable[[], None]:
+        def go() -> None:
+            texts = contract_texts()
+            if old not in texts[key]:
+                raise AssertionError(f"mutant target missing from {key}: {old!r}")
+            texts[key] = texts[key].replace(old, new, 1)
+            contract_model(texts)
+        return go
+
+    def model_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            mutated = copy.deepcopy(model)
+            edit(mutated)
+            run(corpus_bytes, mutated)
+        return go
+
+    ceiling = find("cases", "v3_count_ceiling")
+
+    def flip_signature(c: dict) -> None:
+        case = ceiling(c)
+        raw = bytearray(base64.b64decode(case["signature"][8:]))
+        raw[40] ^= 1
+        case["signature"] = "ed25519:" + base64.b64encode(bytes(raw)).decode()
+
+    cases: list[tuple[str, Callable[[], None]]] = [
+        ("signature bit flipped", corpus_mutant(flip_signature)),
+        ("count edited after signing",
+         corpus_mutant(lambda c: ceiling(c)["input"].update(count=7))),
+        ("refusal relabelled", corpus_mutant(
+            lambda c: find("reject_cases", "reject_count_zero")(c).update(
+                reason="unexpected_field"))),
+        ("refusal marked unsigned", corpus_mutant(
+            lambda c: find("reject_cases", "reject_count_zero")(c).update(
+                signature_valid=False))),
+        ("ceiling case dropped", corpus_mutant(lambda c: c["cases"].remove(ceiling(c)))),
+        ("one case dropped", corpus_mutant(
+            lambda c: c["cases"].remove(find("cases", "v3_count_one")(c)))),
+        ("every replayed count dropped", corpus_mutant(
+            lambda c: c.update(cases=[x for x in c["cases"]
+                                      if x["input"]["detail"] != "replayed"]))),
+        ("rate_limited refusal dropped", corpus_mutant(
+            lambda c: c["reject_cases"].remove(
+                find("reject_cases", "reject_v3_counted_rate_limited")(c)))),
+        ("boolean refusal dropped", corpus_mutant(
+            lambda c: c["reject_cases"].remove(
+                find("reject_cases", "reject_count_boolean")(c)))),
+        ("above-ceiling refusal dropped", corpus_mutant(
+            lambda c: c["reject_cases"].remove(
+                find("reject_cases", "reject_count_above_ceiling")(c)))),
+        ("v2 with count refusal dropped", corpus_mutant(
+            lambda c: c["reject_cases"].remove(
+                find("reject_cases", "reject_v2_with_count")(c)))),
+        ("v3 command_rejected refusal dropped", corpus_mutant(
+            lambda c: c["reject_cases"].remove(
+                find("reject_cases", "reject_v3_command_rejected")(c)))),
+        ("refusal moved to cases", corpus_mutant(
+            lambda c: c["cases"].append(
+                dict(find("reject_cases", "reject_count_zero")(c), name="moved")))),
+        ("seed swapped", corpus_mutant(lambda c: c.update(test_seed_hex="43" * 32))),
+        ("rule off: member set", lambda: run(
+            corpus_bytes, model, frozenset({"unexpected_field"}))),
+        ("rule off: version and code", lambda: run(
+            corpus_bytes, model, frozenset({"unsupported_version"}))),
+        ("rule off: counted verdicts", lambda: run(
+            corpus_bytes, model, frozenset({"detail_not_in_closed_set"}))),
+        ("rule off: count bounds", lambda: run(
+            corpus_bytes, model, frozenset({"invalid_count"}))),
+        ("rate_limited counted", model_mutant(
+            lambda m: m["counted"].append("rate_limited"))),
+        ("replayed no longer counted", model_mutant(
+            lambda m: m["counted"].remove("replayed"))),
+        ("ceiling raised", model_mutant(lambda m: m.update(high=2**31))),
+        ("zero allowed", model_mutant(lambda m: m.update(low=0))),
+        ("corpus digest pin wrong", model_mutant(lambda m: m.update(pin="0" * 64))),
+        ("verdict dropped from counted list", text_mutant(
+            "t3", "- `replayed`;\n", "")),
+        ("per-message verdict counted", text_mutant(
+            "t3", "- `storage_failure`.\n", "- `storage_failure`;\n- `rate_limited`.\n")),
+        ("verdict added to commands v3", text_mutant(
+            "c3", "| `bad_signature` |", "| `mixed_key_set` | x |\n| `bad_signature` |")),
+        ("ceiling changed", text_mutant("t3", "from 1 to 2147483647 (2^31 - 1)",
+                                        "from 1 to 4294967295 (2^31 - 1)")),
+        ("boolean allowed", text_mutant("t3", "It is never 0 and never a boolean.",
+                                        "It is never 0.")),
+        ("per-message fault allowed", text_mutant(
+            "t3", "MUST NOT sign a `command_rejected` fault for a counted verdict",
+            "MAY sign a `command_rejected` fault for a counted verdict")),
+        ("cadence loosened", text_mutant("t3", "60,000 ms interval of", "interval of")),
+        ("count drives health", text_mutant(
+            "t3", "command dispatch, or to device health.", "command dispatch.")),
+        ("reason dropped", text_mutant(
+            "t3", "- with `invalid_count`, a count fault", "- a count fault")),
+        ("storage_failure final", text_mutant(
+            "t3", "is judged as a new command and\ncan execute.", "is refused again.")),
+        ("consumer refusals inverted", text_mutant(
+            "t3", "**Consumers.** A consumer that implements this version refuses:",
+            "**Consumers.** A consumer that implements this version accepts:")),
+        ("member-set bullet narrowed", text_mutant(
+            "t3", "carries `count`, and a fault\n  at `v` `3` without one;",
+            "carries `count`;")),
+        ("version-and-code bullet narrowed", text_mutant(
+            "t3", ", or a\n  `command_refusals_counted` fault at `v` `1` or `v` `2`;", ";")),
+        ("detail bullet inverted", text_mutant(
+            "t3", "whose `detail` is not one of\n  the ten", "whose `detail` is one of\n  the ten")),
+        ("count bullet loosened", text_mutant(
+            "t3", "is not a JSON integer from\n  1 to 2147483647.", "is not a number.")),
+        ("reboot loss hidden", text_mutant(
+            "t3", "loses power are never\nreported.", "loses power are reported after boot.")),
+        ("count becomes a reading", text_mutant(
+            "t3", "It is never converted into a `SensorReading`.\nNeither a count",
+            "It may be converted into a `SensorReading`.\nNeither a count")),
+        ("adoption order reversed", text_mutant(
+            "t3", "the corpus below, before any edge firmware release signs a count.",
+            "the corpus below, after edge firmware releases sign counts.")),
+        ("subject judged by consumers", text_mutant(
+            "t3", "A consumer does not judge it at `v` `3`", "A consumer refuses another value at `v` `3`")),
+        ("count pin removed", text_mutant(
+            "t3", "[fault-count-vectors-v3.json](fault-count-vectors-v3.json), held beside\nit.",
+            "the count corpus, held beside it.")),
+    ]
+    survived = 0
+    for label, mutant in cases:
+        try:
+            mutant()
+        except (Failure, KeyError, StopIteration, ValueError, IndexError) as refused:
+            print(f"refused  {label}: {refused}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    try:
+        model = contract_model()
+    except (Failure, ValueError, IndexError) as failure:
+        print(f"firmware-telemetry/v3 count contracts: {failure}")
+        return 1
+    corpus_bytes = CORPUS.read_bytes()
+    try:
+        run(corpus_bytes, model)
+    except Failure as failure:
+        print(f"firmware-telemetry/v3 count corpus: {failure}")
+        return 1
+    corpus = json.loads(corpus_bytes)
+    print(
+        f"firmware-telemetry/v3 count corpus: {len(corpus['cases'])} cases accepted, "
+        f"{len(corpus['reject_cases'])} refusals each for its declared reason"
+    )
+    if argv == ["--mutations"]:
+        survived = mutations(corpus_bytes, model)
+        if survived:
+            print(f"{survived} mutant(s) survived")
+            return 1
+        print("every mutant refused")
+    elif argv:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

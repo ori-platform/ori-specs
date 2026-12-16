@@ -77,17 +77,21 @@ New implementation gaps should be added here, naming the owning repository.
   neither lan-app-api status record records an adoption, so a locally seeded
   or recovered registry cannot approve Tier C over a released runtime and
   gateway until both ship; the safe default remains non-actuating.
-- **Webhook bridge signing has no contract**
-  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md#limits-and-later-versions)):
-  no contract fixes the exact input the `ori-gateway` webhook bridge signs and
-  `ori-runtime` verifies, which covers the raw body, timestamp and nonce, and the
-  channel field a second channel on one ingress requires. The path and
-  `Content-Type` are unbound inputs too, and that contract must decide them.
-  Until it exists, `ori-runtime` may treat a phone channel as authenticated
-  only on an ingress its configuration binds to that one channel, and WhatsApp
-  enrolment refuses. The authenticated
-  WhatsApp ingress belongs at the runtime's provider seam
-  ([runtime #887](https://github.com/ori-platform/ori-runtime/issues/887)).
+- **SMS phone enrolment and Tier C replies over an unauthenticated provider
+  ingress**
+  ([webhook-bridge/v1.md](../webhook-bridge/v1.md#what-this-contract-is-not)):
+  the webhook bridge verifies no provider signature. tier-c-approvers/v1
+  states that "The registry cannot make an asserted SMS sender number stronger
+  than the carrier or webhook authentication that supplied it". Over such an
+  ingress:
+  - phone enrolment proves knowledge of the challenge, not that the existing
+    approver holds their phone;
+  - anyone who can reach the bridge and has seen the outbound ask, which
+    carries the proposal id, can forge a scoped `YES-<proposal_id>` Tier C
+    reply.
+
+  Any enforcement would live in `ori-runtime`. Whether either step is
+  restricted over such an ingress is pending a maintainer ruling.
 
 ## skills-package/v2 adoption targets
 

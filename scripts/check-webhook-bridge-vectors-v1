@@ -1,0 +1,306 @@
+#!/usr/bin/env python3
+"""Check webhook-bridge/v1's signing and verification corpus against the contract's own text.
+
+Each signing case's tag is recomputed with an HMAC written here from RFC 2104 over hashlib's SHA-256; the
+generator uses OpenSSL, and the two share no code. Each verification case's outcome is derived by applying the
+checks of the contract's *Runtime verification* table in the table's order. Each row is recognised by its own
+check text, and the timestamp and nonce bounds are read from that text, so a reordered row, an edited bound or a
+relabelled reason changes the derived outcomes. `--mutations` proves each check fires on an edited copy.
+
+Limits: the corpus covers the bridge-to-runtime signature only: no provider, rate or replay record. The pins guard
+their own sentences and rows; they cannot detect a contradicting sentence added elsewhere, so contract review
+remains necessary.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "webhook-bridge" / "v1.md"
+CORPUS = ROOT / "webhook-bridge" / "vectors" / "signing-v1.json"
+PIN_LIMIT = ". The pin guards this text only; review the contract for any rule stated elsewhere"
+
+SIGNING_SENTENCE = (
+    "The tag is `hmac-sha256:` followed by the 64 lowercase hexadecimal digits of HMAC-SHA256, keyed with the "
+    "UTF-8 bytes of the shared secret, over the timestamp header's text as sent, one line feed (0x0A), the nonce "
+    "header's text as sent, one line feed, and the raw body bytes."
+)
+CODE_BLOCK = (
+    "```text\n"
+    "signed = timestamp || 0x0A || nonce || 0x0A || body\n"
+    'tag    = "hmac-sha256:" || lowercase-hex(HMAC-SHA256(key, signed))\n'
+    "```"
+)
+TIMESTAMP_BULLET = ("- **`timestamp`** is the bridge's clock at signing, in Unix milliseconds, written as unsigned "
+                    "ASCII decimal digits with no leading zero.")
+NONCE_BULLET = ("- **`nonce`** is 16 bytes from a cryptographic random source, written as 32 lowercase hexadecimal "
+                "digits. Each request has a fresh one.")
+ASCII_SECRET = "The shared secret MUST be ASCII."
+SKEW_SENTENCE = "applied in both directions, with each bound inclusive."
+AS_RECEIVED = "The tag is recomputed over the timestamp and nonce **as received**"
+FORWARDED_HEADERS = ["X-Ori-Webhook-Token", "X-Ori-Webhook-Signature", "X-Ori-Webhook-Timestamp",
+                     "X-Ori-Webhook-Nonce"]
+REASONS = {"missing_signature", "invalid_signature", "invalid_timestamp", "stale_timestamp", "future_timestamp",
+           "missing_nonce", "invalid_nonce", "replay_detected"}
+SIG, TS, NONCE = "x-ori-webhook-signature", "x-ori-webhook-timestamp", "x-ori-webhook-nonce"
+ROW = re.compile(r"^\| (\d+) \| (.+?) \| `([a-z_]+)` \|$")
+# Each check the table may state, recognised by its whole text; the groups are the bounds the text gives.
+CHECKS = {
+    "prefix": re.compile(r"The signature value begins `([^`]+)`"),
+    "ascii": re.compile(r"The signature value is ASCII"),
+    "timestamp_form": re.compile(r"The timestamp value is (\d+) to (\d+) ASCII decimal digits"),
+    "stale": re.compile(r"The timestamp is not older than the skew allows"),
+    "future": re.compile(r"The timestamp is not further ahead than the skew allows"),
+    "nonce_present": re.compile(r"A nonce is present, where one is required"),
+    "nonce_form": re.compile(r"A present nonce is (\d+) to (\d+) characters from `0x([0-9A-F]{2})` to "
+                             r"`0x([0-9A-F]{2})`"),
+    "tag": re.compile(r"The signature equals the tag recomputed under the current secret, or under the previous "
+                      r"secret during rotation"),
+    "replay": re.compile(r"A present nonce is not held in the runtime's replay record"),
+}
+
+
+def hmac_sha256(key: bytes, msg: bytes) -> bytes:
+    block = 64
+    if len(key) > block:
+        key = hashlib.sha256(key).digest()
+    key = key.ljust(block, b"\0")
+    inner = hashlib.sha256(bytes(k ^ 0x36 for k in key) + msg).digest()
+    return hashlib.sha256(bytes(k ^ 0x5C for k in key) + inner).digest()
+
+
+def tag(secret: str, ts: str, nonce: str, body: bytes) -> str:
+    signed = ts.encode("ascii") + b"\x0a" + nonce.encode("ascii") + b"\x0a" + body
+    return "hmac-sha256:" + hmac_sha256(secret.encode("utf-8"), signed).hex()
+
+
+def section(text: str, heading: str) -> str:
+    start = text.find(heading + "\n")
+    if start < 0:
+        return ""
+    rest = text[start + len(heading) + 1:]
+    end = re.search(r"^## ", rest, re.M)
+    return rest[: end.start()] if end else rest
+
+
+def table(text: str) -> list[tuple[int, str, tuple, str]]:
+    """The verification rows as (order, check kind, bounds read from its text, reason)."""
+    rows = []
+    for line in section(text, "## Runtime verification").splitlines():
+        m = ROW.match(line.strip())
+        if not m:
+            continue
+        kind, groups = None, ()
+        for name, pattern in CHECKS.items():
+            hit = pattern.fullmatch(m.group(2))
+            if hit:
+                kind, groups = name, hit.groups()
+        rows.append((int(m.group(1)), kind, groups, m.group(3)))
+    return rows
+
+
+def digits(ts: str, lo: int, hi: int) -> bool:
+    return lo <= len(ts) <= hi and all("0" <= ch <= "9" for ch in ts)
+
+
+def derive(rows, case: dict) -> str:
+    """Apply the checks in the table's order; the first that fails names the outcome."""
+    body = base64.b64decode(case["body_b64"])
+    h = case["headers"]
+    sig, ts, nonce = h.get(SIG, ""), h.get(TS, ""), h.get(NONCE, "")
+    now, skew = case["now_ms"], case["max_skew_ms"]
+    numeric = ts.isascii() and ts.isdigit()
+    current = sig == tag(case["secret"], ts, nonce, body) if ts.isascii() and nonce.isascii() else False
+    previous = (bool(case["previous_secret"]) and ts.isascii() and nonce.isascii()
+                and sig == tag(case["previous_secret"], ts, nonce, body))
+    for _, kind, g, reason in rows:
+        holds = {
+            "prefix": lambda: sig.startswith(g[0]),
+            "ascii": lambda: sig.isascii(),
+            "timestamp_form": lambda: digits(ts, int(g[0]), int(g[1])),
+            "stale": lambda: numeric and int(ts) >= now - skew,
+            "future": lambda: numeric and int(ts) <= now + skew,
+            "nonce_present": lambda: bool(nonce) or not case["require_nonce"],
+            "nonce_form": lambda: not nonce or (int(g[0]) <= len(nonce) <= int(g[1]) and all(
+                int(g[2], 16) <= ord(ch) <= int(g[3], 16) for ch in nonce)),
+            "tag": lambda: current or previous,
+            "replay": lambda: True,
+        }.get(kind)
+        if holds is None:
+            return "unrecognised check"
+        if not holds():
+            return reason
+    return "accepted" if current else "accepted_previous_secret"
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def check(contract: str, corpus: dict) -> list[str]:
+    errs = []
+    for label, pinned in (("signing sentence", SIGNING_SENTENCE), ("timestamp bullet", TIMESTAMP_BULLET),
+                          ("nonce bullet", NONCE_BULLET), ("ASCII secret rule", ASCII_SECRET),
+                          ("skew sentence", SKEW_SENTENCE), ("as-received sentence", AS_RECEIVED)):
+        if flat(contract).count(flat(pinned)) != 1:
+            errs.append(f"webhook-bridge/v1.md does not state the {label} exactly once" + PIN_LIMIT)
+    if contract.count(CODE_BLOCK) != 1:
+        errs.append("webhook-bridge/v1.md does not carry the signing code block exactly once" + PIN_LIMIT)
+    forwarded = section(contract, "## Forwarded request")
+    for name in FORWARDED_HEADERS:
+        if f"| `{name}` |" not in forwarded:
+            errs.append(f"*Forwarded request* no longer lists {name}" + PIN_LIMIT)
+    rows = table(contract)
+    if ([n for n, *_ in rows] != list(range(1, len(rows) + 1)) or len(rows) != 9
+            or {r for *_, r in rows} != REASONS or {k for _, k, _, _ in rows} != set(CHECKS)):
+        errs.append("the *Runtime verification* table is not nine ordered rows, each a recognised check, naming "
+                    "each reason")
+    if corpus.get("contract") != "webhook-bridge/v1":
+        errs.append("corpus names another contract")
+    ids = set()
+    for c in corpus.get("signing", []):
+        if c.get("id") in ids:
+            errs.append(f"duplicate case id {c.get('id')}")
+        ids.add(c.get("id"))
+        if not c["secret"].isascii():
+            errs.append(f"{c['id']}: the secret is not ASCII, which the contract forbids")
+        want = tag(c["secret"], c["timestamp"], c["nonce"], base64.b64decode(c["body_b64"]))
+        if c.get("tag") != want:
+            errs.append(f"{c['id']}: tag {c.get('tag')!r}, the rule computes {want!r}")
+        bridge_form = (re.fullmatch(r"[1-9][0-9]*", c["timestamp"]) is not None
+                       and re.fullmatch(r"[0-9a-f]{32}", c["nonce"]) is not None)
+        if c.get("runtime_only") is not (not bridge_form):
+            errs.append(f"{c['id']}: runtime_only is {c.get('runtime_only')!r}, but the bridge "
+                        f"{'would' if bridge_form else 'never'} produce this timestamp and nonce")
+    outcomes = set()
+    for c in corpus.get("verification", []):
+        if c.get("id") in ids:
+            errs.append(f"duplicate case id {c.get('id')}")
+        ids.add(c.get("id"))
+        got = derive(rows, c)
+        outcomes.add(c.get("outcome"))
+        if got != c.get("outcome"):
+            errs.append(f"{c['id']}: declares {c.get('outcome')!r}, the contract's order derives {got!r}")
+    for reason in sorted(REASONS - {"replay_detected"}) + ["accepted", "accepted_previous_secret"]:
+        if reason not in outcomes:
+            errs.append(f"no verification case has outcome {reason}")
+    return errs
+
+
+def mutations(contract: str, corpus: dict) -> list[str]:
+    failures = []
+
+    def with_case(kind: str, cid: str, **kw):
+        m = copy.deepcopy(corpus)
+        for c in m[kind]:
+            if c["id"] == cid:
+                c.update(kw)
+        return m
+
+    row = {ROW.match(line.strip()).group(1): line for line in contract.splitlines() if ROW.match(line.strip())}
+
+    def swap(a: str, b: str) -> str:
+        ra, rb = row[a], row[b]
+        ta = ra.replace(f"| {a} |", f"| {b} |", 1)
+        tb = rb.replace(f"| {b} |", f"| {a} |", 1)
+        return contract.replace(ra, "\0A").replace(rb, ta).replace("\0A", tb)
+
+    def edit(old: str, new: str) -> str:
+        return contract.replace(old, new)
+
+    trials = [
+        ("tag altered", contract, with_case("signing", "form_body", tag="hmac-sha256:" + "0" * 64)),
+        ("body altered", contract, with_case("signing", "body_not_utf8", body_b64=base64.b64encode(b"x").decode())),
+        ("nonce dropped from input", contract, with_case("signing", "form_body", nonce="")),
+        ("non-ASCII secret presented as valid", contract,
+         with_case("signing", "secret_ascii_punctuation", secret="sécret")),
+        ("empty nonce presented as the bridge's", contract, with_case("signing", "empty_nonce", runtime_only=False)),
+        ("outcome relabelled", contract, with_case("verification", "timestamp_stale", outcome="future_timestamp")),
+        ("reject declared accepted", contract, with_case("verification", "body_altered", outcome="accepted")),
+        ("stale bound made exclusive", contract,
+         with_case("verification", "accepted_at_stale_bound", outcome="stale_timestamp")),
+        ("previous secret ignored", contract,
+         with_case("verification", "accepted_previous_secret", outcome="invalid_signature")),
+        ("timestamp length bound narrowed", edit("1 to 16 ASCII decimal digits", "1 to 15 ASCII decimal digits"),
+         corpus),
+        ("timestamp length bound widened", edit("1 to 16 ASCII decimal digits", "1 to 17 ASCII decimal digits"),
+         corpus),
+        ("nonce length bound narrowed", edit("1 to 128 characters", "1 to 127 characters"), corpus),
+        ("nonce length bound widened", edit("1 to 128 characters", "1 to 129 characters"), corpus),
+        ("nonce range admits space", edit("from `0x21` to `0x7E`", "from `0x20` to `0x7E`"), corpus),
+        ("signature prefix changed", edit("begins `hmac-sha256:` |", "begins `sha256:` |"), corpus),
+        ("signing sentence changed", edit("one line feed (0x0A)", "one carriage return (0x0D)"), corpus),
+        ("signing sentence stated twice", edit(SIGNING_SENTENCE, SIGNING_SENTENCE + "\n\n" + SIGNING_SENTENCE),
+         corpus),
+        ("code block separator changed", edit("timestamp || 0x0A || nonce", "timestamp || 0x0D || nonce"), corpus),
+        ("code block hex case changed", edit("lowercase-hex(HMAC", "uppercase-hex(HMAC"), corpus),
+        ("timestamp unit changed", edit("in Unix milliseconds,", "in Unix seconds,"), corpus),
+        ("nonce case changed", edit("32\n  lowercase hexadecimal digits", "32\n  uppercase hexadecimal digits"),
+         corpus),
+        ("ASCII secret rule dropped", edit(ASCII_SECRET, "The shared secret may be any UTF-8 text."), corpus),
+        ("skew made exclusive", edit("with each bound inclusive", "with each bound exclusive"), corpus),
+        ("as received dropped", edit("**as received**", "**as normalised**"), corpus),
+        ("forwarded nonce header dropped", edit("| `X-Ori-Webhook-Nonce` |", "| `X-Ori-Nonce` |"), corpus),
+        ("a reason relabelled", edit("`missing_nonce` |", "`absent_nonce` |"), corpus),
+        ("corpus names another contract", contract, {**corpus, "contract": "webhook-bridge/v2"}),
+    ]
+    for a, b in (("1", "2"), ("1", "3"), ("2", "3"), ("3", "4"), ("3", "7"), ("4", "6"), ("5", "6"), ("7", "8")):
+        trials.append((f"rows {a} and {b} swapped", swap(a, b), corpus))
+    present = {c["outcome"] for c in corpus["verification"]}
+    for outcome in sorted(present):
+        keep = [c for c in corpus["verification"] if c["outcome"] != outcome]
+        trials.append((f"every {outcome} case dropped", contract, {**corpus, "verification": keep}))
+    for label, text, doc in trials:
+        if text is not contract and text == contract:
+            failures.append(f"{label} (the mutant changed no text)")
+            continue
+        if not check(text, doc):
+            failures.append(label)
+    # Each guard case is load-bearing: without it, the mutant it was added for is accepted.
+    guard_for = {
+        "order_prefix_before_ascii": swap("1", "2"),
+        "order_ascii_before_timestamp": swap("2", "3"),
+        "order_future_before_nonce": swap("5", "6"),
+        "order_nonce_before_tag": swap("7", "8"),
+        "timestamp_sixteen_digits": edit("1 to 16 ASCII decimal digits", "1 to 15 ASCII decimal digits"),
+        "nonce_at_length_bound": edit("1 to 128 characters", "1 to 127 characters"),
+    }
+    for cid, mutant in guard_for.items():
+        keep = {**corpus, "verification": [c for c in corpus["verification"] if c["id"] != cid]}
+        if check(mutant, keep):
+            failures.append(f"guard {cid} is not load-bearing: its mutant is refused without it")
+    print(f"{len(trials) + len(guard_for)} mutants")
+    return failures
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--mutations", action="store_true")
+    args = ap.parse_args()
+    contract = CONTRACT.read_text(encoding="utf-8")
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    errs = check(contract, corpus)
+    for e in errs:
+        print(f"webhook-bridge/v1: {e}", file=sys.stderr)
+    if errs:
+        return 1
+    print(f"webhook-bridge/v1: {len(corpus['signing'])} tags and {len(corpus['verification'])} verifications "
+          "recomputed from the contract")
+    if args.mutations:
+        failed = mutations(contract, corpus)
+        if failed:
+            print("mutants accepted: " + ", ".join(failed), file=sys.stderr)
+            return 1
+        print("every mutant refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
