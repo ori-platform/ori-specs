@@ -9,7 +9,8 @@ its own contract returns.
 ## Reading a case
 
 `anchors` maps a label to `class`, `generation` and `key`; two labels sharing
-a `key` collide. `initial` is the durable set state: the accepted provisioning
+a `key` collide. A case may also configure the `offline_token` anchor, of class
+`offline_approval`. `initial` is the durable set state: the accepted provisioning
 document (generation, content, whether it declares actuating hardware), the
 accepted binding (generation, `binding_seq`), any pending binding, whether an
 entitlement is held, and whether the latch is set. An optional
@@ -44,5 +45,6 @@ python3 scripts/check-runtime-config-orchestration-vectors
 It runs as a pre-commit hook and as an explicit step in `validate.yml`. The
 checker recomputes every verdict and state from the contract's rules and
 refuses the corpus on disagreement, and checks that every verdict and startup
-outcome the contract names has a case. It is a reader of the corpus against
-the contract, not a second implementation.
+outcome the contract names has a case, and that the offline-token anchor
+collides with each of the five other anchors in some case. It is a reader of
+the corpus against the contract, not a second implementation.
