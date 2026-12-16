@@ -14,9 +14,17 @@ through a verifier written from the contract, independently of the generator:
 - resolution follows v3's *Resolution at the authority* for the three states
   the corpus holds: held, revoked, absent.
 
+Form includes v3's canonical numeric zone, written here: an integer past
+2^53-1, or a non-zero fraction outside [1e-4, 1e16), has no canonical bytes and
+is malformed, and `v` must be the integer 1, not a number equal to it.
+
 It also requires every check's refusal to be exercised, each reject case to
 differ in bytes from the published valid case, and the anchor-kind refusal to
-be shown for every runtime artifact type against both firmware states.
+be shown for every runtime artifact type against both firmware states. Each
+reject case must fail only the check that decides it: every later check its
+members let be evaluated, resolution included, must hold. A case refused at
+form is not judged that way, since a malformed artifact gives later checks
+nothing well-formed to read.
 
     python3 scripts/check-evidence-exchange-firmware-anchor-vectors-v4
     python3 scripts/check-evidence-exchange-firmware-anchor-vectors-v4 --mutations
@@ -117,8 +125,18 @@ def load_contract(text: str, v3: str) -> dict:
     return {"steps": steps, "postures": set(re.findall(r"`(\w+)`", postures.group(1))), "emission": emission}
 
 
+INTEGER_BOUND = 9007199254740991
+FRACTION_ZONE = (1e-4, 1e16)
+
+
+class OutOfZone(Exception):
+    """A number v3's *Canonical encoding* has no canonical bytes for."""
+
+
 def canon(value) -> bytes:
-    """Canonical bytes, written from v3 *Canonical encoding* (code-point key order)."""
+    """Canonical bytes, written from v3 *Canonical encoding* (code-point key order). A number outside its zone
+    (an integer past 2^53-1, a non-zero fraction of magnitude outside [1e-4, 1e16), a non-finite value) raises
+    OutOfZone: no verifier can reproduce its bytes."""
     def enc(v) -> str:
         if v is None:
             return "null"
@@ -127,9 +145,17 @@ def canon(value) -> bytes:
         if v is False:
             return "false"
         if isinstance(v, int):
+            if abs(v) > INTEGER_BOUND:
+                raise OutOfZone(f"integer {v}")
             return str(v)
         if isinstance(v, float):
-            return repr(v)
+            if v != v or v in (float("inf"), float("-inf")) or (
+                    v != 0 and not FRACTION_ZONE[0] <= abs(v) < FRACTION_ZONE[1]):
+                raise OutOfZone(f"fraction {v!r}")
+            text = repr(v)
+            if "e" in text or "." not in text:
+                raise Failure(f"repr of the in-zone fraction {v!r} is not fixed notation")
+            return text
         if isinstance(v, str):
             out = ['"']
             for ch in v:
@@ -195,9 +221,13 @@ def verify(case: dict, model: dict) -> dict:
             and reg["v"] > 1:
         return {"status": 422, "outcome": "refused", "reason": "unrecognised_version", "disposition": None,
                 "confirmation": None}
-    # Step 1, form.
-    ok = (isinstance(reg, dict) and canon(reg) == body and set(reg) == FIELDS and reg["v"] == 1
-          and not isinstance(reg["v"], bool) and in_routing_domain(reg["device_id"])
+    # Step 1, form. The bytes re-canonicalise to themselves, every number in v3's zone, and v is the integer 1.
+    try:
+        canonical_bytes = canon(reg)
+    except OutOfZone:
+        return refuse(*step["form"])
+    ok = (isinstance(reg, dict) and canonical_bytes == body and set(reg) == FIELDS and type(reg["v"]) is int
+          and reg["v"] == 1 and in_routing_domain(reg["device_id"])
           and is_hexdigest(reg["anchor_epoch_id"]) and is_hexdigest(reg["commissioning_digest"])
           and isinstance(reg["capability_manifest"], dict) and set(reg["capability_manifest"]) == WRAPPER
           and isinstance(reg["capability_manifest"]["manifest"], dict)
@@ -252,6 +282,66 @@ def verify(case: dict, model: dict) -> dict:
                              "pubkey_hex": pubkey_hex, "actor": auth["actor"]}}
 
 
+def later_failures(case: dict, model: dict, decided: str) -> list[str]:
+    """The checks after the deciding one that this case also fails, among those its members let be evaluated.
+
+    A reject case must fail only the check it is declared to exercise. A case refused at form is not judged
+    here: a malformed artifact gives later checks nothing well-formed to read. From the members the authority
+    reads on, each later check is evaluated on its own whenever the members it reads have their step-2 form."""
+    order = [name for name, _s, _r in model["steps"]]
+    if decided not in order or decided == "form":
+        return []
+    reg = json.loads(base64.b64decode(case["registration_b64"]))
+    wrapper, manifest = reg["capability_manifest"], reg["capability_manifest"]["manifest"]
+    pk = manifest.get("public_key_b64")
+    public = strict_b64(pk, 32) if isinstance(pk, str) else None
+    sig = wrapper["signature"]
+    sig_raw = strict_b64(sig[len("ed25519:"):], 64) if sig.startswith("ed25519:") else None
+    hash_ok = is_hexdigest(wrapper["manifest_hash"])
+    strings = all(isinstance(manifest.get(k), str) for k in ("device_id", "posture", "public_key_b64"))
+    failed = []
+    for name in order[order.index(decided) + 1:]:
+        if name == "possession" and public is not None and sig_raw is not None:
+            try:
+                Ed25519PublicKey.from_public_bytes(public).verify(sig_raw, canon(manifest))
+            except InvalidSignature:
+                failed.append(name)
+        elif name == "the manifest's hash" and hash_ok and wrapper["manifest_hash"] != sha(canon(manifest)):
+            failed.append(name)
+        elif name == "the device" and isinstance(manifest.get("device_id"), str) \
+                and reg["device_id"] != manifest["device_id"]:
+            failed.append(name)
+        elif name == "the epoch" and hash_ok and strings and reg["anchor_epoch_id"] != sha(canon(
+                {"capability_hash": wrapper["manifest_hash"], "device_id": manifest["device_id"],
+                 "posture": manifest["posture"], "public_key_b64": manifest["public_key_b64"], "v": 1})):
+            failed.append(name)
+        elif name == "the anchor kind" and case["held_anchor_kind"] in ("runtime_anchor", "runtime_pending"):
+            failed.append(name)
+    auth = case["authorization"]
+    if auth is not None and public is not None and hash_ok and strings and case["authorization_state"] == "held":
+        # Resolution compares against the epoch the authority recomputes, as verify() does.
+        claimed = (reg["device_id"], public.hex(), sha(canon(
+            {"capability_hash": wrapper["manifest_hash"], "device_id": manifest["device_id"],
+             "posture": manifest["posture"], "public_key_b64": manifest["public_key_b64"], "v": 1})))
+        if (auth["device_id"], auth["pubkey_hex"], auth["anchor_epoch_id"]) != claimed \
+                or sha(canon(auth)) != reg["commissioning_digest"]:
+            failed.append("resolution")
+    return failed
+
+
+def deciding_step(answer: dict, model: dict, case: dict) -> str:
+    """The check that decided a refusal. Several checks share a refusal, so the verifier is run once more with
+    each check given a refusal of its own, and the one it answers with is the check that decided."""
+    if answer["reason"] == "commissioning_digest_mismatch":
+        return "resolution"
+    probe = copy.deepcopy(model)
+    probe["steps"] = [(n, 499, f"probe_{i}") for i, (n, _st, _r) in enumerate(model["steps"])]
+    reason = verify(case, probe)["reason"]
+    if not reason.startswith("probe_"):
+        raise Failure(f"{case['name']}: no single check decides its refusal")
+    return model["steps"][int(reason[len("probe_"):])][0]
+
+
 def check(corpus: dict, model: dict) -> None:
     comm_public = bytes.fromhex(corpus["commissioning_public_hex"])
     names = [c["name"] for c in corpus["cases"]]
@@ -281,6 +371,10 @@ def check(corpus: dict, model: dict) -> None:
                     and case["authorization_state"] == "held":
                 raise Failure(f"{case['name']} no longer differs from valid_sealed_flash")
             seen_reasons.add((answer["status"], answer["reason"]))
+            if answer["reason"] != "unrecognised_version":
+                also = later_failures(case, model, deciding_step(answer, model, case))
+                if also:
+                    raise Failure(f"{case['name']} also fails {also}: a reject must fail only its declared check")
         elif case["name"].startswith("valid_"):
             if answer["outcome"] != "accepted":
                 raise Failure(f"{case['name']} is refused")
@@ -357,6 +451,39 @@ def main() -> int:
             total += 1
             if not refused(bad, text):
                 survived.append(f"every {reason} case removed")
+        # A reject that fails a second check: the hash-mismatch case with its claimed epoch taken from the
+        # manifest's true hash, so the epoch check fails too. The isolation guard must refuse it.
+        bad = copy.deepcopy(corpus)
+        case = next(c for c in bad["cases"] if c["name"] == "reject_manifest_hash_mismatch")
+        reg = json.loads(base64.b64decode(case["registration_b64"]))
+        reg["anchor_epoch_id"] = json.loads(base64.b64decode(next(
+            c for c in corpus["cases"] if c["name"] == "valid_sealed_flash")["registration_b64"]))["anchor_epoch_id"]
+        case["registration_b64"] = base64.b64encode(canon(reg)).decode()
+        total += 1
+        if not refused(bad, text):
+            survived.append("a reject failing two checks")
+        # Guards removed from this checker's own source; each named case must then fail.
+        source = pathlib.Path(__file__).read_text(encoding="utf-8")
+        source_mutants = {
+            "v not required to be an integer": ('type(reg["v"]) is int\n          and reg["v"] == 1',
+                                                'reg["v"] == 1\n          and reg["v"] == 1'),
+            "integer bound dropped": ("if abs(v) > INTEGER_BOUND:", "if False:"),
+            "fraction zone dropped": ("v != 0 and not FRACTION_ZONE[0] <= abs(v) < FRACTION_ZONE[1]", "False"),
+        }
+        # Only the code before main() is mutated, so a pattern never matches this table.
+        head, tail = source.split("\ndef main() -> int:", 1)
+        for label, (old, new) in source_mutants.items():
+            total += 1
+            if head.count(old) != 1:
+                survived.append(f"source mutant {label!r} matches {head.count(old)} places")
+                continue
+            module: dict = {"__name__": "mutant", "__file__": __file__}
+            exec(compile(head.replace(old, new) + "\ndef main() -> int:" + tail, "mutant", "exec"), module)
+            try:
+                module["check"](corpus, module["load_contract"](text, v3))
+                survived.append(f"source mutant: {label}")
+            except module["Failure"]:
+                pass
         contract_mutants = {
             "hardware_key admitted": ("`posture` is `development` or\n   `sealed_flash`.",
                                       "`posture` is `development`, `sealed_flash` or\n   `hardware_key`."),
