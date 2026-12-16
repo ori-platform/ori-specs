@@ -555,11 +555,14 @@ accurate description of what a repo implements.
   the producer (the device firmware) and the consumer (`ori-runtime`) implement
   and cite this contract — the signed telemetry envelope, capability manifest,
   heartbeat, `(boot_id, seq)` replay defence, signed fault events, and the
-  local-interlock boundary — against shared cross-language golden vectors, and
-  the anchor lifecycle and cross-store confirmation surface it resolves against
-  are implemented in the runtime and the private evidence-store implementation.
-  What remains is proof rather than definition: the live factory-fresh ESP32-S3
-  provisioning and broker path, tracked in the device firmware.
+  local-interlock boundary — against shared cross-language golden vectors.
+  The cross-store confirmation surface is not defined for a firmware anchor:
+  evidence-exchange/v3 registers and confirms only a runtime's own anchor, so a
+  firmware provisioning grant stays `confirmation_pending` under
+  [device-provisioning/v2.md](../device-provisioning/v2.md#failure-semantics)
+  and no firmware command is signed. Tracked in ori-specs #748. Once that
+  lands, what remains is proof: the live factory-fresh ESP32-S3 provisioning
+  and broker path, tracked in the device firmware.
 
 ## firmware-commands/v1 implementation targets
 
