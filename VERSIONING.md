@@ -545,6 +545,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | --- | --- | --- | --- | --- |
 | alert-delivery | v1 | `draft` | `frozen` | claiming-merge, runtime `def9da7`, 2026-12-14; audit complete |
 | alert-delivery | v2 | `draft` | `amendable` | — |
+| alert-delivery | v3 | `draft` | `amendable` | — |
 | alert-delivery-transport | v1 | `draft` | `amendable` | — |
 | capability-grant | v1 | `draft` | `amendable` | — |
 | capability-grant | v2 | `draft` | `amendable` | — |
