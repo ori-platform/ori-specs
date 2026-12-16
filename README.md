@@ -20,6 +20,7 @@ whole contract.
 | --- | --- | --- | --- | --- |
 | Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed`, runtime `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-14), audit `complete` |
 | Alert delivery report (shared node-state enrolment) | [alert-delivery/v2.md](alert-delivery/v2.md) | `draft` | none recorded | `amendable` |
+| Alert delivery report (`app` channel) | [alert-delivery/v3.md](alert-delivery/v3.md) | `draft` | none recorded | `amendable` |
 | Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Capability grant | [capability-grant/v1.md](capability-grant/v1.md) | `draft` | none recorded | `amendable` |
 | Capability grant (signature suite) | [capability-grant/v2.md](capability-grant/v2.md) | `draft` | none recorded | `amendable` |
@@ -54,8 +55,10 @@ whole contract.
 | Evidence exchange (off-site delivery) | [evidence-exchange/v1.md](evidence-exchange/v1.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.3, `unassessed`, consumer (runtime) `shipped` in v2.5.0-rc.3, `non-conforming` at assessed implementation snapshot `5a82b87` (1 divergence); current `ebda42c` unassessed, gateway `implemented-unreleased`, claimed, `unassessed`, authority (evidence-authority) `shipped` in ingest-v0.1.0, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | Evidence exchange (off-site delivery) | [evidence-exchange/v2.md](evidence-exchange/v2.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `partial` at assessed implementation snapshot `43f03e8` (4 missing requirements) | `frozen` (2026-10-01), audit `complete` |
 | Evidence exchange (off-site delivery) | [evidence-exchange/v3.md](evidence-exchange/v3.md) | `draft` | none recorded | `amendable` |
+| Evidence exchange (off-site delivery) | [evidence-exchange/v4.md](evidence-exchange/v4.md) | `draft` | none recorded | `amendable` |
 | Evidence Transport | [evidence-transport/v1.md](evidence-transport/v1.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `non-conforming` at assessed implementation snapshot `43f03e8` (1 divergence), gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-10-01), audit `complete` |
 | Evidence Transport | [evidence-transport/v2.md](evidence-transport/v2.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `partial` at assessed implementation snapshot `43f03e8` (4 missing requirements), gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-10-01), audit `complete` |
+| Evidence Transport | [evidence-transport/v3.md](evidence-transport/v3.md) | `draft` | none recorded | `amendable` |
 | Firmware commands | [firmware-commands/v1.md](firmware-commands/v1.md) | `draft` | producer (runtime) `shipped` in v2.1.0, claimed, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-07-17), audit `complete` |
 | Firmware commands | [firmware-commands/v2.md](firmware-commands/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-12-07), audit `pending` |
 | Firmware commands (signature suite) | [firmware-commands/v3.md](firmware-commands/v3.md) | `draft` | none recorded | `amendable` |
