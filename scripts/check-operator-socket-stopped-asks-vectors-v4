@@ -1,0 +1,246 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check operator-socket/vectors/stopped-asks-v4.json against the contracts.
+
+Written from operator-socket/v4 *Stopped asks* and tier-c-approval/v2 *Stopped
+Asks*, sharing no code with the generator. The operations, their members, the
+order of refusal and the closed code list are read from the text, never
+hard-coded; each decision is made by a check of its own:
+
+- `members`: each operation's members are exactly its own, and `zone_id` and
+  `outcome` are non-empty strings, else `invalid_arguments`;
+- `caller`: root or the installed operator identity, else `unauthenticated`;
+- `zone`: for `stop_asks`, the binding holds the zone and the zone commands the
+  outcome, else `unknown_zone`;
+- `lapse`: a stop is in force only while the binding holds its zone with its
+  `zone_digest`, commanding its outcome;
+- `repeat`: a stop already in force is answered as it stands;
+- `replace`: a lapsed stop is replaced by a new one under the current digest;
+- `resume`: a resume ends a stop in force or lapsed, zone held or not;
+- `order`: `list_stops` orders by `zone_id` then `outcome`, as UTF-8 bytes;
+- `withhold`: an ask under a stop in force opens no proposal, attempts the
+  safe default once, and adds one to the stop's `withheld_asks`.
+
+Under --mutations each check is turned off in turn and must make some case
+disagree, and each pinned sentence is inverted and must be refused. A pin
+guards its own sentence only.
+
+    python3 scripts/check-operator-socket-stopped-asks-vectors-v4 [--mutations]
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+V4 = ROOT / "operator-socket" / "v4.md"
+TCA = ROOT / "tier-c-approval" / "v2.md"
+CORPUS = ROOT / "operator-socket" / "vectors" / "stopped-asks-v4.json"
+
+CHECKS = ("members", "caller", "zone", "lapse", "repeat", "replace", "resume", "order", "withhold")
+
+PINS = (
+    (TCA, ("It is **in force** while the binding in force holds that zone, with that `zone_digest`, "
+          "commanding that outcome."),
+     "It is **in force** while the binding in force holds that zone."),
+    (TCA, ("The runtime opens no Tier C proposal whose authority snapshot names that `zone_id` and "
+          "`outcome`, whatever selected the action."),
+     "The runtime opens no Tier C proposal that the elevator selects for that zone."),
+    (TCA, ("For each ask the stop withholds, the runtime attempts once the non-actuating safe default "
+          "the proposal would have carried,"),
+     "For each ask the stop withholds, the runtime attempts no safe default,"),
+    (TCA, "A restart does not end a stop. It has no expiry.",
+     "A restart ends every stop."),
+    (V4, ("A request for a zone and outcome whose stop is in force records nothing and is answered "
+         "with that stop, `already_stopped: true`."),
+     "A request for a zone and outcome whose stop is in force replaces it."),
+    (V4, "A request for one whose stop has lapsed replaces the lapsed stop with a new one.",
+     "A request for one whose stop has lapsed is refused."),
+    (V4, "The zone need not be in the binding in force, so a lapsed stop can always be ended.",
+     "The zone must be in the binding in force."),
+    (V4, "ordered by `zone_id` and then `outcome`, each compared by its UTF-8 bytes.",
+     "in the order they were made."),
+)
+
+
+class Failure(Exception):
+    pass
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def section(text: str, head: str) -> str:
+    a = text.find(head)
+    if a < 0:
+        raise Failure(f"the contract lacks {head!r}")
+    b = text.find("\n## ", a + len(head))
+    return flat(text[a:] if b < 0 else text[a:b])
+
+
+def model(v4: str, tca: str) -> dict:
+    sec = section(v4, "## Stopped asks")
+    m = re.search(r"The operations are `(\w+)`, `(\w+)` and `(\w+)`\.", sec)
+    if m is None:
+        raise Failure("v4 no longer names the three operations")
+    ops = m.groups()
+    if re.search(r"`stop_asks` and `resume_asks` carry exactly `operation`, `zone_id` and `outcome`, each a "
+                 r"non-empty string\. `list_stops` carries `operation` alone\.", sec) is None:
+        raise Failure("v4 no longer states the members of the three operations")
+    o = re.search(r"the first that fails is the answer: (.*?)\. `runtime_unavailable`", sec)
+    if o is None:
+        raise Failure("v4 no longer states the order of refusal")
+    order = re.findall(r"`(\w+)`", o.group(1))
+    stop_only = re.findall(r"for `stop_asks` alone, `(\w+)`", o.group(1))
+    codes = re.findall(r"^\| `(\w+)` \|", "\n".join(v4[v4.find("## Stopped asks"):].split("\n## ")[0].splitlines()), re.MULTILINE)
+    if order[:3] != ["payload_too_large", "invalid_arguments", "unauthenticated"] or stop_only != ["unknown_zone"]:
+        raise Failure(f"the order of refusal {order} is not one this checker decides")
+    flat_tca, flat_v4 = flat(tca), flat(v4)
+    for path, sentence, _ in PINS:
+        if sentence not in (flat_tca if path == TCA else flat_v4):
+            raise Failure(f"{path.relative_to(ROOT)} no longer says, verbatim: {sentence!r}")
+    return {"ops": ops, "codes": set(codes), "order": order}
+
+
+def in_force(binding, s, off) -> bool:
+    z = (binding or {}).get(s["zone_id"])
+    if z is None:
+        return False
+    if "lapse" in off:
+        return True
+    return z["zone_digest"] == s["zone_digest"] and s["outcome"] in z["outcomes"]
+
+
+def view(binding, s, off) -> dict:
+    return {"zone_id": s["zone_id"], "outcome": s["outcome"], "zone_digest": s["zone_digest"],
+            "in_force": in_force(binding, s, off), "stopped_at_ms": s["stopped_at_ms"],
+            "operator": s["operator"], "withheld_asks": s["withheld_asks"]}
+
+
+def decide(case: dict, m: dict, off: set) -> tuple[dict, list]:
+    st, req, caller = case["state"], case["request"], case["caller"]
+    stops = copy.deepcopy(st["stops"])
+    stop_op, list_op, resume_op = m["ops"]
+    accepted = {stop_op: ["operation", "zone_id", "outcome"], list_op: ["operation"],
+                resume_op: ["operation", "zone_id", "outcome"]}
+    op = req.get("operation")
+    if op not in accepted:
+        return {"error": "invalid_arguments"}, stops
+    if "members" not in off:
+        if sorted(req) != sorted(accepted[op]):
+            return {"error": "invalid_arguments"}, stops
+        for k in accepted[op][1:]:
+            if type(req[k]) is not str or len(req[k]) == 0:
+                return {"error": "invalid_arguments"}, stops
+    if "caller" not in off and not (caller["uid"] == 0 or (st["operator_uid"] is not None
+                                                           and caller["uid"] == st["operator_uid"])):
+        return {"error": "unauthenticated"}, stops
+    binding = st["binding"]
+    if op == list_op:
+        listed = list(stops)
+        if "order" not in off:
+            listed.sort(key=lambda s: (s["zone_id"].encode("utf-8"), s["outcome"].encode("utf-8")))
+        return {"result": {"stops": [view(binding, s, off) for s in listed]}}, stops
+    zid, out = req.get("zone_id"), req.get("outcome")
+    found = [s for s in stops if s["zone_id"] == zid and s["outcome"] == out]
+    if op == resume_op:
+        held = (binding or {}).get(zid) is not None
+        if found and ("resume" not in off or held):
+            stops.remove(found[0])
+            return {"result": {"zone_id": zid, "outcome": out, "resumed": True}}, stops
+        return {"result": {"zone_id": zid, "outcome": out, "resumed": False}}, stops
+    zone = (binding or {}).get(zid)
+    if "zone" not in off and (zone is None or out not in zone["outcomes"]):
+        return {"error": "unknown_zone"}, stops
+    if found and in_force(binding, found[0], off) and "repeat" not in off:
+        return {"result": {"stop": view(binding, found[0], off), "already_stopped": True}}, stops
+    if found and "replace" in off:
+        return {"error": "invalid_arguments"}, stops
+    if found:
+        stops.remove(found[0])
+    new = {"zone_id": zid, "outcome": out, "zone_digest": (zone or {}).get("zone_digest", ""),
+           "stopped_at_ms": case["at_ms"], "operator": dict(caller), "withheld_asks": 0}
+    stops.append(new)
+    return {"result": {"stop": view(binding, new, off), "already_stopped": False}}, stops
+
+
+def decide_ask(case: dict, off: set) -> tuple[dict, list]:
+    st = case["state"]
+    stops = copy.deepcopy(st["stops"])
+    for s in stops:
+        if (s["zone_id"], s["outcome"]) == (case["ask"]["zone_id"], case["ask"]["outcome"]) \
+                and in_force(st["binding"], s, off) and "withhold" not in off:
+            s["withheld_asks"] += 1
+            return {"proposal": "withheld", "safe_default_attempts": 1}, stops
+    return {"proposal": "opens", "safe_default_attempts": 0}, stops
+
+
+def judge(doc: dict, m: dict, off: set) -> list[str]:
+    bad = []
+    for c in doc["request_cases"]:
+        answer, after = decide(c, m, off)
+        if "error" in answer and answer["error"] not in m["codes"]:
+            bad.append(f"{c['name']}: {answer['error']} is not in the closed code list")
+        if answer != c["answer"] or after != c["stops_after"]:
+            bad.append(c["name"])
+    for c in doc["ask_cases"]:
+        answer, after = decide_ask(c, off)
+        if answer != c["answer"] or after != c["stops_after"]:
+            bad.append(c["name"])
+    return bad
+
+
+def coverage(doc: dict) -> None:
+    errors = {c["answer"].get("error") for c in doc["request_cases"]} - {None}
+    want = {"invalid_arguments", "unauthenticated", "unknown_zone"}
+    if errors != want:
+        raise Failure(f"the request cases answer {sorted(errors)}, not {sorted(want)}")
+    if {c["answer"]["proposal"] for c in doc["ask_cases"]} != {"opens", "withheld"}:
+        raise Failure("the ask cases do not show both an opened and a withheld ask")
+    names = [c["name"] for c in doc["request_cases"] + doc["ask_cases"]]
+    if len(names) != len(set(names)):
+        raise Failure("a case name repeats")
+
+
+def main() -> int:
+    v4, tca = V4.read_text(encoding="utf-8"), TCA.read_text(encoding="utf-8")
+    try:
+        m = model(v4, tca)
+        doc = json.loads(CORPUS.read_text(encoding="utf-8"))
+        if doc.get("contract") != "operator-socket/v4":
+            raise Failure("the corpus does not name operator-socket/v4")
+        coverage(doc)
+        bad = judge(doc, m, set())
+        if bad:
+            raise Failure(f"cases disagree with the contracts: {', '.join(bad)}")
+    except Failure as failure:
+        print(f"check-operator-socket-stopped-asks-vectors-v4: {failure}", file=sys.stderr)
+        return 1
+    total = len(doc["request_cases"]) + len(doc["ask_cases"])
+    print(f"check-operator-socket-stopped-asks-vectors-v4: {total} cases agree with the contracts")
+    if "--mutations" not in sys.argv[1:]:
+        return 0
+    survived = [c for c in CHECKS if not judge(doc, m, {c})]
+    for path, sentence, inverted in PINS:
+        text = v4 if path == V4 else tca
+        flat_text = flat(text).replace(sentence, inverted)
+        try:
+            model(flat_text if path == V4 else v4, flat_text if path == TCA else tca)
+            survived.append(f"pin {sentence[:40]!r}")
+        except Failure:
+            pass
+    if survived:
+        print(f"mutants survived: {', '.join(survived)}", file=sys.stderr)
+        return 1
+    print(f"{len(CHECKS)} checks each decide a case; {len(PINS)} inverted sentences refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
