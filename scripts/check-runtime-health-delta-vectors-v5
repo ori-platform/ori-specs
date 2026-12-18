@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check runtime-health/v5's delta corpus against the contract.
+
+The corpus is hand-authored: blocks of the two members v5 changes, `firmware_faults` and
+`capability_posture`, each as JSON text with the first snapshot-check verdict it draws (checks 3, 4
+and 5, in v4's order) or `ok`. This script recomputes every verdict from v5's rules and v4's
+*Representation* and *Block states*, shares no code with v4's checker, and refuses the corpus on any
+disagreement. It also checks that every verdict has a case.
+
+    python3 scripts/check-runtime-health-delta-vectors-v5 [--mutations]
+
+Under --mutations each check is turned off in turn and must make some case disagree, and each pinned
+contract sentence is inverted and must be refused. A pin guards its own sentence only; a contradicting
+sentence added elsewhere needs contract review.
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "runtime-health" / "v5.md"
+VECTORS = ROOT / "runtime-health" / "delta-vectors-v5.json"
+INT_MAX = 2**53 - 1
+VERDICTS = ["ok", "integer_invalid", "type_invalid", "shape_invalid"]
+
+NORMATIVE_CLAUSES = (
+    ("`devices` | `object[]` | available | One entry per device that has lost at least one stored fault event "
+     "to the bound, by `device_id` in byte order.",
+     "`devices` | `object[]` | available | One entry per known device, in any order."),
+    ("`dropped_events` | `int` | From `1`.",
+     "`dropped_events` | `int` | From `0`."),
+    ("A removed `command_refusals_counted` fault counts `1`, whatever its `count`.",
+     "A removed `command_refusals_counted` fault counts its `count`."),
+    ("While the block is `available`, a device with no entry has lost no stored fault event.",
+     "A device with no entry may have lost stored fault events."),
+    ("A non-zero count raises no reason token and changes no severity",
+     "A non-zero count raises `firmware_faults_dropped` and makes the snapshot degraded"),
+    ("States: `disabled` (no firmware telemetry is accepted), `unavailable` (the store's loss counts could "
+     "not be read), `available`.",
+     "States: `starting`, `unavailable`, `available`."),
+    ("States: `disabled` (the capability tracker is not configured to run), `starting` (it is configured and "
+     "has not been built), `unavailable` (its snapshot could not be read), `available`.",
+     "States: `starting` (the capability tracker has not been built), `unavailable` (its snapshot could not "
+     "be read), `available`."),
+    ("`firmware_faults` | `object` | See [`firmware_faults` object](#firmware_faults-object). Local only; a "
+     "gateway projection never carries it.",
+     "`firmware_faults` | `object` | See [`firmware_faults` object](#firmware_faults-object). The gateway "
+     "projection carries it."),
+)
+
+# (Present, types) per member, from v5's tables and v4's capability_posture table.
+FAULT_STATES = {"disabled", "unavailable", "available"}
+FAULT_ENTRY = {"device_id": "string", "dropped_events": "int"}
+POSTURE_STATES = {"disabled", "starting", "unavailable", "available"}
+POSTURE = {
+    "state": ("always", "string"), "available": ("always", "bool"),
+    "sms_available": ("available", "bool"), "whatsapp_available": ("available", "bool"),
+    "gateway_reachable": ("available", "bool"), "local_slm_loaded": ("available", "bool"),
+    "relay_connected": ("available", "bool"), "internet_available": ("available", "bool"),
+    "checked_at_ms": ("available", "int"), "expires_at_ms": ("available", "int"),
+    "gateway_last_heartbeat_ms": ("available", "int|null"),
+}
+CHECKS = ("integer", "range_floor", "integer_form", "type", "string_type", "state", "presence", "tie",
+          "entry_members", "byte_order", "unique")
+
+
+class Failure(Exception):
+    pass
+
+
+class FloatLiteral:
+    """A JSON number written with a fraction or an exponent: never in integer form, and never a string."""
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+def parse(text: str):
+    def no_constant(name):
+        raise Failure(f"non-JSON constant {name}")
+    return json.loads(text, parse_float=FloatLiteral, parse_constant=no_constant)
+
+
+def is_string(v, off: set[str]) -> bool:
+    """A JSON string. A number token is never one, whatever its spelling."""
+    return isinstance(v, str) or ("string_type" in off and isinstance(v, FloatLiteral))
+
+
+def is_number(v) -> bool:
+    return isinstance(v, (int, FloatLiteral)) and not isinstance(v, bool)
+
+
+def int_ok(v, floor: int, off: set[str]) -> bool:
+    """v4 Representation: a JSON number with no fraction or exponent, in the row's range."""
+    if "integer" in off:
+        return True
+    if isinstance(v, FloatLiteral):
+        return "integer_form" in off
+    if not is_number(v):
+        return False
+    return (floor if "range_floor" not in off else 0) <= v <= INT_MAX
+
+
+def fault_verdict(block, off: set[str]) -> str:
+    devices = block.get("devices") if isinstance(block, dict) else None
+    entries = [e for e in devices if isinstance(e, dict)] if isinstance(devices, list) else []
+    # Check 3: every int member, at every depth.
+    for e in entries:
+        if "dropped_events" in e and not int_ok(e["dropped_events"], 1, off):
+            return "integer_invalid"
+    # Check 4: JSON types.
+    if "type" not in off:
+        if not isinstance(block, dict):
+            return "type_invalid"
+        if "state" in block and not is_string(block["state"], off):
+            return "type_invalid"
+        if "devices" in block and not (isinstance(devices, list) and all(isinstance(e, dict) for e in devices)):
+            return "type_invalid"
+        if any("device_id" in e and not is_string(e["device_id"], off) for e in entries):
+            return "type_invalid"
+    if not isinstance(block, dict):
+        return "shape_invalid"
+    # Check 5: state, presence, entry members, set order.
+    state = block.get("state")
+    if "state" not in off and state not in FAULT_STATES:
+        return "shape_invalid"
+    want = {"state", "devices"} if state == "available" else {"state"}
+    if "presence" not in off and set(block) != want:
+        return "shape_invalid"
+    if "entry_members" not in off and any(set(e) != set(FAULT_ENTRY) for e in entries):
+        return "shape_invalid"
+    keys = [e["device_id"].encode("utf-8") for e in entries if isinstance(e.get("device_id"), str)]
+    if "byte_order" not in off and keys != sorted(keys):
+        return "shape_invalid"
+    if "unique" not in off and len(set(keys)) != len(keys):
+        return "shape_invalid"
+    return "ok"
+
+
+def posture_verdict(block, off: set[str]) -> str:
+    members = block if isinstance(block, dict) else {}
+    for name, (_, kind) in POSTURE.items():
+        v = members.get(name, 0)
+        if kind.startswith("int") and not (kind == "int|null" and v is None) and name in members \
+                and not int_ok(v, 0, off):
+            return "integer_invalid"
+    if "type" not in off:
+        if not isinstance(block, dict):
+            return "type_invalid"
+        tests = {"string": lambda v: is_string(v, off), "bool": lambda v: isinstance(v, bool),
+                 "int": is_number, "int|null": lambda v: v is None or is_number(v)}
+        if any(name in block and not tests[kind](block[name]) for name, (_, kind) in POSTURE.items()):
+            return "type_invalid"
+    if not isinstance(block, dict):
+        return "shape_invalid"
+    state = block.get("state")
+    if "state" not in off and state not in POSTURE_STATES:
+        return "shape_invalid"
+    want = {n for n, (present, _) in POSTURE.items() if present == "always" or state == "available"}
+    if "presence" not in off and set(block) != want:
+        return "shape_invalid"
+    if "tie" not in off and "available" in block and block["available"] is not (state == "available"):
+        return "shape_invalid"
+    return "ok"
+
+
+def check_text(text: str) -> None:
+    flat = " ".join(text.split())
+    for sentence, _ in NORMATIVE_CLAUSES:
+        if " ".join(sentence.split()) not in flat:
+            raise Failure(f"runtime-health/v5.md no longer says: {sentence[:80]!r}. The pin guards this "
+                          "sentence only; review the contract for any rule stated elsewhere")
+
+
+def judge(data: dict, off: set[str]) -> list[tuple[str, str, str]]:
+    """(name, expected, computed) for every case."""
+    out = []
+    for group, decide in (("firmware_faults_cases", fault_verdict), ("capability_posture_cases", posture_verdict)):
+        for case in data[group]:
+            out.append((case["name"], case["expect"], decide(parse(case["block_json"]), off)))
+    return out
+
+
+def main() -> int:
+    text = CONTRACT.read_text(encoding="utf-8")
+    try:
+        check_text(text)
+        data = json.loads(VECTORS.read_text(encoding="utf-8"))
+        if data.get("contract") != "runtime-health/v5" or data.get("version") != 1:
+            raise Failure("delta-vectors-v5.json: contract header does not match")
+        names, seen = set(), set()
+        for name, expected, computed in judge(data, set()):
+            if name in names:
+                raise Failure(f"duplicate case name {name}")
+            names.add(name)
+            if expected not in VERDICTS:
+                raise Failure(f"{name}: unknown verdict {expected!r}")
+            if expected != computed:
+                raise Failure(f"{name}: expected {expected} but the contract gives {computed}")
+            seen.add(computed)
+        for group in ("firmware_faults_cases", "capability_posture_cases"):
+            if not any(c["expect"] == "ok" for c in data[group]):
+                raise Failure(f"{group}: no accepted case")
+        missing = [v for v in VERDICTS if v not in seen]
+        if missing:
+            raise Failure("corpus does not cover: " + ", ".join(missing))
+    except Failure as failure:
+        print(f"check-runtime-health-delta-vectors-v5: {failure}", file=sys.stderr)
+        return 1
+    print(f"check-runtime-health-delta-vectors-v5: corpus agrees with the contract ({len(names)} cases)")
+    if "--mutations" not in sys.argv[1:]:
+        return 0
+    for check in CHECKS:
+        if all(expected == computed for _, expected, computed in judge(data, {check})):
+            print(f"mutant survived: the {check} check is exercised by no case", file=sys.stderr)
+            return 1
+    flat = " ".join(text.split())
+    for sentence, inverted in NORMATIVE_CLAUSES:
+        edited = flat.replace(" ".join(sentence.split()), inverted, 1)
+        if edited == flat:
+            print(f"text mutant matches nothing: {sentence[:60]!r}", file=sys.stderr)
+            return 1
+        try:
+            check_text(edited)
+        except Failure:
+            continue
+        print(f"text mutant accepted: {inverted[:60]!r}", file=sys.stderr)
+        return 1
+    print(f"{len(CHECKS)} checks each exercised; {len(NORMATIVE_CLAUSES)} inverted contract sentences refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

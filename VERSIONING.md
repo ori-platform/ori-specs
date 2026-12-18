@@ -621,6 +621,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-health | v2 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | runtime-health | v3 | `draft` | `frozen` | shipment, runtime `25e0d9c`, 2026-10-01; audit complete |
 | runtime-health | v4 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit pending |
+| runtime-health | v5 | `draft` | `amendable` | — |
 | runtime-mobile | v1 | `draft` | `frozen` | shipment, runtime `aa970be`, 2026-07-10; audit complete |
 | runtime-mobile | v2 | `draft` | `frozen` | claiming-merge, runtime `1f7fe6c`, 2026-09-16; audit complete |
 | runtime-posture | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
