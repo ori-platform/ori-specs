@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""Check app-notice/vectors/app-notice-v1.json against the contracts.
+
+Independent of scripts/generate-app-notice-vectors-v1: it shares no code with
+it, reads its bounds, its vocabularies and the rules it pins from
+app-notice/v1.md and lan-app-api/v2.md, and replays every case:
+
+- each notice case's answer at check 5 of *Judging a notice*;
+- each store sequence, event by event, under *The store* and lan-app-api/v2
+  *App notices*: answers and the store after them;
+- each outcome case under *The runtime*.
+
+Under --mutations each check is turned off in turn and must make some case
+disagree, and each pinned sentence is inverted and must be refused. A pin
+guards its own sentence only.
+
+The corpus proves the forms and the store's rules representable and
+reproducible. It proves no envelope, MQTT delivery, durability, restart or
+implementation.
+
+    python3 scripts/check-app-notice-vectors-v1 [--mutations]
+"""
+
+from __future__ import annotations
+
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "app-notice" / "v1.md"
+LAN = ROOT / "lan-app-api" / "v2.md"
+CORPUS = ROOT / "app-notice" / "vectors" / "app-notice-v1.json"
+
+CHECKS = (
+    "version", "message_type", "alert_id", "notice_vocabulary", "class_form", "class_on_mandatory", "text_bytes",
+    "created_at", "held_first", "unavailable_first", "bound", "lowest_served", "full_refused", "seq_next",
+    "page_bound", "page_after", "highest_seq", "read_serves", "refused_is_failed", "late_observation",
+    "switch_off",
+)
+
+# (path, sentence, inversion): each sentence the model rests on, as written.
+PINS = (
+    (CONTRACT, "`v` is an integer other than `1`: `unsupported_version`.",
+     "`v` is an integer other than `1`: `malformed`."),
+    (CONTRACT, "`class` is not `null` while `notice` is `tier_d` or `protection_degraded`: `malformed`.",
+     "`class` is not `null` while `notice` is `optional`: `malformed`."),
+    (CONTRACT, ("A notice whose `alert_id` the store already holds for its device is answered `accepted` and "
+                "changes nothing:"),
+     "A notice whose `alert_id` the store already holds for its device is answered `refused` and changes nothing:"),
+    (CONTRACT, ("A notice that would be the 501st for its device evicts the served notice of that device with the "
+                "lowest `seq`, then commits."),
+     ("A notice that would be the 501st for its device evicts the notice of that device with the lowest `seq`, "
+      "then commits.")),
+    (CONTRACT, "When none of the 500 is served, the notice is refused `store_full`, and nothing changes.",
+     "When none of the 500 is served, the oldest is evicted."),
+    (CONTRACT, "A notice that is not served is never evicted,",
+     "A notice that is not served may be evicted,"),
+    (CONTRACT, "A mandatory notice is evicted under the same rule as any other.",
+     "A mandatory notice is never evicted."),
+    (CONTRACT, "an integer from `1`, greater than every `seq` the store has given a notice of that device.",
+     "an integer from `1`, the lowest `seq` free in the store."),
+    (CONTRACT, "The runtime does not republish a refused notice.",
+     "The runtime republishes a refused notice."),
+    (CONTRACT, "While the switch is off, the runtime makes no `app` attempt and records nothing on `app`:",
+     "While the switch is off, the runtime records each notice `failed` on `app`:"),
+    (LAN, "Answering with 200 serves every notice in `notices`,",
+     "Answering with 200 serves no notice,"),
+)
+
+
+class Failure(Exception):
+    pass
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def need(text: str, pattern: str, what: str) -> re.Match:
+    m = re.search(pattern, text)
+    if not m:
+        raise Failure(f"the contract no longer states {what}")
+    return m
+
+
+def model(contract: str, lan: str) -> dict:
+    c, l_ = flat(contract), flat(lan)
+    for path, sentence, _ in PINS:
+        if flat(sentence) not in (c if path == CONTRACT else l_):
+            raise Failure(f"{path.relative_to(ROOT)} no longer says: {sentence!r}")
+    m = {
+        "text_of_contract": contract,
+        "store": int(need(c, r"holds at most \*\*(\d+)\*\* notices for each configured device", "the store bound")[1]),
+        "text": int(need(c, r"a string of 1 to (\d+) UTF-8 bytes", "the text bound")[1]),
+        "page": int(need(l_, r"at most \*\*(\d+)\*\* of them", "the page bound")[1]),
+        "hours": int(need(c, r"the notice is (\d+) hours past its `created_at_ms`", "the republication bound")[1]),
+    }
+    reasons = need(c, r"\| `reason` \| `\"\"` when `accepted`; otherwise ([^|]+)\|", "the reasons")[1]
+    m["reasons"] = re.findall(r"`([a-z_]+)`", reasons)
+    notices = need(c, r"\| `notice` \| ([^|]+?), as alert-delivery/v1", "the notice vocabulary")[1]
+    m["notices"] = re.findall(r"`([a-z_]+)`", notices)
+    m["alert_id"] = re.compile(need(c, r"\| `alert_id` \| [^|]*?matches `(\^[^`]+\$)`", "the alert_id form")[1])
+    m["class"] = re.compile(need(c, r"a class name matching `(\^[^`]+\$)`", "the class form")[1])
+    if m["store"] != 500 or f"{m['store'] + 1}st" not in c:
+        raise Failure("the store bound and the arrival that overflows it disagree")
+    if sorted(m["reasons"]) != sorted(["unsupported_version", "malformed", "store_full", "store_unavailable"]):
+        raise Failure(f"the acknowledgement's reasons are {m['reasons']}")
+    return m
+
+
+def judge_notice(n: dict, m: dict, off: set) -> str:
+    v = n.get("v")
+    integer = isinstance(v, int) and not isinstance(v, bool)
+    if integer and v != 1 and "version" not in off:
+        return "unsupported_version"
+    if (not integer or v != 1) and "version" not in off:
+        return "malformed"
+    if n.get("message_type") != "app_notice" and "message_type" not in off:
+        return "malformed"
+    if not isinstance(n.get("device_id"), str):
+        return "malformed"
+    aid = n.get("alert_id")
+    if "alert_id" not in off and not (isinstance(aid, str) and m["alert_id"].fullmatch(aid)):
+        return "malformed"
+    if "notice_vocabulary" not in off and n.get("notice") not in m["notices"]:
+        return "malformed"
+    if "class" not in n:
+        return "malformed"
+    cls = n["class"]
+    if cls is not None:
+        if "class_form" not in off and not (isinstance(cls, str) and m["class"].fullmatch(cls)):
+            return "malformed"
+        if "class_on_mandatory" not in off and n.get("notice") != "optional":
+            return "malformed"
+    text = n.get("text")
+    if not isinstance(text, str):
+        return "malformed"
+    size = len(text.encode("utf-8"))
+    if "text_bytes" not in off and not 1 <= size <= m["text"]:
+        return "malformed"
+    at = n.get("created_at_ms")
+    if "created_at" not in off and not (isinstance(at, int) and not isinstance(at, bool) and 1 <= at <= 2**53 - 1):
+        return "malformed"
+    return "passes"
+
+
+class Store:
+    """The gateway's store of one device, as app-notice/v1 *The store* and lan-app-api/v2 *App notices* state it."""
+
+    def __init__(self, runs: list, m: dict, off: set):
+        self.m, self.off = m, off
+        self.rows: dict[int, list] = {}
+        for r in runs:
+            for s in range(r["first_seq"], r["last_seq"] + 1):
+                self.rows[s] = [r.get("alert_id", f"notice-{s:016d}"), r["notice"], r["served"]]
+        self.given = max(self.rows, default=0)
+
+    def offer(self, notice: dict, available: bool) -> dict:
+        ids = {row[0] for row in self.rows.values()}
+        if not available and "unavailable_first" not in self.off:
+            return {"outcome": "refused", "reason": "store_unavailable"}
+        if notice["alert_id"] in ids and "held_first" not in self.off:
+            return {"outcome": "accepted", "reason": ""}
+        if len(self.rows) >= self.m["store"] and "bound" not in self.off:
+            served = sorted(s for s, row in self.rows.items() if row[2])
+            if "lowest_served" in self.off:
+                served = sorted(self.rows)
+            if not served:
+                if "full_refused" not in self.off:
+                    return {"outcome": "refused", "reason": "store_full"}
+                served = sorted(self.rows)
+            del self.rows[served[0]]
+        if "seq_next" in self.off:
+            seq = next(s for s in range(1, self.given + 2) if s not in self.rows)
+        else:
+            seq = self.given + 1
+        self.given = max(self.given, seq)
+        self.rows[seq] = [notice["alert_id"], notice["notice"], False]
+        return {"outcome": "accepted", "reason": "", "seq": seq}
+
+    def page(self, after: int) -> dict:
+        chosen = sorted(s for s in self.rows if s > after or "page_after" in self.off)
+        if "page_bound" not in self.off:
+            chosen = chosen[: self.m["page"]]
+        if "read_serves" not in self.off:
+            for s in chosen:
+                self.rows[s][2] = True
+        top = max(self.rows, default=0) if "highest_seq" not in self.off else (chosen[-1] if chosen else 0)
+        return {"seqs": chosen, "highest_seq": top}
+
+    def runs(self) -> list:
+        out: list[dict] = []
+        for s in sorted(self.rows):
+            aid, kind, served = self.rows[s]
+            own = aid != f"notice-{s:016d}"
+            prev = out[-1] if out else None
+            if (prev is not None and not own and "alert_id" not in prev and prev["last_seq"] == s - 1
+                    and prev["notice"] == kind and prev["served"] == served):
+                prev["last_seq"] = s
+            else:
+                out.append({"first_seq": s, "last_seq": s, "notice": kind, "served": served,
+                            **({"alert_id": aid} if own else {})})
+        return out
+
+
+def record(case: dict, off: set) -> list:
+    if case["switch"] == "off":
+        return ["failed"] if "switch_off" in off else []
+    out: list[str] = []
+    for seen in case["observed"]:
+        if seen == "no_acknowledgement":
+            out.append("unconfirmed")
+        elif seen in ("accepted", "refused"):
+            if out and "late_observation" in off:
+                break
+            out.append("accepted" if seen == "accepted" else ("unconfirmed" if "refused_is_failed" in off
+                                                                   else "failed"))
+    return out
+
+
+def same_runs(a: list, b: list) -> bool:
+    key = lambda r: (r["first_seq"], r["last_seq"], r["notice"], r["served"], r.get("alert_id"))
+    return [key(r) for r in a] == [key(r) for r in b]
+
+
+def judge(doc: dict, m: dict, off: set) -> list[str]:
+    bad = []
+    for case in doc["notice_cases"]:
+        if judge_notice(case["notice"], m, off) != case["answer"]:
+            bad.append(case["name"])
+    for case in doc["store_sequences"]:
+        store = Store(case["store_before"], m, off)
+        got = []
+        for event in case["events"]:
+            if "arrive" in event:
+                got.append(store.offer(event["arrive"], event.get("store_available", True)))
+            else:
+                got.append(store.page(event["read"]["after"]))
+        if got != case["answers"] or not same_runs(store.runs(), case["store_after"]):
+            bad.append(case["name"])
+    for case in doc["outcome_cases"]:
+        if record(case, off) != case["recorded"]:
+            bad.append(case["name"])
+    return bad
+
+
+GATEWAY_API = ROOT / "gateway-api" / "v2.md"
+
+
+def section(text: str, title: str) -> str:
+    start = text.index(f"\n## {title}\n")
+    end = text.find("\n## ", start + 1)
+    return text[start:end if end != -1 else len(text)]
+
+
+def keys(value) -> set:
+    if isinstance(value, dict):
+        return set(value) | {k for v in value.values() for k in keys(v)}
+    if isinstance(value, list):
+        return {k for v in value for k in keys(v)}
+    return set()
+
+
+def named(body: str) -> set:
+    found: set = set()
+    for block in re.findall(r"```json\n(.*?)```", body, re.DOTALL):
+        found |= keys(json.loads(block))
+    table = False
+    for line in body.splitlines():
+        if line.startswith("| Field |"):
+            table = True
+        elif table and line.startswith("|"):
+            cell = re.match(r"\| `([^`]+)` \|", line)
+            if cell:
+                found.add(cell[1])
+        else:
+            table = False
+    return found
+
+
+def derived_members(contract: str) -> dict:
+    api = GATEWAY_API.read_text(encoding="utf-8")
+    envelope = api.index("### Envelope Members")
+    block = re.search(r"```json\n(.*?)```", api[envelope:], re.DOTALL)
+    env = keys(json.loads(block[1]))
+    return {"ori/{device_id}/runtime/app-notice": sorted(named(section(contract, "The notice")) | env),
+            "ori/{device_id}/runtime/app-notice/ack": sorted(named(section(contract, "The acknowledgement")) | env)}
+
+
+def largest_bytes(m: dict) -> dict:
+    digits = str(2**53 - 1)
+    auth = '"auth":{"scheme":"hmac-sha256","signature":"hmac-sha256:' + "f" * 64 + '","signed_at_ms":' + digits + "}"
+    text = "\\u001f" * m["text"]
+    z64, z32, z128 = "z" * 64, "z" * 32, "z" * 128
+    notice = f'{{"alert_id":"{z64}",{auth},"class":"{z32}","created_at_ms":{digits},"device_id":"{z128}","message_type":"app_notice","notice":"optional","text":"{text}","v":1}}'
+    longest = max(m["reasons"], key=len)
+    ack = f'{{"acknowledged_at_ms":{digits},"alert_id":"{z64}",{auth},"device_id":"{z128}","message_type":"app_notice_ack","outcome":"refused","reason":"{longest}","v":1}}'
+    return {"notice": len(notice), "acknowledgement": len(ack)}
+
+
+def coverage(doc: dict, m: dict) -> None:
+    answers = {c["answer"] for c in doc["notice_cases"]}
+    if answers != {"passes", "malformed", "unsupported_version"}:
+        raise Failure(f"the notice cases answer {sorted(answers)}")
+    reasons = {a.get("reason") for s in doc["store_sequences"] for a in s["answers"]} - {None, ""}
+    if reasons != {"store_full", "store_unavailable"}:
+        raise Failure(f"the store sequences refuse for {sorted(reasons)}")
+    if doc.get("bounds") != {"store": m["store"], "page": m["page"], "text_bytes": m["text"]}:
+        raise Failure("the corpus's bounds are not the contracts'")
+    if doc.get("defined_members") != derived_members(m["text_of_contract"]):
+        raise Failure("the corpus's defined members are not the ones the contract's sections name")
+    sizes = largest_bytes(m)
+    if doc.get("largest_bytes") != sizes:
+        raise Failure(f"the corpus's largest payloads are not {sizes}")
+    stated = flat(m["text_of_contract"])
+    if f"is {sizes['notice']} bytes" not in stated or f"is {sizes['acknowledgement']} bytes" not in stated:
+        raise Failure(f"the contract does not state the largest payloads, {sizes}")
+    if max(sizes.values()) > 4096:
+        raise Failure("a largest payload exceeds its topic's maximum")
+    names = [c["name"] for k in ("notice_cases", "store_sequences", "outcome_cases") for c in doc[k]]
+    if len(names) != len(set(names)):
+        raise Failure("a case name repeats")
+
+
+def main() -> int:
+    contract, lan = CONTRACT.read_text(encoding="utf-8"), LAN.read_text(encoding="utf-8")
+    try:
+        m = model(contract, lan)
+        doc = json.loads(CORPUS.read_text(encoding="utf-8"))
+        if doc.get("contract") != "app-notice/v1":
+            raise Failure("the corpus does not name app-notice/v1")
+        coverage(doc, m)
+        bad = judge(doc, m, set())
+        if bad:
+            raise Failure(f"cases disagree with the contracts: {', '.join(bad)}")
+    except Failure as failure:
+        print(f"check-app-notice-vectors-v1: {failure}", file=sys.stderr)
+        return 1
+    total = sum(len(doc[k]) for k in ("notice_cases", "store_sequences", "outcome_cases"))
+    print(f"check-app-notice-vectors-v1: {total} cases agree with the contracts")
+    if "--mutations" not in sys.argv[1:]:
+        return 0
+    survived = [c for c in CHECKS if not judge(doc, m, {c})]
+    for path, sentence, inverted in PINS:
+        text = contract if path == CONTRACT else lan
+        changed = flat(text).replace(flat(sentence), inverted)
+        try:
+            model(changed if path == CONTRACT else contract, changed if path == LAN else lan)
+            survived.append(f"pin {sentence[:40]!r}")
+        except Failure:
+            pass
+    if survived:
+        print(f"mutants survived: {', '.join(survived)}", file=sys.stderr)
+        return 1
+    print(f"{len(CHECKS)} checks each decide a case; {len(PINS)} inverted sentences refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
