@@ -547,6 +547,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | alert-delivery | v2 | `draft` | `amendable` | — |
 | alert-delivery | v3 | `draft` | `amendable` | — |
 | alert-delivery-transport | v1 | `draft` | `amendable` | — |
+| app-notice | v1 | `draft` | `amendable` | — |
 | capability-grant | v1 | `draft` | `amendable` | — |
 | capability-grant | v2 | `draft` | `amendable` | — |
 | capability-grant-issuance | v1 | `draft` | `amendable` | — |
