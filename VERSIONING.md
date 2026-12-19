@@ -558,7 +558,6 @@ Validated against `status/`; the records carry adoption and proof in full.
 | commissioned-safety-binding | v3 | `draft` | `amendable` | — |
 | data-at-rest | v1 | `draft` | `amendable` | — |
 | device-configuration | v1 | `draft` | `amendable` | — |
-| device-key-registration | v1 | `draft` | `amendable` | — |
 | device-policy | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | device-policy | v2 | `draft` | `frozen` | shipment, runtime `ee242ed`, 2026-07-24; audit complete |
 | device-policy | v3 | `draft` | `amendable` | — |
