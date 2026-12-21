@@ -21,6 +21,8 @@ import json
 import pathlib
 import re
 import sys
+import unicodedata
+import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 VECTORS = ROOT / "runtime-config-signing" / "vectors" / "install-negotiation-v2.json"
@@ -41,14 +43,33 @@ NORMATIVE_CLAUSES = (
      ("`Accept` lists the v2 type when one of its media ranges has that type and subtype, compared "
       "case-insensitively, whatever its parameters. A wildcard range lists it.")),
     (("The backend serves a v2 document only when `Accept` lists the v2 type, and the legacy "
-      "document otherwise, except as the next rule states."),
+      "document otherwise, except as the next two rules state."),
      ("The backend serves a v2 document whenever it holds one, and the legacy document "
-      "otherwise, except as the next rule states.")),
+      "otherwise, except as the next two rules state.")),
+    (("the backend MAY answer a request whose `Accept` does not list the v2 type with the `409` and body of "
+      "the previous rule,"),
+     ("the backend MUST answer every request with the `409` and body of the previous rule,")),
+    ("A device of the previous rule may be refused instead.",
+     "No device of the previous rule is refused."),
     (("Once the backend has served a device a v2 document, it serves that device v2 whenever "
       "`Accept` lists the v2 type, and otherwise answers `409`"),
      ("Once the backend has served a device a v2 document, it serves that device v2 whenever "
       "`Accept` lists the v2 type, and otherwise serves the legacy document")),
     ("`reason`, `\"runtime_config_v2_required\"`", "`reason`, `\"conflict\"`"),
+    ("with no character of the Unicode general categories `Cc`, `Cf`, `Zl`, `Zp` or `Cs`.",
+     "with no control character."),
+    (("The installer's origin is the scheme, host and effective port of the download URL it is configured "
+      "with; the effective port is the URL's port, or the scheme's default when it names none."),
+     ("The installer's origin is the host of the download URL it is configured with.")),
+    (("Before it follows a redirect, the installer resolves `Location` against the URL that answered, under RFC "
+      "3986 §5, and compares the result's origin with its own, scheme and host compared case-insensitively."),
+     ("Before it follows a redirect, the installer compares the `Location` host with its own, "
+      "case-sensitively.")),
+    (("When any of the three differs, or `Location` is absent, empty, holds a backslash, a space or a control "
+      "character, or cannot be resolved, it refuses the response, writes no file, and sends no request to that "
+      "origin, so its bearer token never leaves its origin. It compares at every redirect, not only the first."),
+     ("When the host differs, it follows the redirect without its bearer token. It compares at the first "
+      "redirect only.")),
     ("The installer writes no file, as for every response that is not `2xx`.",
      "The installer keeps the file it holds, as for every response that is not `2xx`."),
     ("It prints `message` only from a body of exactly that form, and otherwise reports the status alone.",
@@ -68,11 +89,12 @@ NORMATIVE_CLAUSES = (
       "download whose digest does not match.")),
 )
 
-BACKEND_OUTCOMES = ["legacy", "either", "v2", "conflict"]
-INSTALLER_OUTCOMES = ["v2", "legacy", "refused", "conflict_message", "conflict_status_only"]
-CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-# Line boundaries a control-character check misses: one line holds none of them.
-LINE_BREAKS = re.compile("[\u2028\u2029\x85\x0b\x0c\r\n]")
+BACKEND_OUTCOMES = ["legacy", "either", "v2", "conflict", "legacy_or_conflict"]
+INSTALLER_OUTCOMES = ["v2", "legacy", "refused", "redirect_refused", "conflict_message", "conflict_status_only"]
+# The general categories a 409 `message` never holds: controls (every line break among them but two), format
+# characters such as bidirectional overrides, the line and paragraph separators, and lone surrogates.
+BANNED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp", "Cs"})
+DEFAULT_PORTS = {"https": 443, "http": 80}
 TOKEN = re.compile(r"\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 QVALUE = re.compile(r"\A(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\Z")
 # RFC 9110 section 12.4.2: the v2 type alone, or with exactly one OWS ";" OWS "q=" weight; no quoted form,
@@ -208,6 +230,8 @@ def backend(case: dict) -> str:
     asked = lists_v2(case["accept"])
     if case["served_v2_before"]:
         return "v2" if asked else "conflict"
+    if case.get("requires_v2", False) and not asked:
+        return "legacy_or_conflict"
     return "either" if asked else "legacy"
 
 
@@ -218,12 +242,41 @@ def conflict_body(body: object) -> bool:
         and set(body) == {"reason", "message"}
         and body["reason"] == "runtime_config_v2_required"
         and isinstance(body["message"], str)
-        and not CONTROL.search(body["message"])
-        and not LINE_BREAKS.search(body["message"])
+        and not any(unicodedata.category(char) in BANNED_CATEGORIES for char in body["message"])
     )
 
 
-def installer(case: dict, listed: set[str]) -> str:
+def origin(url: str) -> tuple[str, str, int] | None:
+    """Scheme, host and effective port, scheme and host lowered; None when the URL has no such origin."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme, host = parts.scheme.lower(), (parts.hostname or "")
+    if scheme not in DEFAULT_PORTS or not host:
+        return None
+    return scheme, host.lower(), DEFAULT_PORTS[scheme] if port is None else port
+
+
+def redirects_stay(case: dict, configured: str) -> bool:
+    """Every hop's `Location`, resolved against the URL that answered, keeps the configured origin."""
+    own, current = origin(configured), configured
+    for location in case.get("redirects", []):
+        # Absent or empty, or holding a character resolvers disagree on: a backslash, a space or a control.
+        if (not isinstance(location, str) or not location
+                or any(char == "\\" or char == " " or unicodedata.category(char) == "Cc" for char in location)):
+            return False
+        target = urllib.parse.urljoin(current, location)
+        if origin(target) != own:
+            return False
+        current = target
+    return True
+
+
+def installer(case: dict, listed: set[str], configured: str) -> str:
+    if not redirects_stay(case, configured):
+        return "redirect_refused"
     if case["status"] == 409:
         return "conflict_message" if conflict_body(case.get("body")) else "conflict_status_only"
     if not 200 <= case["status"] <= 299:
@@ -249,6 +302,9 @@ def main() -> int:
             fail("install-negotiation-v2.json: contract header does not match")
         if data.get("v2_type") != V2_TYPE:
             fail("install-negotiation-v2.json: v2_type is not the contract's")
+        configured = data.get("configured_url")
+        if not isinstance(configured, str) or origin(configured) is None:
+            fail("install-negotiation-v2.json: configured_url names no https or http origin")
         listed = {media(item)[0] for item in media_ranges(data["installer_accept"])}
         if V2_TYPE not in listed:
             fail("installer_accept does not list the v2 type, so the installer rule does not apply")
@@ -257,13 +313,17 @@ def main() -> int:
         seen_installer: set[str] = set()
         for group, decide, outcomes, seen in (
             ("backend_cases", backend, BACKEND_OUTCOMES, seen_backend),
-            ("installer_cases", lambda case: installer(case, listed), INSTALLER_OUTCOMES, seen_installer),
+            ("installer_cases", lambda case: installer(case, listed, configured), INSTALLER_OUTCOMES, seen_installer),
         ):
             for case in data[group]:
                 name = case["name"]
                 if name in names:
                     fail(f"duplicate case name {name}")
                 names.add(name)
+                if "redirects" in case and (group != "installer_cases" or not isinstance(case["redirects"], list)):
+                    fail(f"{name}: redirects is a list of an installer case")
+                if "requires_v2" in case and (group != "backend_cases" or not isinstance(case["requires_v2"], bool)):
+                    fail(f"{name}: requires_v2 is a boolean of a backend case")
                 if case["expect"] not in outcomes:
                     fail(f"{name}: unknown outcome {case['expect']!r}")
                 outcome = decide(case)
