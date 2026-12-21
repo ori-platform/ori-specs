@@ -200,16 +200,18 @@ belongs at the runtime's provider seam
 
 Resolved in the contracts:
 [tier-c-approvers/v2.md](../tier-c-approvers/v2.md#sms-received-on-the-webhook)
-and [tier-c-approval/v2.md](../tier-c-approval/v2.md#admission) refuse SMS
-approval evidence received on the runtime's SMS webhook, where no provider
-signature is verified, directly or behind the
-[webhook bridge](../webhook-bridge/v1.md). A Tier C reply there is refused,
-even with a valid bridge signature; an `ORI-ENROL-V1` text there authorizes
-nothing, so an existing approver authorizes an enrolment with a LAN
-credential; a candidate's possession reply is kept. An SMS the runtime
-receives through its own modem, with no forwarding hop, stays approval
-evidence, and carrier delivery proves neither the human sender nor resistance
-to SIM takeover. An installation whose approvers hold only phone credentials
-and whose only SMS ingress is the webhook loses the SMS route for enrolment
-authorization, and gains no bootstrap or recovery bypass. Enforcement lives in
-`ori-runtime`, which records no adoption of either version.
+and [tier-c-approval/v2.md](../tier-c-approval/v2.md#admission). The runtime's
+SMS webhook, directly or behind the [webhook bridge](../webhook-bridge/v1.md),
+is an authenticated `sms` ingress only while it signs every request with a
+mandatory nonce; a token-only or nonce-optional webhook carries no approval
+evidence. Because no provider signature is verified, a reply on a signed
+webhook proves only the holder of the shared secret. So a phone reply names a
+code only its ask carries: a Tier C reply names its proposal's reply code,
+never the `proposal_id` the LAN sees, and an existing approver authorizes an
+enrolment only by answering an enrolment ask sent to the credential the
+request names; `ORI-ENROL-V1` authorizes nothing on any route. The modem and
+the WhatsApp provider poll are authenticated ingresses under the same rules.
+Carrier and provider delivery prove neither the human sender nor resistance to
+SIM takeover, as
+[Route limits](../tier-c-approvers/v2.md#route-limits) states. Enforcement
+lives in `ori-runtime`, which records no adoption of either version.
