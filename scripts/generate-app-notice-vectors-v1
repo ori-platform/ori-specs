@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Generate app-notice/vectors/app-notice-v1.json.
 
-The corpus holds the notice's form (app-notice/v1 *Judging a notice*, check 5),
-the gateway's store and the LAN read that serves it (app-notice/v1 *The store*
-and lan-app-api/v2 *App notices*), and the outcome the runtime records on
-`app` for what it observes (app-notice/v1 *The runtime*).
+The corpus holds the notice's form and its record's (app-notice/v1 *Judging a
+notice*, check 5, and *The notice's record*), the gateway's store and the LAN read
+that serves it (app-notice/v1 *The store* and lan-app-api/v2 *App notices*),
+and the outcome the runtime records on
+`app` for what it observes (app-notice/v1 *The runtime*). Records are signed
+with a test key; the gateway does not judge a signature, and neither does this
+corpus.
 
     python3 scripts/generate-app-notice-vectors-v1          # write the corpus
     python3 scripts/generate-app-notice-vectors-v1 --check  # compare with it
@@ -12,10 +15,15 @@ and lan-app-api/v2 *App notices*), and the outcome the runtime records on
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import json
 import pathlib
 import sys
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT = ROOT / "app-notice" / "vectors" / "app-notice-v1.json"
@@ -25,23 +33,157 @@ PAGE_BOUND = 50
 TEXT_BOUND = 512
 TOP = 2**53 - 1
 
-BASE = {
-    "alert_id": "q3Jx0bS6lVb8nT2aXw9e1g",
+DEVICE = "site-a-edge-01"
+ALERT_ID = "q3Jx0bS6lVb8nT2aXw9e1g"
+BODY = {
+    "alert_id": ALERT_ID,
     "class": "grid_power_restored",
     "created_at_ms": 1787000000000,
-    "device_id": "site-a-edge-01",
-    "message_type": "app_notice",
     "notice": "optional",
     "text": "Grid power is back. The generator has stopped.",
-    "v": 1,
 }
+SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+SEED = hashlib.sha256(b"ori.app_notice.vectors.v1\x00report key").digest()
+KEY = Ed25519PrivateKey.from_private_bytes(SEED)
+PUBLIC = KEY.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+KEY_IDENTITY = "sha256:" + hashlib.sha256(SPKI_PREFIX + PUBLIC).hexdigest()
+EPOCH = hashlib.sha256(b"ori.app_notice.vectors.v1 store epoch").hexdigest()[:32]
+RECORD_MEMBERS = {"v", "kind", "device_id", "store_epoch", "record_id", "key_identity", "body", "signatures"}
+
+
+class Tok:
+    """A JSON number kept as its token."""
+
+    __slots__ = ("t",)
+
+    def __init__(self, t: str) -> None:
+        self.t = t
+
+
+def ctext(v: object) -> str:
+    """gateway-mqtt-canonical-json/v1, number tokens kept as written."""
+    if v is None or v is True or v is False:
+        return {None: "null", True: "true", False: "false"}[v]
+    if isinstance(v, Tok):
+        return v.t
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return repr(v)
+    if isinstance(v, str):
+        esc = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+        return '"' + "".join(esc.get(c, f"\\u{ord(c):04x}" if ord(c) < 0x20 else c) for c in v) + '"'
+    if isinstance(v, list):
+        return "[" + ",".join(ctext(x) for x in v) + "]"
+    keys = sorted(v, key=lambda k: [ord(c) for c in k])
+    return "{" + ",".join(ctext(k) + ":" + ctext(v[k]) for k in keys) + "}"
+
+
+def canonical(v: object) -> bytes:
+    return ctext(v).encode("utf-8")
+
+
+def sealed(body: dict, *, kind: str = "app_notice", device: object = DEVICE, record_id: int = 1, **over) -> dict:
+    """A record of gateway-cloud-hop/v2 *The record*, signed under *Signature* with the test report key."""
+    rec = {"v": 1, "kind": kind, "device_id": device, "store_epoch": EPOCH, "record_id": record_id,
+           "key_identity": KEY_IDENTITY, "body": body, **over}
+    message = f"ori.record_relay.{kind}.v1".encode("ascii") + b"\x00" + canonical(rec)
+    sig = KEY.sign(b"ori.signature_suite.v1\x00ed25519\x00" + message)
+    return {**rec, "signatures": ["ed25519:" + base64.b64encode(sig).decode("ascii")]}
+
+
+def payload(record_bytes: bytes, *, alert_id: object = ALERT_ID, **over) -> dict:
+    n = {"alert_id": alert_id, "device_id": DEVICE, "message_type": "app_notice",
+         "record_b64": base64.b64encode(record_bytes).decode("ascii"), "v": 1}
+    n.update(over)
+    return n
+
+
+def _pairs(pairs: list) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError("a member named twice")
+        out[k] = v
+    return out
+
+
+def record_fault(n: dict) -> bool:
+    """True when check 5's record rules refuse the notice's record."""
+    text = n.get("record_b64")
+    if type(text) is not str:
+        return True
+    try:
+        raw = base64.b64decode(text, validate=True)
+    except ValueError:
+        return True
+    if base64.b64encode(raw).decode("ascii") != text:
+        return True
+    try:
+        rec = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs, parse_int=Tok, parse_float=Tok)
+    except ValueError:
+        return True
+    if type(rec) is not dict or canonical(rec) != raw:
+        return True
+    if set(rec) != RECORD_MEMBERS:
+        return True
+    tok = lambda v, lo: isinstance(v, Tok) and v.t.isdigit() and (v.t == "0" or v.t[0] != "0") and lo <= int(v.t) <= TOP
+    if not (isinstance(rec["v"], Tok) and rec["v"].t == "1") or rec["kind"] != "app_notice":
+        return True
+    d = rec["device_id"]
+    if type(d) is not str or not (1 <= len(d) <= 128) or any(not (c.isascii() and (c.isalnum() or c in "._-"))
+                                                             for c in d):
+        return True
+    e = rec["store_epoch"]
+    if type(e) is not str or len(e) != 32 or any(c not in "0123456789abcdef" for c in e):
+        return True
+    k = rec["key_identity"]
+    if (type(k) is not str or not k.startswith("sha256:") or len(k) != 71
+            or any(c not in "0123456789abcdef" for c in k[7:])):
+        return True
+    if not tok(rec["record_id"], 1) or type(rec["signatures"]) is not list or type(rec["body"]) is not dict:
+        return True
+    b = rec["body"]
+    if set(b) != {"alert_id", "notice", "class", "text", "created_at_ms"}:
+        return True
+    if not alert_id_ok(b["alert_id"]) or b["notice"] not in ("optional", "tier_d", "protection_degraded"):
+        return True
+    cl = b["class"]
+    if cl is not None:
+        if type(cl) is not str or not (1 <= len(cl) <= 32) or not ("a" <= cl[0] <= "z") or any(
+                not (c.isascii() and (c.islower() or c.isdigit() or c == "_")) for c in cl):
+            return True
+        if b["notice"] != "optional":
+            return True
+    t = b["text"]
+    if type(t) is not str or not (1 <= len(t.encode("utf-8")) <= TEXT_BOUND):
+        return True
+    if not tok(b["created_at_ms"], 1):
+        return True
+    return d != n["device_id"] or b["alert_id"] != n["alert_id"]
+
+
+def padding_bits_set() -> str:
+    """The Base64 of a valid record with nonzero padding bits: a spelling the decoder takes and no encoder writes."""
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    for n in range(1, 4):
+        text = base64.b64encode(canonical(sealed({**BODY, "text": BODY["text"] + "!" * n}))).decode("ascii")
+        if text.endswith("=") and not text.endswith("=="):
+            last = text[-2]
+            bent = text[:-2] + alphabet[alphabet.index(last) | 1] + "="
+            if bent != text:
+                assert base64.b64decode(bent, validate=True) == base64.b64decode(text)
+                return bent
+    raise AssertionError("no record length leaves one padding character")
+
+
+def alert_id_ok(a: object) -> bool:
+    return type(a) is str and 16 <= len(a) <= 64 and all(c.isascii() and (c.isalnum() or c in "_-") for c in a)
 
 
 def form_answer(n: dict) -> str:
     """The answer of check 5: "passes", "unanswered", "unsupported_version" or "malformed"."""
-    a = n.get("alert_id")
-    if type(a) is not str or not (16 <= len(a) <= 64) or any(
-            not (c.isascii() and (c.isalnum() or c in "_-")) for c in a):
+    if not alert_id_ok(n.get("alert_id")):
         return "unanswered"
     v = n.get("v")
     if type(v) is int and v != 1:
@@ -50,77 +192,122 @@ def form_answer(n: dict) -> str:
         return "malformed"
     if n.get("message_type") != "app_notice" or type(n.get("device_id")) is not str:
         return "malformed"
-    if n.get("notice") not in ("optional", "tier_d", "protection_degraded"):
-        return "malformed"
-    if "class" not in n:
-        return "malformed"
-    k = n["class"]
-    if k is not None:
-        if type(k) is not str or not (1 <= len(k) <= 32) or not ("a" <= k[0] <= "z") or any(
-                not (c.isascii() and (c.islower() or c.isdigit() or c == "_")) for c in k):
-            return "malformed"
-        if n["notice"] != "optional":
-            return "malformed"
-    t = n.get("text")
-    if type(t) is not str or not (1 <= len(t.encode("utf-8")) <= TEXT_BOUND):
-        return "malformed"
-    c = n.get("created_at_ms")
-    if type(c) is not int or not (1 <= c <= TOP):
-        return "malformed"
-    return "passes"
+    return "malformed" if record_fault(n) else "passes"
 
 
 def notice_cases() -> list:
     out = []
 
-    def case(name, why, change=None, drop=None):
-        n = copy.deepcopy(BASE)
+    def case(name, why, n):
+        c = {"name": name, "why": why, "notice": n}
+        try:
+            c["record"] = base64.b64decode(n["record_b64"], validate=True).decode("utf-8")
+        except (KeyError, TypeError, ValueError):
+            pass
+        c["answer"] = form_answer(n)
+        out.append(c)
+
+    def body(name, why, change=None, drop=None, **rec_over):
+        b = copy.deepcopy(BODY)
+        if change:
+            b.update(change)
+        if drop:
+            del b[drop]
+        case(name, why, payload(canonical(sealed(b, **rec_over))))
+
+    def top(name, why, change=None, drop=None):
+        n = payload(canonical(sealed(BODY)))
         if change:
             n.update(change)
         if drop:
             del n[drop]
-        out.append({"name": name, "why": why, "notice": n, "answer": form_answer(n)})
+        case(name, why, n)
 
-    case("example", "The section's example.")
-    case("mandatory_tier_d", "A tier_d notice, whose class is null.", {"notice": "tier_d", "class": None})
-    case("mandatory_protection_degraded", "A protection_degraded notice.",
+    top("example", "The section's example, its record in full.")
+    body("mandatory_tier_d", "A tier_d notice, whose class is null.", {"notice": "tier_d", "class": None})
+    body("mandatory_protection_degraded", "A protection_degraded notice.",
          {"notice": "protection_degraded", "class": None})
-    case("optional_no_class", "An optional notice no class binds.", {"class": None})
-    case("text_at_bound", "A text of exactly 512 UTF-8 bytes, 128 four-byte characters.",
+    body("optional_no_class", "An optional notice no class binds.", {"class": None})
+    body("text_at_bound", "A text of exactly 512 UTF-8 bytes, 128 four-byte characters.",
          {"text": "\U0001F50C" * 128})
-    case("text_ascii_at_bound", "A text of exactly 512 ASCII bytes.", {"text": "a" * 512})
-    case("unknown_member_tolerated", "A member no section defines, which the member rule tolerates.",
-         {"note": "extra"})
-    case("created_at_top", "created_at_ms at 2^53 - 1.", {"created_at_ms": TOP})
-    case("alert_id_shortest", "A 16-character alert_id.", {"alert_id": "A" * 16})
-    case("v_two", "v 2: a version this gateway does not take.", {"v": 2})
-    case("v_zero", "v 0 is an integer other than 1.", {"v": 0})
-    case("v_string", "v as a string.", {"v": "1"})
-    case("v_float", "v as 1.0, not an integer token.", {"v": 1.0})
-    case("v_true", "v as true.", {"v": True})
-    case("v_missing", "No v.", drop="v")
-    case("message_type_other", "Another message type.", {"message_type": "app_notice_ack"})
-    case("alert_id_short", "A 15-character alert_id.", {"alert_id": "A" * 15})
-    case("alert_id_long", "A 65-character alert_id.", {"alert_id": "A" * 65})
-    case("alert_id_bad_char", "An alert_id with a dot.", {"alert_id": "q3Jx0bS6lVb8nT2a.w9e1g"})
-    case("alert_id_missing", "No alert_id: nothing to name in an answer.", drop="alert_id")
-    case("alert_id_not_string", "An alert_id that is a list.", {"alert_id": ["q3Jx0bS6lVb8nT2aXw9e1g"]})
-    case("alert_id_before_version", "A bad alert_id and v 2: the alert_id decides first.",
-         {"alert_id": "A" * 15, "v": 2})
-    case("notice_unknown", "A notice outside the vocabulary, with a null class.", {"notice": "mandatory", "class": None})
-    case("class_on_tier_d", "A class on a tier_d notice.", {"notice": "tier_d"})
-    case("class_on_protection_degraded", "A class on a protection_degraded notice.",
+    body("text_ascii_at_bound", "A text of exactly 512 ASCII bytes.", {"text": "a" * 512})
+    body("text_controls_at_bound", "A text of 512 C0 controls, each escaped \\u00XX in the record.",
+         {"text": "\x01" * 512})
+    top("unknown_member_tolerated", "A payload member no section defines, which the member rule tolerates.",
+        {"note": "extra"})
+    body("created_at_top", "created_at_ms at 2^53 - 1.", {"created_at_ms": TOP})
+    case("alert_id_shortest", "A 16-character alert_id, in the payload and the record.",
+         payload(canonical(sealed({**BODY, "alert_id": "A" * 16})), alert_id="A" * 16))
+    sig_bad = sealed(BODY)
+    sig_bad["signatures"] = ["ed25519:" + base64.b64encode(bytes(64)).decode("ascii")]
+    case("signature_not_judged", "A record whose signature does not verify: the gateway judges no signature, and "
+         "the cloud service refuses it signature_invalid.", payload(canonical(sig_bad)))
+    case("signatures_not_array", "A record whose signatures is a string: gateway-cloud-hop/v2 check 1.",
+         payload(canonical({**sig_bad, "signatures": "ed25519:x"})))
+    top("v_two", "v 2: a version this gateway does not take.", {"v": 2})
+    top("v_zero", "v 0 is an integer other than 1.", {"v": 0})
+    top("v_string", "v as a string.", {"v": "1"})
+    top("v_float", "v as 1.0, not an integer token.", {"v": 1.0})
+    top("v_true", "v as true.", {"v": True})
+    top("v_missing", "No v.", drop="v")
+    top("message_type_other", "Another message type.", {"message_type": "app_notice_ack"})
+    top("alert_id_short", "A 15-character alert_id.", {"alert_id": "A" * 15})
+    top("alert_id_long", "A 65-character alert_id.", {"alert_id": "A" * 65})
+    top("alert_id_bad_char", "An alert_id with a dot.", {"alert_id": "q3Jx0bS6lVb8nT2a.w9e1g"})
+    top("alert_id_missing", "No alert_id: nothing to name in an answer.", drop="alert_id")
+    top("alert_id_not_string", "An alert_id that is a list.", {"alert_id": [ALERT_ID]})
+    top("alert_id_before_version", "A bad alert_id and v 2: the alert_id decides first.",
+        {"alert_id": "A" * 15, "v": 2})
+    top("device_id_not_string", "A device_id that is not a string.", {"device_id": 7})
+    top("record_missing", "No record_b64.", drop="record_b64")
+    top("record_not_string", "record_b64 a number.", {"record_b64": 7})
+    rb = payload(canonical(sealed(BODY)))["record_b64"]
+    top("record_b64_unpadded", "record_b64 without its padding.", {"record_b64": rb.rstrip("=")})
+    top("record_b64_url_alphabet", "record_b64 in the URL-safe alphabet.",
+        {"record_b64": base64.urlsafe_b64encode(canonical(sealed({**BODY, "text": "Pump ?>?> off."}))).decode()})
+    top("record_b64_padding_bits", "record_b64 whose last character before its padding sets padding bits: it "
+        "decodes, but is not the canonical Base64 of its bytes.", {"record_b64": padding_bits_set()})
+    top("record_not_json", "record_b64 over bytes that are not JSON.",
+        {"record_b64": base64.b64encode(b"record").decode()})
+    top("record_not_object", "record_b64 over a JSON array.",
+        {"record_b64": base64.b64encode(b"[1]").decode()})
+    top("record_not_canonical", "The record with a space after its first colon.",
+        {"record_b64": base64.b64encode(canonical(sealed(BODY)).replace(b'":', b'": ', 1)).decode()})
+    case("record_other_kind", "A record of kind reading.",
+         payload(canonical(sealed(BODY, kind="reading"))))
+    case("record_other_device", "A record of another device than the topic's.",
+         payload(canonical(sealed(BODY, device="site-a-edge-02"))))
+    case("record_other_alert_id", "A record naming another alert_id than the payload's.",
+         payload(canonical(sealed({**BODY, "alert_id": "B" * 22}))))
+    case("record_member_missing", "A record with no store_epoch.",
+         payload(canonical({k: v for k, v in sealed(BODY).items() if k != "store_epoch"})))
+    case("record_member_extra", "A record holding the store's seq beside its members.",
+         payload(canonical(sealed(BODY, seq=1))))
+    body("record_v_two", "A record of v 2.", v=2)
+    body("record_store_epoch_bad_form", "A store_epoch in upper-case hex: not 32 lowercase hex characters.",
+         store_epoch=EPOCH.upper())
+    body("record_key_identity_bad_form", "A key_identity with no sha256: prefix.",
+         key_identity=KEY_IDENTITY.removeprefix("sha256:"))
+    case("record_kind_not_string", "A record whose kind is a number.",
+         payload(canonical(sealed(BODY, kind=7))))
+    case("record_body_not_object", "A record whose body is an array.",
+         payload(canonical(sealed([BODY]))))
+    body("record_id_zero", "A record_id of 0.", record_id=0)
+    body("body_seq", "The record's body holds the store's seq: a store-local member is never signed.", {"seq": 1})
+    body("body_received_at", "The record's body holds received_at_ms.", {"received_at_ms": 1787000000700})
+    body("notice_unknown", "A notice outside the vocabulary, with a null class.", {"notice": "mandatory", "class": None})
+    body("class_on_tier_d", "A class on a tier_d notice.", {"notice": "tier_d"})
+    body("class_on_protection_degraded", "A class on a protection_degraded notice.",
          {"notice": "protection_degraded"})
-    case("class_missing", "No class member: null must be written.", drop="class")
-    case("class_bad_form", "A class with a capital letter.", {"class": "Grid_power_restored"})
-    case("class_too_long", "A 33-character class.", {"class": "a" * 33})
-    case("text_empty", "An empty text.", {"text": ""})
-    case("text_over_bound", "A text of 513 UTF-8 bytes.", {"text": "\U0001F50C" * 128 + "a"})
-    case("text_not_string", "A text that is not a string.", {"text": ["Grid power is back."]})
-    case("created_at_zero", "created_at_ms 0.", {"created_at_ms": 0})
-    case("created_at_over_top", "created_at_ms above 2^53 - 1.", {"created_at_ms": TOP + 1})
-    case("created_at_float", "created_at_ms as a number with a fraction.", {"created_at_ms": 1787000000000.5})
-    case("device_id_not_string", "A device_id that is not a string.", {"device_id": 7})
+    body("class_missing", "No class member: null must be written.", drop="class")
+    body("class_bad_form", "A class with a capital letter.", {"class": "Grid_power_restored"})
+    body("class_too_long", "A 33-character class.", {"class": "a" * 33})
+    body("text_empty", "An empty text.", {"text": ""})
+    body("text_over_bound", "A text of 513 UTF-8 bytes.", {"text": "\U0001F50C" * 128 + "a"})
+    body("text_not_string", "A text that is not a string.", {"text": ["Grid power is back."]})
+    body("created_at_zero", "created_at_ms 0.", {"created_at_ms": 0})
+    body("created_at_over_top", "created_at_ms above 2^53 - 1.", {"created_at_ms": TOP + 1})
+    body("created_at_fraction", "created_at_ms written with a fraction.", {"created_at_ms": Tok("1787000000000.5")})
     return out
 
 
@@ -176,7 +363,8 @@ def store_step(held: list, event: dict) -> dict:
 
 
 def arrive(alert_id, notice="optional", available=True, text="A notice."):
-    n = {**BASE, "alert_id": alert_id, "notice": notice, "text": text,
+    """An arriving notice, shown by its record's body members: the store judges nothing else."""
+    n = {"alert_id": alert_id, "notice": notice, "text": text,
          "class": "grid_power_restored" if notice == "optional" else None}
     e = {"arrive": n}
     if not available:
@@ -289,7 +477,7 @@ ENVELOPE = ["auth", "ciphertext", "encrypted", "encryption", "format", "key_id",
 
 
 def members() -> dict:
-    notice = set(BASE) | {"auth"}
+    notice = {"alert_id", "auth", "device_id", "message_type", "record_b64", "v"}
     ack = {"acknowledged_at_ms", "alert_id", "auth", "device_id", "message_type", "outcome", "reason", "v"}
     return {"ori/{device_id}/runtime/app-notice": sorted(notice | set(ENVELOPE)),
             "ori/{device_id}/runtime/app-notice/ack": sorted(ack | set(ENVELOPE))}
@@ -297,8 +485,10 @@ def members() -> dict:
 
 def largest() -> dict:
     auth = {"scheme": "hmac-sha256", "signature": "hmac-sha256:" + "0" * 64, "signed_at_ms": TOP}
-    notice = {**BASE, "alert_id": "A" * 64, "class": "a" * 32, "created_at_ms": TOP, "device_id": "d" * 128,
-              "text": "\x01" * TEXT_BOUND, "auth": auth}
+    body = {"alert_id": "A" * 64, "class": "a" * 32, "created_at_ms": TOP, "notice": "optional",
+            "text": "\x01" * TEXT_BOUND}
+    rec = sealed(body, device="d" * 128, record_id=TOP)
+    notice = {**payload(canonical(rec), alert_id="A" * 64, device_id="d" * 128), "auth": auth}
     ack = {"acknowledged_at_ms": TOP, "alert_id": "A" * 64, "auth": auth, "device_id": "d" * 128,
            "message_type": "app_notice_ack", "outcome": "refused", "reason": "unsupported_version", "v": 1}
     return {"notice": len(json.dumps(notice, separators=(",", ":"), sort_keys=True).encode("utf-8")),
@@ -308,11 +498,14 @@ def largest() -> dict:
 def build() -> bytes:
     doc = {
         "contract": "app-notice/v1",
-        "note": ("Notices are shown as parsed, past checks 1 to 4, with auth removed. A store is a list of runs: "
-                 "each run is the seqs first_seq to last_seq, all with one notice kind and served state; a run "
-                 "without alert_id holds the alert_id 'notice-' and its seq in 16 digits, and a run with one "
-                 "holds that single notice. store_after is in maximal runs. An arrival's answer carries the seq "
-                 "it committed; a read's answer the seqs of its page and highest_seq."),
+        "note": ("Notices are shown as parsed, past checks 1 to 4, with auth removed; `record` is the bytes "
+                 "record_b64 decodes to, when they are UTF-8. Records are signed with a test report key, its seed "
+                 "the SHA-256 of `ori.app_notice.vectors.v1`, a NUL byte and `report key`; no case judges a "
+                 "signature. An arriving notice in a store sequence is shown by its record's body members. A store "
+                 "is a list of runs: each run is the seqs first_seq to last_seq, all with one notice kind and "
+                 "served state; a run without alert_id holds the alert_id 'notice-' and its seq in 16 digits, and "
+                 "a run with one holds that single notice. store_after is in maximal runs. An arrival's answer "
+                 "carries the seq it committed; a read's answer the seqs of its page and highest_seq."),
         "bounds": {"store": STORE_BOUND, "page": PAGE_BOUND, "text_bytes": TEXT_BOUND},
         "largest_bytes": largest(),
         "defined_members": members(),
