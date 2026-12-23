@@ -1,0 +1,1562 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate the gateway-cloud-hop/v2 *Record relay* vectors.
+
+Writes gateway-cloud-hop/vectors/gateway-cloud-hop-relay-v2.json:
+
+- keys: the runtimes' report keys and the cloud service's acceptance key sets,
+  each from a published seed label, test keys only;
+- receiver: the cloud service's report-key enrolments and the records it
+  already holds, shared by every records and batches case;
+- records: one record each, judged under *Verifying* checks 1 to 7 for the
+  site the request's credential is registered to: accepted, with its digest
+  and signing input, or refused with the check and reason;
+- batches: one record_relay body each, judged at check 1 (the body bound) and
+  check 6 of *Order*: refused whole, or stored with the records accepted and
+  refused and the exact 200 answer, its acceptance signed by the key sets the
+  case names;
+- registries: ori.record_acceptance_keys.v1 documents, held or refused whole;
+- acceptances: acceptance bytes judged by a runtime under *Verifying an
+  acceptance* for the registry the case names, and, for one that verifies,
+  which records it covers.
+
+Every refused case is refused for one check or rule alone, except a case that
+declares the later checks it also fails. The generator judges every case with
+its own judges below and stops if the verdict it declares is not the one they
+reach. It signs Ed25519 with the RFC 8032 reference arithmetic and cross-checks
+each signature and public key against pyca/cryptography. Test keys only.
+
+The record kinds' body vocabularies sit in one table, KIND_BODIES, below.
+
+Usage: generate-gateway-cloud-hop-relay-vectors-v2 [--check]
+"""
+
+from __future__ import annotations
+
+import base64
+import decimal
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "gateway-cloud-hop" / "vectors" / "gateway-cloud-hop-relay-v2.json"
+
+# --- the kinds' bodies: one table, so a vocabulary change is one edit here ------------------------------------
+# Each member maps to its form. A form ending "|null" also admits null. Forms:
+#   id, name, version, token: the patterns of *Record kinds*;  time: an integer from 1 (Unix milliseconds);
+#   int0: an integer from 0;  decimal: reading's value, and its quality, under one grammar;  unit: reading's unit;
+#   open: tier_c_decision's open string, at most 256 bytes between its quotes in canonical form, no U+0000;
+#   bool;  and a closed set named in CLOSED.
+KIND_BODIES: dict[str, dict[str, str]] = {
+    "reading": {"sensor_id": "id", "observed_at_ms": "time", "value": "decimal", "unit": "unit",
+                "quality": "decimal", "producer_time": "producer_time"},
+    "install_status": {"transition": "transition", "observed_at_ms": "time", "current_version": "version",
+                       "previous_version": "version|null"},
+    "action_log": {"trigger_name": "name", "sensor_id": "id|null", "tier": "tier", "executed": "bool",
+                   "approved": "bool|null", "safe_default_used": "bool", "action_taken": "token",
+                   "timestamp": "time", "zone_id": "id|null", "outcome": "token|null"},
+    # created_at is Unix milliseconds, 0 admitted.
+    "tier_c_decision": {"proposal_id": "open", "created_at": "int0", "proposed_action": "open",
+                        "safe_default_action": "open", "action_taken": "open", "operator_decision": "open",
+                        "operator_response_channel": "open", "operator_response_received_at_ms": "time|null",
+                        "approval_timeout_seconds": "int0", "safe_default_used": "bool", "action_executed": "bool"},
+}
+CLOSED: dict[str, tuple[str, ...]] = {
+    "transition": ("first_start_observed", "version_changed", "started", "shutdown_begun"),
+    "tier": ("A", "B", "C", "D"),
+    "producer_time": ("reported", "not_reported", "unknown"),
+}
+# value and quality: a decimal with an optional exponent part of at most three digits.
+DECIMAL_RE = re.compile(r"-?(0|[1-9][0-9]{0,19})(\.[0-9]{1,12})?([eE][+-]?[0-9]{1,3})?")
+OPEN_MAX = 256
+
+
+def body_rule(kind: str, body: dict) -> bool:
+    """A kind's rule across members: install_status's previous_version is a version for version_changed only."""
+    if kind == "install_status":
+        return (body["previous_version"] is not None) == (body["transition"] == "version_changed")
+    return True
+
+
+# The contract's stated maximum record sizes (*Record kinds* *Size*), checked against the records built here.
+STATED_MAX_SIZE: dict[str, int] = {"reading": 793, "install_status": 700, "action_log": 1085,
+                                   "tier_c_decision": 2312}
+
+KINDS = tuple(KIND_BODIES)
+PATTERNS = {
+    "id": re.compile(r"[A-Za-z0-9._:-]{1,128}"),
+    "name": re.compile(r"[A-Za-z0-9._:-]{1,64}"),
+    "version": re.compile(r"[A-Za-z0-9.+_-]{1,64}"),
+    "token": re.compile(r"[a-z0-9_]{1,64}"),
+    "unit": re.compile(r"[A-Za-z0-9%/._ -]{1,16}"),
+}
+DEVICE_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+EPOCH_RE = re.compile(r"[0-9a-f]{32}")
+HASH_RE = re.compile(r"sha256:[0-9a-f]{64}")
+INT_RE = re.compile(r"0|[1-9][0-9]*")
+MAX_INT = 2**53 - 1
+
+RECORD_MEMBERS = {"v", "kind", "device_id", "store_epoch", "record_id", "key_identity", "body", "signatures"}
+BATCH_MEMBERS = {"v", "device_id", "records"}
+IDENTITY = ("device_id", "kind", "store_epoch", "record_id")
+MAX_RECORDS = 64
+MAX_BODY = 65536
+MAX_ANSWER = 32768
+MAX_SIGNATURE_ENTRIES = 4
+MAX_KEY_SETS = 2
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+SUITE = "ed25519"
+SUITE_REGISTRY = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+ACCEPTANCE_DOMAIN = b"ori.record_relay_acceptance.v1"
+REGISTRY_SCHEMA = "ori.record_acceptance_keys.v1"
+SPKI_PREFIX = bytes.fromhex("302a300506032b6570032100")
+NODE_STATE_DOMAIN = b"ori.node_state.v1"
+
+
+def record_domain(kind: str) -> bytes:
+    return f"ori.record_relay.{kind}.v1".encode("ascii")
+
+
+def signing_input(message: bytes, suite: str = SUITE) -> bytes:
+    """signature-suite/v1 *What each component signs*."""
+    return SUITE_DOMAIN + b"\x00" + suite.encode("ascii") + b"\x00" + message
+
+
+# --- canonical JSON (gateway-mqtt-canonical-json/v1), number tokens kept as written ---------------------------
+class Raw:
+    """A number token kept exactly as written."""
+
+    __slots__ = ("text",)
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Raw) and other.text == self.text
+
+    def __hash__(self) -> int:
+        return hash(self.text)
+
+
+ESCAPES = {'"': '\\"', "\\": "\\\\", "\b": "\\b", "\f": "\\f", "\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def ctext(v: object) -> str:
+    if v is None:
+        return "null"
+    if v is True:
+        return "true"
+    if v is False:
+        return "false"
+    if isinstance(v, Raw):
+        return v.text
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, str):
+        return '"' + "".join(ESCAPES.get(c, f"\\u{ord(c):04x}" if ord(c) < 0x20 else c) for c in v) + '"'
+    if isinstance(v, list):
+        return "[" + ",".join(ctext(x) for x in v) + "]"
+    if isinstance(v, dict):
+        keys = sorted(v, key=lambda k: [ord(c) for c in k])
+        return "{" + ",".join(ctext(k) + ":" + ctext(v[k]) for k in keys) + "}"
+    raise TypeError(type(v).__name__)
+
+
+def has_raw(v: object) -> bool:
+    if isinstance(v, Raw):
+        return True
+    if isinstance(v, list):
+        return any(has_raw(x) for x in v)
+    if isinstance(v, dict):
+        return any(has_raw(x) for x in v.values())
+    return False
+
+
+def canonical(v: object) -> bytes:
+    ours = ctext(v).encode("utf-8")
+    if not has_raw(v):
+        theirs = json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                            allow_nan=False).encode("utf-8")
+        assert ours == theirs, "the two canonical serialisations disagree"
+    return ours
+
+
+class Duplicate(ValueError):
+    pass
+
+
+def _pairs(pairs: list) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise Duplicate(k)
+        out[k] = v
+    return out
+
+
+def _constant(name: str) -> object:
+    raise ValueError(name)
+
+
+def parse_object(body: bytes) -> dict | None:
+    """*Order*'s "one JSON object", every number kept as its token."""
+    try:
+        obj = json.loads(body.decode("utf-8"), object_pairs_hook=_pairs, parse_int=Raw, parse_float=Raw,
+                         parse_constant=_constant)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(obj, dict) or has_surrogate(obj):
+        return None
+    return obj
+
+
+def has_surrogate(v: object) -> bool:
+    """No string, and no member name, holds an escape of an unpaired surrogate (a paired one decodes to one
+    scalar)."""
+    if isinstance(v, str):
+        return any(0xD800 <= ord(c) <= 0xDFFF for c in v)
+    if isinstance(v, list):
+        return any(has_surrogate(x) for x in v)
+    if isinstance(v, dict):
+        return any(has_surrogate(k) or has_surrogate(x) for k, x in v.items())
+    return False
+
+
+def sha256_tag(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+# --- Ed25519, RFC 8032 section 6 reference arithmetic ---------------------------------------------------------
+_P = 2**255 - 19
+_L = 2**252 + 27742317777372353535851937790883648493
+_D = -121665 * pow(121666, _P - 2, _P) % _P
+_I = pow(2, (_P - 1) // 4, _P)
+
+
+def _add(a: tuple, b: tuple) -> tuple:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % _P
+    bb = (y1 + x1) * (y2 + x2) % _P
+    cc = 2 * t1 * t2 * _D % _P
+    dd = 2 * z1 * z2 % _P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % _P, g * h % _P, f * g % _P, e * h % _P)
+
+
+def _mul(s: int, point: tuple) -> tuple:
+    q = (0, 1, 1, 0)
+    while s > 0:
+        if s & 1:
+            q = _add(q, point)
+        point = _add(point, point)
+        s >>= 1
+    return q
+
+
+def _recover_x(y: int, sign: int) -> int | None:
+    x2 = (y * y - 1) * pow(_D * y * y + 1, _P - 2, _P) % _P
+    if x2 == 0:
+        return None if sign else 0
+    x = pow(x2, (_P + 3) // 8, _P)
+    if (x * x - x2) % _P != 0:
+        x = x * _I % _P
+    if (x * x - x2) % _P != 0:
+        return None
+    if x & 1 != sign:
+        x = _P - x
+    return x
+
+
+_GY = 4 * pow(5, _P - 2, _P) % _P
+_GX = _recover_x(_GY, 0)
+_G = (_GX, _GY, 1, _GX * _GY % _P)
+
+
+def _compress(point: tuple) -> bytes:
+    zinv = pow(point[2], _P - 2, _P)
+    x, y = point[0] * zinv % _P, point[1] * zinv % _P
+    return int.to_bytes(y | ((x & 1) << 255), 32, "little")
+
+
+def _expand(secret: bytes) -> tuple[int, bytes]:
+    h = hashlib.sha512(secret).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return a, h[32:]
+
+
+def admitted_public_key(pub: bytes) -> bool:
+    """ed25519-key-admission/v1 *Refusal clauses* 1 to 5: a canonical encoding of a curve point of prime order."""
+    n = int.from_bytes(pub, "little")
+    y, sign = n & ((1 << 255) - 1), n >> 255
+    if y >= _P:
+        return False
+    x = _recover_x(y, sign)
+    if x is None:
+        return False
+    eight = _mul(8, (x, y, 1, x * y % _P))
+    if eight[0] % _P == 0 and (eight[1] - eight[2]) % _P == 0:
+        return False
+    big = _mul(_L, (x, y, 1, x * y % _P))
+    return big[0] % _P == 0 and (big[1] - big[2]) % _P == 0
+
+
+class Key:
+    """One Ed25519 test key from a published seed label."""
+
+    def __init__(self, label: str) -> None:
+        self.label = label
+        self.seed = hashlib.sha256(b"ori.gateway_cloud_hop.relay.vectors.v1\x00" + label.encode("ascii")).digest()
+        self._a, self._prefix = _expand(self.seed)
+        self.public = _compress(_mul(self._a, _G))
+        self._theirs = Ed25519PrivateKey.from_private_bytes(self.seed)
+        assert self.public == self._theirs.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw), \
+            "the two Ed25519 implementations disagree on a public key"
+        self.key_identity = sha256_tag(SPKI_PREFIX + self.public)
+
+    def sign(self, message: bytes) -> bytes:
+        r = int.from_bytes(hashlib.sha512(self._prefix + message).digest(), "little") % _L
+        big_r = _compress(_mul(r, _G))
+        k = int.from_bytes(hashlib.sha512(big_r + self.public + message).digest(), "little") % _L
+        sig = big_r + int.to_bytes((r + k * self._a) % _L, 32, "little")
+        assert sig == self._theirs.sign(message), "the two Ed25519 signers disagree"
+        return sig
+
+    def entry(self) -> dict:
+        return {"label": self.label, "seed_hex": self.seed.hex(), "public_key_hex": self.public.hex(),
+                "key_identity": self.key_identity}
+
+
+def ed25519_verifies(pub: bytes, sig: bytes, message: bytes) -> bool:
+    try:
+        Ed25519PublicKey.from_public_bytes(pub).verify(sig, message)
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+def filler(label: str, n: int) -> bytes:
+    out, i = b"", 0
+    while len(out) < n:
+        out += hashlib.sha256(f"{label} {i}".encode("ascii")).digest()
+        i += 1
+    return out[:n]
+
+
+# --- keys, sites and the receiver ----------------------------------------------------------------------------
+SITE_A = "site-a"
+SITE_B = "site-b"
+DEV_A = "site-a-edge-01"
+DEV_B = "site-a-edge-02"
+DEV_C = "site-a-edge-03"
+DEV_MAX = "D" * 128
+
+K_A1 = Key("device site-a-edge-01 report key revision 1")
+K_A2 = Key("device site-a-edge-01 report key revision 2")
+K_AO = Key("device site-a-edge-01 report key enrolled to site-b")
+K_B1 = Key("device site-a-edge-02 report key revision 1")
+K_AR = Key("device site-a-edge-01 report key revoked")
+K_AOR = Key("device site-a-edge-01 report key revoked and enrolled to site-b")
+K_C1 = Key("device site-a-edge-03 report key revoked")
+K_M = Key("device with a 128 character identifier report key")
+K_U = Key("report key enrolled for no device")
+REPORT_KEYS = (K_A1, K_A2, K_AO, K_AR, K_AOR, K_B1, K_C1, K_M, K_U)
+
+AK1 = Key("acceptance key set current")
+AK2 = Key("acceptance key set next")
+AK3 = Key("acceptance key set retired")
+AK4 = Key("acceptance key set other release")
+ACCEPTANCE_KEYS = (AK1, AK2, AK3, AK4)
+
+
+def keys_array(k: Key) -> list:
+    return [{"alg": "ed25519", "public_key_hex": k.public.hex()}]
+
+
+def key_set_id(keys: list) -> str:
+    return sha256_tag(canonical(keys))
+
+
+KEY_SET = {k.label: {"key_set_id": key_set_id(keys_array(k)), "keys": keys_array(k)} for k in ACCEPTANCE_KEYS}
+
+
+def ks(k: Key) -> dict:
+    return KEY_SET[k.label]
+
+
+def enrolment(device: str, key: Key, site: str, revision: int, revoked: bool) -> dict:
+    return {"device_id": device, "key_identity": key.key_identity, "public_key_hex": key.public.hex(),
+            "owner_site": site, "revision": revision, "revoked": revoked}
+
+
+ENROLMENTS = [
+    enrolment(DEV_A, K_A1, SITE_A, 1, False),
+    enrolment(DEV_A, K_A2, SITE_A, 2, False),
+    enrolment(DEV_A, K_AO, SITE_B, 3, False),
+    enrolment(DEV_A, K_AR, SITE_A, 3, True),
+    enrolment(DEV_A, K_AOR, SITE_B, 4, True),
+    enrolment(DEV_B, K_B1, SITE_A, 1, False),
+    enrolment(DEV_C, K_C1, SITE_A, 1, True),
+    enrolment(DEV_MAX, K_M, SITE_A, 1, False),
+]
+
+
+def epoch(tag: str) -> str:
+    # This label, and the key seed label above, are test-value labels fixed when the corpus was first
+    # generated; they name no contract version, and keeping them keeps every record's bytes.
+    return hashlib.sha256(f"ori gateway-cloud-hop/v1 relay store epoch {tag}".encode("ascii")).hexdigest()[:32]
+
+
+E1 = epoch("site-a-edge-01 first")
+E2 = epoch("site-a-edge-01 second")
+EB = epoch("site-a-edge-02 first")
+EC = epoch("site-a-edge-03 first")
+
+
+# --- building records ----------------------------------------------------------------------------------------
+T = 1_787_000_000_000
+
+TYPICAL = {
+    "reading": {"sensor_id": "soil-moisture-01", "observed_at_ms": T, "value": "23.75", "unit": "%",
+                "quality": "1", "producer_time": "reported"},
+    "install_status": {"transition": "version_changed", "observed_at_ms": T + 2, "current_version": "2.6.0",
+                       "previous_version": "2.5.2"},
+    "action_log": {"trigger_name": "irrigate-when-dry", "sensor_id": "soil-moisture-01", "tier": "B",
+                   "executed": True, "approved": True, "safe_default_used": False, "action_taken": "open_valve",
+                   "timestamp": T + 3, "zone_id": "zone-north", "outcome": "completed"},
+    "tier_c_decision": {"proposal_id": "prop-0001", "created_at": T + 4, "proposed_action": "open_valve",
+                        "safe_default_action": "hold", "action_taken": "open_valve", "operator_decision": "approved",
+                        "operator_response_channel": "sms", "operator_response_received_at_ms": T + 5,
+                        "approval_timeout_seconds": 300, "safe_default_used": False, "action_executed": True},
+}
+
+
+def max_value(form: str) -> object:
+    base = form.split("|")[0]
+    if base in ("time", "int0"):
+        return MAX_INT
+    if base == "bool":
+        return False
+    if base in CLOSED:
+        return max(CLOSED[base], key=len)
+    if base == "decimal":
+        return "-" + "9" * 20 + "." + "9" * 12 + "E-999"
+    if base == "open":
+        return "o" * OPEN_MAX
+    if base == "unit":
+        return "u" * 16
+    if base == "token":
+        return "t" * 64
+    return "X" * {"id": 128, "name": 64, "version": 64}[base]
+
+
+def max_body(kind: str) -> dict:
+    body = {m: max_value(f) for m, f in KIND_BODIES[kind].items()}
+    if kind == "install_status":
+        body["transition"] = "version_changed"
+    assert body_rule(kind, body)
+    return body
+
+
+def unsigned_record(kind: str, body: object, *, device: str = DEV_A, store_epoch: str = E1, record_id: object = 1,
+                    key: Key = K_A2, **over: object) -> dict:
+    rec = {"v": 1, "kind": kind, "device_id": device, "store_epoch": store_epoch, "record_id": record_id,
+           "key_identity": key.key_identity, "body": body}
+    rec.update(over)
+    return rec
+
+
+def sign_record(unsigned: dict, key: Key, *, domain: bytes | None = None, suite_prefix: bool = True,
+                extra_components: tuple = ()) -> dict:
+    """Signed as *Record relay* *Signature* says, unless the case changes the domain, drops the suite prefix, or
+    adds components (which are then in the suite the signing input names)."""
+    message = (record_domain(unsigned["kind"]) if domain is None else domain) + b"\x00" + canonical(unsigned)
+    suite = ",".join(["ed25519", *(c for c, _ in extra_components)])
+    data = signing_input(message, suite) if suite_prefix else message
+    sigs = ["ed25519:" + b64(key.sign(data))] + [f"{alg}:{b64(raw)}" for alg, raw in extra_components]
+    return {**unsigned, "signatures": sigs}
+
+
+def make_record(kind: str, body: dict | None = None, *, key: Key = K_A2, **kw: object) -> dict:
+    return sign_record(unsigned_record(kind, TYPICAL[kind] if body is None else body, key=key, **kw), key)
+
+
+def record_digest(rec: dict) -> str:
+    return sha256_tag(canonical(rec))
+
+
+def identity(rec: dict) -> dict:
+    return {k: rec[k] for k in IDENTITY}
+
+
+# --- the cloud service's judge (*Verifying*) -----------------------------------------------------------------
+def is_int(v: object, low: int) -> bool:
+    return isinstance(v, Raw) and INT_RE.fullmatch(v.text) is not None and low <= int(v.text) <= MAX_INT
+
+
+def decimal_ok(v: str) -> bool:
+    """The decimal grammar, never a negative zero, however spelt."""
+    return DECIMAL_RE.fullmatch(v) is not None and not (v.startswith("-") and decimal.Decimal(v) == 0)
+
+
+def member_ok(form: str, v: object) -> bool:
+    nullable = form.endswith("|null")
+    base = form.split("|")[0]
+    if v is None:
+        return nullable
+    if base == "time":
+        return is_int(v, 1)
+    if base == "int0":
+        return is_int(v, 0)
+    if base == "bool":
+        return isinstance(v, bool)
+    if not isinstance(v, str):
+        return False
+    if base in CLOSED:
+        return v in CLOSED[base]
+    if base == "unit":
+        return v == "" or PATTERNS["unit"].fullmatch(v) is not None
+    if base == "decimal":
+        return decimal_ok(v)
+    if base == "open":
+        return "\x00" not in v and len(ctext(v).encode("utf-8")) - 2 <= OPEN_MAX
+    return PATTERNS[base].fullmatch(v) is not None
+
+
+def envelope_ok(rec: object) -> bool:
+    """Check 1: an object with exactly the members of *The record*, each in its form, body an object."""
+    if not isinstance(rec, dict) or set(rec) != RECORD_MEMBERS:
+        return False
+    if rec["v"] != Raw("1") or not isinstance(rec["kind"], str):
+        return False
+    if not (isinstance(rec["device_id"], str) and DEVICE_RE.fullmatch(rec["device_id"])):
+        return False
+    if not (isinstance(rec["store_epoch"], str) and EPOCH_RE.fullmatch(rec["store_epoch"])):
+        return False
+    if not is_int(rec["record_id"], 1):
+        return False
+    if not (isinstance(rec["key_identity"], str) and HASH_RE.fullmatch(rec["key_identity"])):
+        return False
+    # Check 1 asks of signatures only that it is an array; a set that is not well formed is check 6's.
+    return isinstance(rec["body"], dict) and isinstance(rec["signatures"], list)
+
+
+def body_ok(kind: str, body: dict) -> bool:
+    shape = KIND_BODIES[kind]
+    if set(body) != set(shape) or not all(member_ok(f, body[m]) for m, f in shape.items()):
+        return False
+    return body_rule(kind, body)
+
+
+def suite_set_ok(sigs: object) -> tuple[str, dict] | None:
+    """signature-suite/v1 *Signature set* rules 1 to 6: the suite and its decoded components, or None."""
+    if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+        return None
+    parts = []
+    for s in sigs:
+        if ":" not in s or s.split(":", 1)[0] not in SUITE_REGISTRY:
+            return None
+        alg, text = s.split(":", 1)
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError:
+            return None
+        if b64(raw) != text or len(raw) != SUITE_REGISTRY[alg]:
+            return None
+        parts.append((alg, raw))
+    algs = [a for a, _ in parts]
+    order = list(SUITE_REGISTRY)
+    if len(set(algs)) != len(algs) or algs != sorted(algs, key=order.index):
+        return None
+    return ",".join(algs), dict(parts)
+
+
+def failing_checks(rec: object, site: str, held: list) -> list[int]:
+    """Each check of *Verifying* where its inputs exist; checks 1 to 3 gate the rest."""
+    if not envelope_ok(rec):
+        return [1]
+    if rec["kind"] not in KIND_BODIES:
+        return [2]
+    if not body_ok(rec["kind"], rec["body"]):
+        return [3]
+    fails = []
+    mine = [e for e in ENROLMENTS if e["device_id"] == rec["device_id"] and e["key_identity"] == rec["key_identity"]]
+    if mine and mine[0]["owner_site"] != site:
+        fails.append(4)
+    if not mine or mine[0]["revoked"]:
+        fails.append(5)
+    if mine:
+        unsigned = {k: v for k, v in rec.items() if k != "signatures"}
+        message = record_domain(rec["kind"]) + b"\x00" + canonical(unsigned)
+        parsed = suite_set_ok(rec["signatures"])
+        if parsed is None or parsed[0] != SUITE or not ed25519_verifies(
+                bytes.fromhex(mine[0]["public_key_hex"]), parsed[1]["ed25519"], signing_input(message)):
+            fails.append(6)
+    dig = sha256_tag(canonical(rec))
+    ident = [ctext(rec[k]) for k in IDENTITY]
+    if any([ctext(h[k]) for k in IDENTITY] == ident and h["record_digest"] != dig for h in held):
+        fails.append(7)
+    return fails
+
+
+REASON_BY_CHECK = {1: "malformed", 2: "unknown_kind", 3: "malformed", 4: "not_owned", 6: "signature_invalid",
+                   7: "conflict"}
+
+
+def reason_for(check: int, rec: dict) -> str:
+    if check == 5:
+        mine = [e for e in ENROLMENTS
+                if e["device_id"] == rec["device_id"] and e["key_identity"] == rec["key_identity"]]
+        return "key_revoked" if mine else "key_not_enrolled"
+    return REASON_BY_CHECK[check]
+
+
+def judge_record(rec: object, site: str, held: list) -> tuple[str, int | None, list]:
+    fails = failing_checks(rec, site, held)
+    if not fails:
+        return "accepted", None, []
+    return reason_for(fails[0], rec), fails[0], fails[1:]
+
+
+def reparse(data: bytes) -> object:
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_pairs, parse_int=Raw, parse_float=Raw)
+
+
+# --- the receiver's held records -----------------------------------------------------------------------------
+HELD_RECORD = make_record("reading", {**TYPICAL["reading"], "value": "19.5"}, record_id=7)
+HELD = [{**identity(HELD_RECORD), "record_digest": record_digest(HELD_RECORD)}]
+
+
+# --- records cases -------------------------------------------------------------------------------------------
+RECORD_CASES: list = []
+
+
+def add_record(name: str, note: str, rec: dict, expect: str, *, site: str = SITE_A, also: tuple = ()) -> dict:
+    data = canonical(rec)
+    parsed = reparse(data)
+    outcome, check, rest = judge_record(parsed, site, HELD)
+    assert outcome == expect, (name, outcome, expect)
+    assert tuple(rest) == also, (name, rest, also)
+    case = {"name": name, "note": note, "request_site": site, "record": data.decode("utf-8"), "size": len(data)}
+    if outcome == "accepted":
+        unsigned = {k: v for k, v in parsed.items() if k != "signatures"}
+        message = record_domain(parsed["kind"]) + b"\x00" + canonical(unsigned)
+        case["verdict"] = {"outcome": "accepted", "record_digest": sha256_tag(data),
+                           "signing_input_hex": signing_input(message).hex()}
+    else:
+        case["verdict"] = {"outcome": "refused", "check": check, "reason": outcome}
+        if also:
+            case["verdict"]["also"] = list(also)
+    RECORD_CASES.append(case)
+    return case
+
+
+def max_record(kind: str) -> dict:
+    """Every member at its maximum length, signed by K_M, enrolled for the 128-character device_id."""
+    return sign_record(unsigned_record(kind, max_body(kind), device=DEV_MAX, store_epoch="f" * 32,
+                                       record_id=MAX_INT, key=K_M), K_M)
+
+
+def records_corpus() -> None:
+    for kind in KINDS:
+        add_record(f"valid_{kind}", f"A {kind} record at canonical form, under the device's current key.",
+                   make_record(kind, record_id=11), "accepted")
+    for kind in KINDS:
+        stated = STATED_MAX_SIZE[kind]
+        c = add_record(f"{kind}_at_maximum_size",
+                       f"A {kind} record with every member at its maximum length, a 128-character device_id and one "
+                       f"ed25519 component: exactly the {stated} bytes Record kinds Size states. Accepted under the "
+                       "key enrolled for that device_id.", max_record(kind), "accepted")
+        assert c["size"] == stated, (kind, c["size"], stated)
+    add_record("valid_enrolled_key_not_current",
+               "Signed by the device's earlier enrolled key, not revoked: a relayed record is history, so the key "
+               "need not be the device's current one.", make_record("reading", key=K_A1, record_id=14), "accepted")
+    add_record("valid_record_id_one", "record_id at its minimum, 1.", make_record("reading", record_id=1), "accepted")
+    add_record("valid_record_id_max", "record_id at 2^53 - 1.", make_record("reading", record_id=MAX_INT), "accepted")
+    r = TYPICAL["reading"]
+    add_record("valid_reading_unit_empty", "unit \"\".", make_record("reading", {**r, "unit": ""}), "accepted")
+    add_record("valid_reading_negative_fraction", "value -0.5.", make_record("reading", {**r, "value": "-0.5"}),
+               "accepted")
+    add_record("valid_reading_zero", "value 0.", make_record("reading", {**r, "value": "0"}), "accepted")
+    add_record("valid_reading_exponent", "value 2.375E1 and quality 5e-1: each with an exponent part.",
+               make_record("reading", {**r, "value": "2.375E1", "quality": "5e-1"}), "accepted")
+    add_record("valid_reading_exponent_three_digits", "value 1e+999 and quality 1E-999: exponents of three digits.",
+               make_record("reading", {**r, "value": "1e+999", "quality": "1E-999"}), "accepted")
+    add_record("valid_reading_quality_zero", "quality 0.", make_record("reading", {**r, "quality": "0"}), "accepted")
+    add_record("valid_reading_quality_above_one",
+               "quality 7.5: the contract states quality's grammar and no range.",
+               make_record("reading", {**r, "quality": "7.5"}), "accepted")
+    add_record("valid_reading_value_digits_max", "value of 20 integer digits and 12 fraction digits.",
+               make_record("reading", {**r, "value": "99999999999999999999.999999999999"}), "accepted")
+    for p in ("not_reported", "unknown"):
+        add_record(f"valid_reading_producer_time_{p}", f"producer_time {p}.",
+                   make_record("reading", {**r, "producer_time": p}), "accepted")
+    for t in ("first_start_observed", "started", "shutdown_begun"):
+        add_record(f"valid_install_status_{t}", f"{t}, previous_version null.",
+                   make_record("install_status", {**TYPICAL["install_status"], "transition": t,
+                                                  "previous_version": None}), "accepted")
+    add_record("valid_action_log_not_physical",
+               "Not a physical act: zone_id and outcome null; no approval applies; no sensor.",
+               make_record("action_log", {**TYPICAL["action_log"], "zone_id": None, "outcome": None,
+                                          "approved": None, "sensor_id": None, "tier": "A"}), "accepted")
+    tc = TYPICAL["tier_c_decision"]
+    add_record("valid_tier_c_decision_zeros_and_no_response",
+               "created_at 0 and approval_timeout_seconds 0, each admitted; no operator response.",
+               make_record("tier_c_decision", {**tc, "created_at": 0, "approval_timeout_seconds": 0,
+                                               "operator_response_received_at_ms": None}), "accepted")
+    add_record("valid_tier_c_decision_empty_strings", "Every open string \"\": admitted.",
+               make_record("tier_c_decision", {**tc, **{m: "" for m, f in KIND_BODIES["tier_c_decision"].items()
+                                                         if f == "open"}}), "accepted")
+    add_record("valid_tier_c_decision_open_strings_not_ascii",
+               "Open strings with spaces, a quotation mark (escaped in canonical form), a backslash, a line feed and "
+               "non-ASCII text.",
+               make_record("tier_c_decision", {**tc, "proposal_id": "p \"1\" \\ x", "operator_decision": "Approved yes",
+                                               "operator_response_channel": "sms\n+234 \u00e9\u4e2d",
+                                               "proposed_action": "Open Valve"}), "accepted")
+    add_record("valid_tier_c_decision_open_string_256_bytes",
+               "An open string of exactly 256 bytes between its quotes, in two-byte characters.",
+               make_record("tier_c_decision", {**tc, "operator_decision": "\u00e9" * 128}), "accepted")
+    add_record("valid_second_store_epoch", "The held record's record_id in another store epoch: another identity.",
+               make_record("reading", {**r, "value": "20"}, store_epoch=E2, record_id=7), "accepted")
+    add_record("valid_other_kind_same_record_id",
+               "The held record's record_id and epoch under another kind: another identity.",
+               make_record("install_status", record_id=7), "accepted")
+    add_record("accepted_again_same_digest",
+               "A record the receiver already holds under the same identity and digest: accepted again.",
+               HELD_RECORD, "accepted")
+
+    # Check 1: the envelope.
+    base = make_record("reading", record_id=12)
+
+    def resigned(**over: object) -> dict:
+        u = {k: v for k, v in base.items() if k != "signatures"}
+        u.update(over)
+        return sign_record(u, K_A2)
+    add_record("malformed_member_missing", "No store_epoch.",
+               {k: v for k, v in base.items() if k != "store_epoch"}, "malformed")
+    add_record("malformed_member_extra", "A member The record does not list: sent_at_ms.",
+               resigned(sent_at_ms=T), "malformed")
+    add_record("malformed_v_2", "v 2.", resigned(v=2), "malformed")
+    add_record("malformed_record_id_zero", "record_id 0: integers start at 1.", resigned(record_id=0), "malformed")
+    add_record("malformed_record_id_over", "record_id 2^53.", resigned(record_id=MAX_INT + 1), "malformed")
+    add_record("malformed_record_id_string", "record_id \"12\".", resigned(record_id="12"), "malformed")
+    add_record("malformed_record_id_fraction", "record_id written 12.0: canonical bytes keep the token, so the "
+               "record is malformed, not not_canonical.", resigned(record_id=Raw("12.0")), "malformed")
+    add_record("malformed_store_epoch_upper", "store_epoch in uppercase hexadecimal.",
+               resigned(store_epoch=E1.upper()), "malformed")
+    add_record("malformed_store_epoch_short", "store_epoch of 31 characters.", resigned(store_epoch=E1[:31]),
+               "malformed")
+    add_record("malformed_key_identity", "key_identity without its sha256: prefix.",
+               resigned(key_identity=K_A2.key_identity[7:]), "malformed")
+    add_record("malformed_device_id", "device_id holding a colon, outside node-state/v1's pattern.",
+               resigned(device_id="site-a:edge-01"), "malformed")
+    add_record("malformed_signatures_not_array", "signatures a string, not an array: check 1, not signature_invalid.",
+               {**base, "signatures": base["signatures"][0]}, "malformed")
+    add_record("malformed_body_not_object", "body an array.", resigned(body=[]), "malformed")
+
+    # Check 2.
+    add_record("unknown_kind", "kind app_notice, which this version does not define.",
+               sign_record(unsigned_record("app_notice", {"text": "hello"}), K_A2), "unknown_kind")
+    add_record("unknown_kind_sensor_status", "kind sensor_status, which this version does not define.",
+               sign_record(unsigned_record("sensor_status", {"sensor_id": "soil-moisture-01", "observed_at_ms": T,
+                                                             "status": "stale", "previous_status": "online"}),
+                           K_A2), "unknown_kind")
+    add_record("unknown_kind_before_body", "An unknown kind whose body is no object of any kind: check 2 refuses "
+               "before the body is judged.", sign_record(unsigned_record("app_notice", {}), K_A2), "unknown_kind")
+
+    # Check 3: each kind's body.
+    def bad(kind: str, name: str, note: str, **over: object) -> None:
+        add_record(f"malformed_{kind}_{name}", note, make_record(kind, {**TYPICAL[kind], **over}), "malformed")
+    bad("reading", "value_negative_zero", "value -0.", value="-0")
+    bad("reading", "value_negative_zero_fraction", "value -0.00.", value="-0.00")
+    bad("reading", "value_negative_zero_exponent", "value -0e3, a negative zero with an exponent.", value="-0e3")
+    bad("reading", "value_negative_zero_fraction_exponent", "value -0.0E+1, a negative zero with a fraction and an "
+        "exponent.", value="-0.0E+1")
+    bad("reading", "quality_negative_zero", "quality -0.", quality="-0")
+    bad("reading", "value_leading_zero", "value 01.", value="01")
+    bad("reading", "value_too_many_digits", "value with 21 integer digits.", value="1" * 21)
+    bad("reading", "value_too_many_fraction_digits", "value with 13 fraction digits.", value="1." + "1" * 13)
+    bad("reading", "value_exponent_empty", "value 2e: an exponent part with no digit.", value="2e")
+    bad("reading", "value_exponent_four_digits", "value 1e1000: an exponent of four digits.", value="1e1000")
+    bad("reading", "quality_exponent_four_digits", "quality 1e-1000: an exponent of four digits.",
+        quality="1e-1000")
+    bad("reading", "value_empty", "value \"\".", value="")
+    bad("reading", "value_number", "value a JSON number.", value=23)
+    bad("reading", "quality_number", "quality a JSON number.", quality=1)
+    bad("reading", "quality_not_decimal", "quality \"high\".", quality="high")
+    bad("reading", "unit_too_long", "unit of 17 characters.", unit="u" * 17)
+    bad("reading", "unit_bad_character", "unit holding a character outside its pattern.", unit="\u00b0C")
+    bad("reading", "observed_at_zero", "observed_at_ms 0: a time starts at 1.", observed_at_ms=0)
+    bad("reading", "producer_time_unknown_value", "producer_time outside its closed set.", producer_time="device")
+    bad("reading", "producer_time_null", "producer_time null: not nullable.", producer_time=None)
+    add_record("malformed_reading_quality_absent", "quality absent.",
+               make_record("reading", {k: v for k, v in TYPICAL["reading"].items() if k != "quality"}), "malformed")
+    add_record("malformed_reading_producer_time_absent", "producer_time absent.",
+               make_record("reading", {k: v for k, v in TYPICAL["reading"].items() if k != "producer_time"}),
+               "malformed")
+    bad("reading", "member_extra", "body with the runtime's metadata, which the kind does not carry.",
+        metadata="{}")
+    bad("install_status", "version_changed_no_previous", "version_changed with previous_version null.",
+        previous_version=None)
+    bad("install_status", "started_with_previous", "started with a previous_version.", transition="started")
+    bad("install_status", "transition_unknown", "transition installed, outside the closed set.",
+        transition="installed")
+    bad("install_status", "version_bad_character", "current_version holding a space.", current_version="2.6 0")
+    bad("action_log", "tier_e", "tier E.", tier="E")
+    bad("action_log", "executed_null", "executed null: not nullable.", executed=None)
+    add_record("malformed_action_log_outcome_absent", "outcome absent rather than null.",
+               make_record("action_log", {k: v for k, v in TYPICAL["action_log"].items() if k != "outcome"}),
+               "malformed")
+    bad("action_log", "action_taken_upper", "action_taken not a token.", action_taken="Open_Valve")
+    bad("action_log", "trigger_name_too_long", "trigger_name of 65 characters.", trigger_name="n" * 65)
+    bad("tier_c_decision", "created_at_negative", "created_at -1.", created_at=-1)
+    bad("tier_c_decision", "created_at_string", "created_at \"0\".", created_at="0")
+    bad("tier_c_decision", "approval_timeout_null", "approval_timeout_seconds null.", approval_timeout_seconds=None)
+    bad("tier_c_decision", "response_received_zero", "operator_response_received_at_ms 0: a time starts at 1.",
+        operator_response_received_at_ms=0)
+    bad("tier_c_decision", "open_string_257_bytes", "An open string of 257 bytes.", operator_decision="o" * 257)
+    bad("tier_c_decision", "open_string_258_bytes_two_byte_characters",
+        "An open string of 129 two-byte characters: 258 bytes in canonical form.",
+        operator_decision="\u00e9" * 129)
+    bad("tier_c_decision", "open_string_escapes_over_256_bytes",
+        "An open string of 129 quotation marks, 258 bytes in canonical form with their escapes.",
+        operator_decision='"' * 129)
+    bad("tier_c_decision", "open_string_not_string", "operator_decision a number.", operator_decision=1)
+    bad("tier_c_decision", "open_string_null", "proposal_id null.", proposal_id=None)
+    bad("tier_c_decision", "open_string_nul", "An open string holding U+0000.", operator_decision="a\x00b")
+    bad("tier_c_decision", "device_id_in_body", "The body repeats device_id.", device_id=DEV_A)
+    add_record("malformed_kind_presented_as_another",
+               "An install_status body under kind reading, signed so: a record of one kind never passes as "
+               "another, since its body breaks the other kind's shape.",
+               sign_record(unsigned_record("reading", TYPICAL["install_status"]), K_A2), "malformed")
+
+    # Checks 4 to 7.
+    add_record("not_owned", "The key is enrolled for the device to site-b; the request's credential is site-a's.",
+               make_record("reading", key=K_AO), "not_owned")
+    add_record("not_owned_key_revoked",
+               "The key is enrolled for the device to site-b and since revoked; the request's credential is "
+               "site-a's: check 4 refuses before check 5.", make_record("reading", key=K_AOR), "not_owned",
+               also=(5,))
+    add_record("not_owned_cleared_for_the_owner",
+               "The same record as not_owned under a credential for site-b, the site the key was enrolled at.",
+               make_record("reading", key=K_AO), "accepted", site=SITE_B)
+    add_record("key_not_enrolled", "key_identity names a key enrolled for no device.",
+               make_record("reading", key=K_U), "key_not_enrolled")
+    add_record("key_not_enrolled_for_this_device", "The key is enrolled for site-a-edge-03, not this device.",
+               make_record("reading", key=K_C1), "key_not_enrolled")
+    add_record("key_revoked", "A key enrolled for the device and since revoked.",
+               make_record("reading", key=K_AR), "key_revoked")
+    add_record("key_revoked_other_device", "A key enrolled for site-a-edge-03 and since revoked, as its own "
+               "device's record.", make_record("reading", key=K_C1, device=DEV_C, store_epoch=EC), "key_revoked")
+    u = unsigned_record("reading", TYPICAL["reading"], record_id=13)
+    add_record("signature_invalid_wrong_key", "Signed by another device's key than the one key_identity names.",
+               {**sign_record(u, K_B1), "key_identity": K_A2.key_identity}, "signature_invalid")
+    add_record("signature_invalid_other_kind_domain",
+               "A reading record signed under ori.record_relay.action_log.v1: the domain names another kind.",
+               sign_record(u, K_A2, domain=record_domain("action_log")), "signature_invalid")
+    add_record("signature_invalid_node_state_domain", "Signed under ori.node_state.v1.",
+               sign_record(u, K_A2, domain=NODE_STATE_DOMAIN), "signature_invalid")
+    add_record("signature_invalid_acceptance_domain", "Signed under ori.record_relay_acceptance.v1.",
+               sign_record(u, K_A2, domain=ACCEPTANCE_DOMAIN), "signature_invalid")
+    add_record("signature_invalid_no_suite_prefix",
+               "The bare message signed, without signature-suite/v1's signing input.",
+               sign_record(u, K_A2, suite_prefix=False), "signature_invalid")
+    good = sign_record(u, K_A2)
+    add_record("signature_invalid_body_changed", "value changed after signing.",
+               {**good, "body": {**good["body"], "value": "23.76"}}, "signature_invalid")
+    add_record("signature_invalid_suite_not_ed25519",
+               "A well-formed set of suite ed25519,ml-dsa-65, its ed25519 component over that suite's signing "
+               "input: the suite is not ed25519. The ml-dsa-65 component is filler of its length, never verified.",
+               sign_record(u, K_A2, extra_components=(("ml-dsa-65", filler("ml-dsa-65 filler", 3309)),)),
+               "signature_invalid")
+    sig = good["signatures"][0]
+    raw_sig = base64.b64decode(sig.split(":", 1)[1])
+    for name, note, sigs in (
+            ("set_empty", "signatures [].", []),
+            ("set_component_short", "The one component holds 63 bytes.", ["ed25519:" + b64(raw_sig[:63])]),
+            ("set_unknown_identifier", "The identifier is not in the registry of signature-suite/v1.",
+             ["ed448:" + b64(raw_sig)]),
+            ("set_base64_unpadded", "The base64 text without its padding.", [sig.rstrip("=")]),
+            ("set_component_twice", "ed25519 listed twice.", [sig, sig]),
+            ("set_not_a_string", "A component that is not a string.", [1])):
+        add_record(f"signature_invalid_{name}", f"{note} The set is not well formed under signature-suite/v1.",
+                   {**good, "signatures": sigs}, "signature_invalid")
+    add_record("signature_invalid_set_before_conflict",
+               "A held identity under another digest with a bad signature: check 6 refuses before check 7.",
+               {**make_record("reading", {**r, "value": "19.8"}, record_id=7), "signatures": [
+                   "ed25519:" + b64(bytes(64))]}, "signature_invalid", also=(7,))
+    add_record("conflict", "The receiver holds this identity under another digest.",
+               make_record("reading", {**r, "value": "19.6"}, record_id=7), "conflict")
+    add_record("conflict_other_key",
+               "The same identity and the same body as the held record, signed under the device's other enrolled "
+               "key: another digest.", make_record("reading", {**r, "value": "19.5"}, key=K_A1, record_id=7),
+               "conflict")
+    add_record("not_owned_before_conflict",
+               "Under the key enrolled to site-b, sent by site-a, and of a held identity under another digest: "
+               "check 4 wins.", make_record("reading", {**r, "value": "19.7"}, key=K_AO, record_id=7),
+               "not_owned", also=(7,))
+
+
+# --- batches -------------------------------------------------------------------------------------------------
+BATCH_CASES: list = []
+
+
+def batch_obj(records: list, device: str = DEV_A, **over: object) -> dict:
+    return {"v": 1, "device_id": device, "records": records, **over}
+
+
+def ident_value(v: object) -> object:
+    """An identity member's value: an integer token by its number, any other member by its decoded value."""
+    if isinstance(v, Raw) and INT_RE.fullmatch(v.text):
+        return int(v.text)
+    return ctext(v)
+
+
+def batch_shape(obj: dict) -> bool:
+    if set(obj) != BATCH_MEMBERS or obj["v"] != Raw("1") or not isinstance(obj["device_id"], str):
+        return False
+    recs = obj["records"]
+    if not isinstance(recs, list) or not 1 <= len(recs) <= MAX_RECORDS:
+        return False
+    seen = set()
+    for r in recs:
+        if not isinstance(r, dict) or r.get("device_id") != obj["device_id"]:
+            return False
+        if all(k in r for k in IDENTITY):
+            ident = tuple(ident_value(r[k]) for k in IDENTITY)
+            if ident in seen:
+                return False
+            seen.add(ident)
+    return True
+
+
+def sign_acceptance(unsigned: dict, key: Key, *, as_set: Key | None = None, domain: bytes = ACCEPTANCE_DOMAIN,
+                    ) -> dict:
+    sig = key.sign(signing_input(domain + b"\x00" + canonical(unsigned)))
+    return {"key_set_id": ks(as_set or key)["key_set_id"], "signature_set": ["ed25519:" + b64(sig)]}
+
+
+def acceptance_obj(device: str, entries: list, signers: list) -> dict:
+    unsigned = {"v": 1, "device_id": device, "entries": entries}
+    return {**unsigned, "signatures": [sign_acceptance(unsigned, k) for k in signers]}
+
+
+def entry_of(rec: dict) -> dict:
+    rid = rec["record_id"]
+    return {"kind": rec["kind"], "store_epoch": rec["store_epoch"],
+            "record_id": int(rid.text) if isinstance(rid, Raw) else rid, "record_digest": sha256_tag(canonical(rec))}
+
+
+def judge_batch(body: bytes, site: str, signers: list) -> dict:
+    if len(body) > MAX_BODY:
+        return {"check": 1, "status": 400, "outcome": "refused", "reason": ""}
+    obj = parse_object(body)
+    if obj is None or not batch_shape(obj):
+        return {"check": 6, "status": 400, "outcome": "refused", "reason": "malformed"}
+    if canonical(obj) != body:
+        return {"check": 6, "status": 400, "outcome": "refused", "reason": "not_canonical"}
+    entries, refused = [], []
+    for i, r in enumerate(obj["records"]):
+        outcome, _, _ = judge_record(r, site, HELD)
+        if outcome == "accepted":
+            entries.append(entry_of(r))
+        else:
+            refused.append({"index": i, "reason": outcome})
+    acc = canonical(acceptance_obj(obj["device_id"], entries, signers)) if entries else b""
+    answer = canonical({"acceptance_b64": b64(acc), "body_digest": sha256_tag(body), "outcome": "stored",
+                        "reason": "", "refused": refused, "v": 1})
+    assert len(answer) <= MAX_ANSWER
+    return {"check": None, "status": 200, "outcome": "stored", "reason": "", "accepted": entries,
+            "refused": refused, "answer": answer.decode("utf-8")}
+
+
+def add_batch(name: str, note: str, body: bytes, expect: str, *, site: str = SITE_A,
+              signers: tuple = (AK1,), size: int | None = None) -> dict:
+    verdict = judge_batch(body, site, list(signers))
+    got = verdict["outcome"] if verdict["outcome"] == "stored" else verdict["reason"] or "body_bound"
+    assert got == expect, (name, got, expect)
+    if size is not None:
+        assert len(body) == size, (name, len(body), size)
+    case = {"name": name, "note": note, "request_site": site,
+            "cloud_signing_key_sets": [ks(k)["key_set_id"] for k in signers], "size": len(body),
+            "body": body.decode("utf-8"), "body_digest": sha256_tag(body), "verdict": verdict}
+    BATCH_CASES.append(case)
+    return verdict
+
+
+def mixed_records(n: int, start: int = 100) -> list:
+    out = []
+    for i in range(n):
+        kind = KINDS[i % len(KINDS)]
+        body = dict(TYPICAL[kind])
+        if "observed_at_ms" in body:
+            body["observed_at_ms"] = T + i
+        out.append(make_record(kind, body, record_id=start + i))
+    return out
+
+
+def sized_action_logs(total: int) -> bytes:
+    """64 action_log records of the 128-character device, every member at its maximum length but sensor_id and
+    trigger_name, whose lengths are cut until the batch is exactly `total` bytes."""
+    def build(cuts: list) -> bytes:
+        recs = []
+        for i, (c_sid, c_tn) in enumerate(cuts):
+            body = {**max_body("action_log"), "sensor_id": "s" * (128 - c_sid), "trigger_name": "n" * (64 - c_tn),
+                    "timestamp": T + i}
+            recs.append(sign_record(unsigned_record("action_log", body, device=DEV_MAX, record_id=1000 + i,
+                                                    key=K_M), K_M))
+        return canonical(batch_obj(recs, device=DEV_MAX))
+    cuts = [[0, 0] for _ in range(MAX_RECORDS)]
+    excess = len(build(cuts)) - total
+    assert 0 <= excess <= 127 * MAX_RECORDS + 63 * MAX_RECORDS, excess
+    for i in range(MAX_RECORDS):
+        step = min(127, excess)
+        cuts[i][0] = step
+        excess -= step
+    for i in range(MAX_RECORDS):
+        step = min(63, excess)
+        cuts[i][1] = step
+        excess -= step
+    out = build(cuts)
+    assert len(out) == total, (len(out), total)
+    return out
+
+
+def batches_corpus() -> None:
+    one = make_record("reading", record_id=20)
+    add_batch("stored_one_record", "One reading record, accepted.", canonical(batch_obj([one])), "stored")
+    for kind in KINDS:
+        add_batch(f"stored_one_{kind}", f"One {kind} record, accepted.",
+                  canonical(batch_obj([make_record(kind, record_id=21)])), "stored")
+    add_batch("stored_64_records_mixed_kinds", "64 records of every kind, all accepted; entries in batch order.",
+              canonical(batch_obj(mixed_records(64))), "stored")
+    add_batch("stored_64_records_at_body_bound", "64 action_log records, the body exactly 65536 bytes.",
+              sized_action_logs(MAX_BODY), "stored", size=MAX_BODY)
+    max_tc = [sign_record(unsigned_record("tier_c_decision", max_body("tier_c_decision"), device=DEV_MAX,
+                                          store_epoch="f" * 32, record_id=MAX_INT - i, key=K_M), K_M)
+              for i in range(28)]
+    add_batch("stored_28_largest_tier_c_decisions",
+              "28 tier_c_decision records of 2312 bytes each: the most that fit the body bound, so a batch of the "
+              "largest records holds fewer than 64.", canonical(batch_obj(max_tc, device=DEV_MAX)), "stored")
+    add_batch("stored_one_record_two_key_sets", "One record, the acceptance signed by the current and next sets.",
+              canonical(batch_obj([one])), "stored", signers=(AK1, AK2))
+    add_batch("stored_one_record_four_key_sets", "One record, the acceptance signed by four key sets, the most.",
+              canonical(batch_obj([one])), "stored", signers=(AK1, AK2, AK3, AK4))
+    add_batch("stored_enrolled_key_not_current", "A record under the device's earlier enrolled key: accepted.",
+              canonical(batch_obj([make_record("reading", key=K_A1, record_id=22)])), "stored")
+    add_batch("stored_same_record_again", "A record the receiver holds under the same digest: accepted again, with "
+              "an acceptance signed again.", canonical(batch_obj([HELD_RECORD])), "stored")
+    add_batch("stored_site_b_credential_owns_key",
+              "A record under the key enrolled for the device to site-b, sent under site-b's credential: accepted.",
+              canonical(batch_obj([make_record("reading", key=K_AO, record_id=23)])), "stored", site=SITE_B)
+    r = TYPICAL["reading"]
+    refusals = [
+        make_record("reading", record_id=30),
+        sign_record(unsigned_record("app_notice", {"text": "hi"}, record_id=31), K_A2),
+        sign_record({**unsigned_record("reading", r, record_id=32), "v": 2}, K_A2),
+        make_record("reading", record_id=33, key=K_AO),
+        make_record("reading", record_id=34, key=K_U),
+        sign_record(unsigned_record("reading", r, record_id=35), K_A2, domain=record_domain("action_log")),
+        make_record("reading", record_id=36, key=K_AR),
+        make_record("reading", {**r, "value": "19.6"}, record_id=7),
+        make_record("install_status", record_id=37),
+        make_record("action_log", record_id=38, body={**TYPICAL["action_log"], "tier": "E"}),
+    ]
+    v = add_batch("stored_with_refusals",
+                  "Records accepted and refused in one batch, one for each reason of a record, each refused alone; "
+                  "the acceptance names the rest; every index named once, refused in ascending index.",
+                  canonical(batch_obj(refusals)), "stored")
+    assert [(x["index"], x["reason"]) for x in v["refused"]] == [
+        (1, "unknown_kind"), (2, "malformed"), (3, "not_owned"), (4, "key_not_enrolled"),
+        (5, "signature_invalid"), (6, "key_revoked"), (7, "conflict"), (9, "malformed")]
+    allbad = [make_record("reading", record_id=40, key=K_U), make_record("reading", record_id=41, key=K_AR)]
+    v = add_batch("stored_all_refused", "Every record refused: acceptance_b64 is \"\".",
+                  canonical(batch_obj(allbad)), "stored")
+    assert v["accepted"] == [] and json.loads(v["answer"])["acceptance_b64"] == ""
+    add_batch("stored_refused_first_and_last", "The first and the last record refused, the middle accepted.",
+              canonical(batch_obj([make_record("reading", record_id=42, key=K_U), make_record("reading", record_id=43),
+                                   make_record("reading", record_id=44, key=K_AR)])), "stored")
+    add_batch("stored_refusal_not_whole_batch", "A refused record does not refuse the batch: a batch of one record "
+              "under a key enrolled for no device is stored, with its refusal and an empty acceptance_b64.",
+              canonical(batch_obj([make_record("reading", record_id=45, key=K_U)])), "stored")
+    add_batch("stored_not_owned_other_site_credential",
+              "A record under the device's current key, sent under site-b's credential: refused not_owned.",
+              canonical(batch_obj([make_record("reading", record_id=46)])), "stored", site=SITE_B)
+
+    add_batch("body_bound_exceeded", "65537 bytes: refused at check 1, unauthenticated.",
+              sized_action_logs(MAX_BODY + 1), "body_bound", size=MAX_BODY + 1)
+    max_tc29 = [sign_record(unsigned_record("tier_c_decision", max_body("tier_c_decision"), device=DEV_MAX,
+                                            store_epoch="f" * 32, record_id=MAX_INT - i, key=K_M), K_M)
+                for i in range(29)]
+    add_batch("body_bound_exceeded_29_largest_tier_c_decisions",
+              "29 tier_c_decision records of 2312 bytes each, every one valid: the body is over 65536 bytes, "
+              "refused at check 1.", canonical(batch_obj(max_tc29, device=DEV_MAX)), "body_bound")
+    add_batch("malformed_65_records", "65 records.", canonical(batch_obj(mixed_records(65))), "malformed")
+    add_batch("malformed_no_records", "records [].", canonical(batch_obj([])), "malformed")
+    add_batch("malformed_records_not_array", "records an object.", canonical(batch_obj({})), "malformed")
+    add_batch("malformed_not_object", "The body is an array.", canonical([one]), "malformed")
+    add_batch("malformed_not_json", "The body is not JSON.", b"records", "malformed")
+    add_batch("malformed_two_objects", "Two JSON objects in the body.",
+              canonical(batch_obj([one])) + canonical(batch_obj([one])), "malformed")
+    add_batch("malformed_member_missing", "No v.", canonical({"device_id": DEV_A, "records": [one]}), "malformed")
+    add_batch("malformed_member_extra", "A member the batch does not have: sent_at_ms.",
+              canonical(batch_obj([one], sent_at_ms=T)), "malformed")
+    add_batch("malformed_v_2", "v 2.", canonical(batch_obj([one], v=2)), "malformed")
+    add_batch("malformed_v_fraction", "v written 1.0.", canonical(batch_obj([one])).replace(b'"v":1', b'"v":1.0'),
+              "malformed")
+    add_batch("malformed_device_id_not_string", "The batch's device_id a number.",
+              canonical(batch_obj([one], device=1)), "malformed")
+    add_batch("malformed_record_not_object", "A record that is a string.", canonical(batch_obj([one, "record"])),
+              "malformed")
+    add_batch("malformed_record_other_device",
+              "A record of site-a-edge-02 in a batch of site-a-edge-01: refused whole.",
+              canonical(batch_obj([one, make_record("reading", key=K_B1, device=DEV_B, store_epoch=EB)])),
+              "malformed")
+    add_batch("malformed_record_device_not_string", "A record whose device_id is a number.",
+              canonical(batch_obj([one, {**one, "device_id": 1}])), "malformed")
+    add_batch("malformed_record_device_absent", "A record with no device_id.",
+              canonical(batch_obj([one, {k: v for k, v in one.items() if k != "device_id"}])), "malformed")
+    dup = make_record("reading", {**r, "value": "24"}, record_id=20)
+    add_batch("malformed_duplicate_identity", "Two records of one identity, under different digests.",
+              canonical(batch_obj([one, dup])), "malformed")
+    add_batch("malformed_duplicate_identity_same_bytes", "The same record twice.",
+              canonical(batch_obj([one, one])), "malformed")
+    add_batch("malformed_duplicate_identity_not_adjacent", "Two records of one identity with another between.",
+              canonical(batch_obj([one, make_record("reading", record_id=21), dup])), "malformed")
+    add_batch("duplicate_identity_ruled_out_distinct_identities",
+              "Records that share three of the four identity members, each differing in one: no identity twice, "
+              "all accepted.", canonical(batch_obj([
+                  one, make_record("reading", record_id=21), make_record("reading", record_id=20, store_epoch=E2),
+                  make_record("install_status", record_id=20)])), "stored")
+    head, _, tail = canonical(batch_obj([one, dup])).rpartition(b'"kind":"reading"')
+    add_batch("malformed_duplicate_identity_by_escape",
+              "Two records of one identity, the second spelling its kind with an escape: equal values, so the batch "
+              "is malformed, not not_canonical.", head + b'"kind":"rea\\u0064ing"' + tail, "malformed")
+    add_batch("malformed_duplicate_member", "A record naming record_id twice.",
+              canonical(batch_obj([one])).replace(b'"record_id":20', b'"record_id":20,"record_id":20'),
+              "malformed")
+    add_batch("malformed_duplicate_member_by_escape", "A record naming kind twice, the second spelt with an escape.",
+              canonical(batch_obj([one])).replace(b'"kind":"reading"', b'"kind":"reading","k\\u0069nd":"reading"'),
+              "malformed")
+    add_batch("malformed_unpaired_surrogate", "A string holding an escape of an unpaired surrogate.",
+              canonical(batch_obj([one])).replace(b'"unit":"%"', b'"unit":"\\ud800"'), "malformed")
+    add_batch("malformed_byte_order_mark", "A byte order mark before the object.",
+              b"\xef\xbb\xbf" + canonical(batch_obj([one])), "malformed")
+    add_batch("not_canonical_whitespace", "Canonical bytes with a space after the first colon.",
+              canonical(batch_obj([one])).replace(b'":', b'": ', 1), "not_canonical")
+    add_batch("not_canonical_trailing_newline", "Canonical bytes then a line feed.",
+              canonical(batch_obj([one])) + b"\n", "not_canonical")
+    rec_text = canonical(one)
+    unsorted = rec_text.replace(b'{"body":', b'{"v":1,"body":', 1).replace(b',"v":1}', b"}")
+    assert unsorted != rec_text and len(unsorted) == len(rec_text)
+    add_batch("not_canonical_record_members_unsorted", "A record's members out of canonical order.",
+              canonical(batch_obj([one])).replace(rec_text, unsorted), "not_canonical")
+    add_batch("not_canonical_batch_members_unsorted", "The batch's members out of canonical order.",
+              b'{"v":1,"device_id":"%s","records":[%s]}' % (DEV_A.encode(), rec_text), "not_canonical")
+    add_batch("not_canonical_escape", "A string spelt with an escape canonical form does not use: \\u0025.",
+              canonical(batch_obj([one])).replace(b'"unit":"%"', b'"unit":"\\u0025"'), "not_canonical")
+    v = add_batch("stored_record_id_exponent_refused_malformed",
+                  "record_id spelt 2e1: canonical bytes keep a number token as written, so the batch is canonical "
+                  "and holds its shape; the record is refused malformed, alone.",
+                  canonical(batch_obj([one])).replace(b'"record_id":20', b'"record_id":2e1'), "stored")
+    assert [x["reason"] for x in v["refused"]] == ["malformed"]
+
+
+# --- acceptance-key registries -------------------------------------------------------------------------------
+REGISTRY_CASES: list = []
+REGISTRIES: dict[str, dict | None] = {}
+
+
+def registry_doc(*sets: dict, **over: object) -> dict:
+    return {"schema": REGISTRY_SCHEMA, "key_sets": list(sets), **over}
+
+
+def judge_registry(doc: object) -> tuple[str | None, dict | None]:
+    """*Acceptance keys*: the held key sets by key_set_id, or the rule that refuses the registry whole."""
+    if not isinstance(doc, dict) or set(doc) != {"schema", "key_sets"}:
+        return "members", None
+    if doc["schema"] != REGISTRY_SCHEMA:
+        return "schema", None
+    sets = doc["key_sets"]
+    if not isinstance(sets, list) or not 1 <= len(sets) <= MAX_KEY_SETS:
+        return "key_sets", None
+    held: dict = {}
+    seen_keys: set = set()
+    for s in sets:
+        if not isinstance(s, dict) or set(s) != {"key_set_id", "keys"} or not isinstance(s["key_set_id"], str):
+            return "members", None
+        keys = s["keys"]
+        if not isinstance(keys, list):
+            return "members", None
+        if len(keys) != 1:
+            return "keys", None
+        for k in keys:
+            if not isinstance(k, dict) or set(k) != {"alg", "public_key_hex"} or not isinstance(k["alg"], str):
+                return "members", None
+            if k["alg"] != "ed25519":
+                return "keys", None
+            if not (isinstance(k["public_key_hex"], str) and re.fullmatch(r"[0-9a-f]{64}", k["public_key_hex"])
+                    and admitted_public_key(bytes.fromhex(k["public_key_hex"]))):
+                return "public_key_hex", None
+        if s["key_set_id"] != key_set_id(keys):
+            return "key_set_id", None
+        if any(k["public_key_hex"] in seen_keys for k in keys):
+            return "shared_key", None
+        if s["key_set_id"] in held:
+            return "key_set_id_twice", None
+        seen_keys.update(k["public_key_hex"] for k in keys)
+        held[s["key_set_id"]] = s
+    return None, held
+
+
+def add_registry(name: str, note: str, doc: dict, expect: str | None) -> None:
+    data = canonical(doc)
+    refused, held = judge_registry(json.loads(data))
+    assert refused == expect, (name, refused, expect)
+    REGISTRIES[name] = held
+    case = {"name": name, "note": note, "registry": data.decode("utf-8")}
+    case["verdict"] = ({"outcome": "held", "key_set_ids": list(held)} if held is not None
+                       else {"outcome": "refused", "rule": refused})
+    REGISTRY_CASES.append(case)
+
+
+def off_curve_y() -> int:
+    """The smallest y from 2 that is the coordinate of no curve point."""
+    y = 2
+    while _recover_x(y, 0) is not None:
+        y += 1
+    return y
+
+
+def registries_corpus() -> None:
+    add_registry("current_only", "One key set: the current.", registry_doc(ks(AK1)), None)
+    add_registry("current_and_next", "Two key sets: the current and the next.", registry_doc(ks(AK1), ks(AK2)), None)
+    add_registry("refused_three_sets", "Three key sets.", registry_doc(ks(AK1), ks(AK2), ks(AK3)), "key_sets")
+    add_registry("refused_no_sets", "key_sets [].", registry_doc(), "key_sets")
+    add_registry("refused_key_sets_not_array", "key_sets an object.", {"schema": REGISTRY_SCHEMA, "key_sets": {}},
+                 "key_sets")
+    add_registry("refused_schema", "Another schema: the evidence authority keys' registry.",
+                 registry_doc(ks(AK1), schema="ori.evidence_authority_keys.v1"), "schema")
+    add_registry("refused_member_extra", "A member the registry does not list: generation.",
+                 registry_doc(ks(AK1), generation=1), "members")
+    add_registry("refused_member_missing", "No schema.", {"key_sets": [ks(AK1)]}, "members")
+    add_registry("refused_key_set_member_extra", "A key set with a status member.",
+                 registry_doc({**ks(AK1), "status": "current"}), "members")
+    add_registry("refused_key_set_member_missing", "A key set with no key_set_id.",
+                 registry_doc({"keys": ks(AK1)["keys"]}), "members")
+    add_registry("refused_key_member_extra", "A key object with a purpose member.",
+                 registry_doc({"key_set_id": key_set_id([{**keys_array(AK1)[0], "purpose": "acceptance"}]),
+                               "keys": [{**keys_array(AK1)[0], "purpose": "acceptance"}]}), "members")
+    add_registry("refused_key_set_id_mismatch", "A key_set_id that is not the SHA-256 of the set's keys.",
+                 registry_doc({"key_set_id": ks(AK2)["key_set_id"], "keys": ks(AK1)["keys"]}), "key_set_id")
+    add_registry("refused_key_set_id_uppercase", "A key_set_id whose hexadecimal digits are uppercase.",
+                 registry_doc({"key_set_id": "sha256:" + ks(AK1)["key_set_id"][7:].upper(), "keys": ks(AK1)["keys"]}),
+                 "key_set_id")
+    add_registry("refused_keys_empty", "keys [].", registry_doc({"key_set_id": key_set_id([]), "keys": []}), "keys")
+    two = keys_array(AK1) + keys_array(AK2)
+    add_registry("refused_keys_two_ed25519", "Two ed25519 keys in one set: an alg twice, and more than the one this "
+                 "version has.", registry_doc({"key_set_id": key_set_id(two), "keys": two}), "keys")
+    mlkeys = [{"alg": "ml-dsa-65", "public_key_hex": AK1.public.hex()}]
+    add_registry("refused_alg_not_ed25519", "A set whose one key is of the identifier ml-dsa-65.",
+                 registry_doc({"key_set_id": key_set_id(mlkeys), "keys": mlkeys}), "keys")
+    unk = [{"alg": "rsa", "public_key_hex": AK1.public.hex()}]
+    add_registry("refused_alg_unknown", "A set whose one key's alg is no signature-suite/v1 identifier.",
+                 registry_doc({"key_set_id": key_set_id(unk), "keys": unk}), "keys")
+
+    def one_key(pub: str) -> dict:
+        k = [{"alg": "ed25519", "public_key_hex": pub}]
+        return {"key_set_id": key_set_id(k), "keys": k}
+    p = _P
+    for name, note, pub in (
+            ("uppercase", "A public key spelt in uppercase hexadecimal.", AK1.public.hex().upper()),
+            ("short", "A public key of 62 hexadecimal digits.", AK1.public.hex()[:62]),
+            ("not_hex", "A public key of 64 characters that are not hexadecimal.", "z" * 64),
+            ("non_canonical_y", "y = p: a non-canonical encoding.", int.to_bytes(p, 32, "little").hex()),
+            ("off_curve", "A y that is the coordinate of no curve point.", int.to_bytes(off_curve_y(), 32,
+                                                                                          "little").hex()),
+            ("invalid_sign", "The identity's second encoding: x = 0 with bit 255 set.", "01" + "00" * 30 + "80"),
+            ("small_order_identity", "The identity point's encoding.", "01" + "00" * 31),
+            ("small_order_two", "The point of order 2.", int.to_bytes(p - 1, 32, "little").hex()),
+            ("small_order_four", "A point of order 4.", "00" * 32),
+            ("small_order_eight", "A point of order 8.",
+             "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05")):
+        add_registry(f"refused_public_key_{name}", note, registry_doc(one_key(pub)), "public_key_hex")
+    for name, note, pub in (
+            ("mixed_order_base_plus_two", "The base point plus the point of order 2: of mixed order, "
+             "ed25519-key-admission/v1 clause mixed_order.",
+             "9599999999999999999999999999999999999999999999999999999999999999"),
+            ("mixed_order_base_plus_eight", "The base point plus a point of order 8: of mixed order.",
+             "da99e28ba529cdde35a25fba9059e78ecaee239f99755b9b1aa4f65df00803e2")):
+        add_registry(f"refused_public_key_{name}", note, registry_doc(one_key(pub)), "public_key_hex")
+    add_registry("refused_public_key_number", "public_key_hex a number.",
+                 registry_doc({"key_set_id": ks(AK1)["key_set_id"], "keys": [{"alg": "ed25519", "public_key_hex": 1}]}),
+                 "public_key_hex")
+    add_registry("refused_same_key_set_twice", "One key set listed twice: its key_set_id twice, and its one public key "
+                 "in two sets. With one key a set, the two rules cannot be broken apart.",
+                 registry_doc(ks(AK1), ks(AK1)), "shared_key")
+    add_registry("refused_one_bad_set_of_two", "A valid current set and a next set whose key_set_id is wrong: the "
+                 "whole registry is refused.",
+                 registry_doc(ks(AK1), {"key_set_id": ks(AK1)["key_set_id"], "keys": ks(AK2)["keys"]}), "key_set_id")
+
+
+# --- acceptances ---------------------------------------------------------------------------------------------
+ACCEPTANCE_CASES: list = []
+ACC_RECORDS = [make_record("reading", record_id=50), make_record("action_log", record_id=51)]
+ACC_ENTRIES = [entry_of(x) for x in ACC_RECORDS]
+ACC_UNSIGNED = {"v": 1, "device_id": DEV_A, "entries": ACC_ENTRIES}
+
+
+def judge_acceptance(data: bytes, registry: dict | None) -> tuple[bool, str | None]:
+    """*Verifying an acceptance*, at the suite ed25519, for the held sets."""
+    if registry is None:
+        return False, "registry_refused"
+    obj = parse_object(data)
+    if obj is None or canonical(obj) != data or set(obj) != {"v", "device_id", "entries", "signatures"}:
+        return False, "form"
+    if obj["v"] != Raw("1") or not (isinstance(obj["device_id"], str) and DEVICE_RE.fullmatch(obj["device_id"])):
+        return False, "form"
+    if not isinstance(obj["entries"], list):
+        return False, "form"
+    for e in obj["entries"]:
+        if not (isinstance(e, dict) and set(e) == {"kind", "store_epoch", "record_id", "record_digest"}
+                and e["kind"] in KIND_BODIES and isinstance(e["store_epoch"], str)
+                and EPOCH_RE.fullmatch(e["store_epoch"]) and is_int(e["record_id"], 1)
+                and isinstance(e["record_digest"], str) and HASH_RE.fullmatch(e["record_digest"])):
+            return False, "form"
+    sigs = obj["signatures"]
+    if not isinstance(sigs, list) or not 1 <= len(sigs) <= MAX_SIGNATURE_ENTRIES:
+        return False, "form"
+    ids = []
+    for s in sigs:
+        if not (isinstance(s, dict) and set(s) == {"key_set_id", "signature_set"}
+                and isinstance(s["key_set_id"], str) and HASH_RE.fullmatch(s["key_set_id"])):
+            return False, "form"
+        ids.append(s["key_set_id"])
+    if len(set(ids)) != len(ids):
+        return False, "form"
+    unsigned = {k: v for k, v in obj.items() if k != "signatures"}
+    message = ACCEPTANCE_DOMAIN + b"\x00" + canonical(unsigned)
+    any_held = False
+    for s in sigs:
+        held = registry.get(s["key_set_id"])
+        if held is None:
+            continue
+        any_held = True
+        parsed = suite_set_ok(s["signature_set"])
+        if parsed is None or parsed[0] != SUITE or not ed25519_verifies(
+                bytes.fromhex(held["keys"][0]["public_key_hex"]), parsed[1]["ed25519"], signing_input(message)):
+            return False, "rule_2"
+    if not any_held:
+        return False, "rule_3"
+    return True, None
+
+
+def add_acceptance(name: str, note: str, data: bytes, registry: str, expect: str | None,
+                   queries: tuple = ()) -> None:
+    ok, why = judge_acceptance(data, REGISTRIES[registry])
+    assert (None if ok else why) == expect, (name, ok, why, expect)
+    case = {"name": name, "note": note, "registry": registry, "pinned_suite": SUITE,
+            "acceptance": data.decode("utf-8"), "acceptance_b64": b64(data)}
+    if ok:
+        obj = json.loads(data)
+        case["verdict"] = {"outcome": "verified", "covers": [
+            {**identity(x), "record_digest": record_digest(x),
+             "covered": obj["device_id"] == x["device_id"] and entry_of(x) in obj["entries"], "why": w}
+            for x, w in queries]}
+    else:
+        case["verdict"] = {"outcome": "not_verified", "rule": why}
+    ACCEPTANCE_CASES.append(case)
+
+
+def acceptances_corpus() -> None:
+    def signed(*entries: dict) -> bytes:
+        return canonical({**ACC_UNSIGNED, "signatures": list(entries)})
+    s1, s2, s3, s4 = (sign_acceptance(ACC_UNSIGNED, k) for k in ACCEPTANCE_KEYS)
+    other_digest = make_record("reading", {**TYPICAL["reading"], "value": "1"}, record_id=50)
+    not_listed = make_record("reading", record_id=52)
+    other_device = make_record("reading", key=K_B1, device=DEV_B, store_epoch=E1, record_id=50)
+    queries = ((ACC_RECORDS[0], "listed with its digest"), (ACC_RECORDS[1], "listed with its digest"),
+               (other_digest, "an entry's identity under another digest"), (not_listed, "not listed"),
+               (other_device, "another device's record with an entry's kind, store_epoch and record_id"))
+    add_acceptance("verified_one_entry", "One signature entry, under the one held set.", signed(s1),
+                   "current_only", None, queries)
+    add_acceptance("verified_two_entries", "Signed by the current and the next set, both held.",
+                   signed(s1, s2), "current_and_next", None, queries[:2])
+    add_acceptance("verified_four_entries_unpinned_ignored",
+                   "Four signature entries, the most an acceptance has; two under sets the registry does not hold, "
+                   "ignored.", signed(s3, s1, s4, s2), "current_and_next", None, queries[:1])
+    bad3 = {**s3, "signature_set": ["ed25519:" + b64(bytes(64))]}
+    add_acceptance("verified_unpinned_entry_failing_ignored",
+                   "An entry under an unheld set whose signature fails is ignored; the held entry verifies.",
+                   signed(bad3, s1), "current_only", None, queries[:1])
+    add_acceptance("not_verified_only_unpinned", "Only entries under sets the registry does not hold.",
+                   signed(s3, s4), "current_only", "rule_3")
+    bad2 = sign_acceptance({**ACC_UNSIGNED, "entries": ACC_ENTRIES[:1]}, AK2)
+    add_acceptance("not_verified_pinned_entry_fails",
+                   "The current set's entry verifies; the next set's, also held, was made over other entries: the "
+                   "whole acceptance is refused.", signed(s1, bad2), "current_and_next", "rule_2")
+    add_acceptance("not_verified_pinned_entry_wrong_key",
+                   "The next set's key_set_id over a signature by the current set's key.",
+                   signed(s1, sign_acceptance(ACC_UNSIGNED, AK1, as_set=AK2)), "current_and_next", "rule_2")
+    add_acceptance("not_verified_pinned_entry_malformed_set", "The next set's signature_set holds 63 bytes.",
+                   signed(s1, {**s2, "signature_set": ["ed25519:" + b64(bytes(63))]}), "current_and_next", "rule_2")
+    mixed = {**s2, "signature_set": s2["signature_set"] + ["ml-dsa-65:" + b64(filler("acc ml-dsa-65", 3309))]}
+    add_acceptance("not_verified_pinned_entry_other_suite",
+                   "The next set's signature_set is of suite ed25519,ml-dsa-65, not the pinned ed25519.",
+                   signed(s1, mixed), "current_and_next", "rule_2")
+    add_acceptance("not_verified_record_domain", "The one held entry signed under a record's domain.",
+                   signed(sign_acceptance(ACC_UNSIGNED, AK1, domain=record_domain("reading"))), "current_only",
+                   "rule_2")
+    tampered = canonical({**ACC_UNSIGNED, "entries": ACC_ENTRIES + [entry_of(not_listed)], "signatures": [s1]})
+    add_acceptance("not_verified_entry_added", "An entry added after signing.", tampered, "current_only", "rule_2")
+    add_acceptance("not_verified_five_signature_entries", "Five signature entries.",
+                   signed(s1, s2, s3, s4, {**s4, "key_set_id": sha256_tag(b"unheld")}), "current_only", "form")
+    add_acceptance("not_verified_key_set_id_twice", "One key_set_id twice.", signed(s1, s1), "current_only", "form")
+    add_acceptance("not_verified_not_canonical", "The acceptance with a space after its first comma.",
+                   signed(s1).replace(b",", b", ", 1), "current_only", "form")
+
+    def resigned_acc(**over: object) -> bytes:
+        u = {**ACC_UNSIGNED, **over}
+        return canonical({**u, "signatures": [sign_acceptance(u, AK1)]})
+    add_acceptance("not_verified_v_2", "v 2, signed under the held set.", resigned_acc(v=2), "current_only", "form")
+    add_acceptance("not_verified_device_id_pattern", "device_id outside its pattern, signed under the held set.",
+                   resigned_acc(device_id="site-a:edge-01"), "current_only", "form")
+    add_acceptance("not_verified_entry_member_extra", "An entry with a sent_at_ms member, signed under the held set.",
+                   resigned_acc(entries=[{**ACC_ENTRIES[0], "sent_at_ms": T}]), "current_only", "form")
+    add_acceptance("not_verified_entry_member_missing", "An entry with no record_digest, signed under the held set.",
+                   resigned_acc(entries=[{k: v for k, v in ACC_ENTRIES[0].items() if k != "record_digest"}]),
+                   "current_only", "form")
+    add_acceptance("not_verified_entry_record_id_string", "An entry whose record_id is a string, signed under the "
+                   "held set.", resigned_acc(entries=[{**ACC_ENTRIES[0], "record_id": "50"}]), "current_only", "form")
+    add_acceptance("not_verified_entry_digest_uppercase", "An entry whose record_digest is in uppercase "
+                   "hexadecimal, signed under the held set.",
+                   resigned_acc(entries=[{**ACC_ENTRIES[0], "record_digest": "sha256:" +
+                                          ACC_ENTRIES[0]["record_digest"][7:].upper()}]), "current_only", "form")
+    add_acceptance("not_verified_no_signature_entries", "signatures [].",
+                   canonical({**ACC_UNSIGNED, "signatures": []}), "current_only", "form")
+    add_acceptance("not_verified_signature_entry_member_extra", "A signature entry with a status member.",
+                   signed({**s1, "status": "current"}), "current_only", "form")
+    add_acceptance("not_verified_signature_entry_set_empty", "The held set's signature_set [].",
+                   signed({**s1, "signature_set": []}), "current_only", "rule_2")
+    add_acceptance("not_verified_signature_entry_set_unknown_identifier",
+                   "The held set's signature_set under an identifier of no suite.",
+                   signed({**s1, "signature_set": ["ed448:" + b64(bytes(64))]}), "current_only", "rule_2")
+    add_acceptance("not_verified_registry_refused", "The release's registry is refused, so nothing verifies.",
+                   signed(s1), "refused_three_sets", "registry_refused")
+
+
+# --- bounds the corpus shows ---------------------------------------------------------------------------------
+def bounds() -> dict:
+    rec = max_record("tier_c_decision")
+    entries = [{**entry_of(rec), "record_id": MAX_INT - i} for i in range(MAX_RECORDS)]
+    acc = canonical(acceptance_obj(DEV_MAX, entries, list(ACCEPTANCE_KEYS)))
+    answer = canonical({"acceptance_b64": b64(acc), "body_digest": sha256_tag(b""), "outcome": "stored",
+                        "reason": "", "refused": [], "v": 1})
+    assert len(answer) <= MAX_ANSWER
+    sizes = {k: len(canonical(max_record(k))) for k in KINDS}
+    for k, n in STATED_MAX_SIZE.items():
+        assert sizes[k] == n or (k == "install_status" and sizes[k] < n), (k, sizes[k], n)
+    return {"max_record_bytes": sizes, "stated_max_record_bytes": STATED_MAX_SIZE,
+            "max_acceptance_bytes": len(acc), "max_answer_bytes": len(answer), "answer_bound": MAX_ANSWER,
+            "body_bound": MAX_BODY, "max_records": MAX_RECORDS, "max_signature_entries": MAX_SIGNATURE_ENTRIES,
+            "max_key_sets": MAX_KEY_SETS}
+
+
+def build() -> dict:
+    for g in (RECORD_CASES, BATCH_CASES, REGISTRY_CASES, ACCEPTANCE_CASES):
+        g.clear()
+    records_corpus()
+    batches_corpus()
+    registries_corpus()
+    acceptances_corpus()
+    for g in (RECORD_CASES, BATCH_CASES, REGISTRY_CASES, ACCEPTANCE_CASES):
+        names = [c["name"] for c in g]
+        assert len(names) == len(set(names)), "case names are unique within a group"
+    return {
+        "contract": "gateway-cloud-hop/v2",
+        "section": "Record relay",
+        "description": {
+            "keys": ("Ed25519 test keys, each seed the SHA-256 of the ASCII bytes "
+                     "`ori.gateway_cloud_hop.relay.vectors.v1`, one NUL byte, then its label. report_keys are "
+                     "runtimes' report keys, with their key_identity; acceptance_key_sets are the cloud service's, "
+                     "each one set of one ed25519 key, with its key_set_id. Test keys only."),
+            "receiver": ("The cloud service's state shared by every records and batches case: its report-key "
+                         "enrolments under alert-delivery/v2 Key trust (device, key, owner site, revision, "
+                         "revoked), and the records it already holds, by identity and digest."),
+            "records": ("One record as its canonical bytes, judged under Record relay Verifying checks 1 to 7 for "
+                        "the site the request's credential is registered to. An accepted record names its "
+                        "record_digest and the signature-suite/v1 signing input its one component signs; a "
+                        "refused one names its check and reason, and `also` lists the later checks it would also "
+                        "fail. A case named *_at_maximum_size has every member at its maximum length, and `size` is "
+                        "the size Record kinds Size states."),
+            "batches": ("One record_relay body, with the cloud service's verdict: refused whole at check 1 (the "
+                        "body bound, unauthenticated, reason \"\") or check 6 (malformed or not_canonical); or "
+                        "stored, with each accepted record's acceptance entry, each refused record's index and "
+                        "reason, and the exact 200 answer, whose acceptance is signed by the key sets "
+                        "cloud_signing_key_sets names, in that order."),
+            "registries": ("ori.record_acceptance_keys.v1 documents, held, with the key_set_ids held, or refused "
+                           "whole, with the rule of Acceptance keys that refuses them. The contract names only "
+                           "shared_key; every other `rule` is this corpus's label for the table row broken."),
+            "acceptances": ("Acceptance bytes a runtime judges under Verifying an acceptance at the pinned suite "
+                            "ed25519 and the registry case `registry` names: verified, with which records it "
+                            "covers, or not_verified with `rule`: form, rule_2 (an entry under a held set fails), "
+                            "rule_3 (no entry under a held set) or registry_refused. These labels are this "
+                            "corpus's, not reasons the contract names."),
+        },
+        "constants": {
+            "path": "/v1/gateway/record-relay",
+            "record_domains": {k: record_domain(k).decode("ascii") for k in KINDS},
+            "acceptance_domain": ACCEPTANCE_DOMAIN.decode("ascii"),
+            "suite_domain": SUITE_DOMAIN.decode("ascii"), "suite": SUITE, "registry_schema": REGISTRY_SCHEMA,
+            "kind_bodies": KIND_BODIES, "closed_sets": {k: list(v) for k, v in CLOSED.items()},
+            "decimal_pattern": DECIMAL_RE.pattern, "quality_range": ["0", "1"],
+            "bounds": bounds(),
+        },
+        "keys": {"report_keys": [k.entry() for k in REPORT_KEYS],
+                 "acceptance_key_sets": [{**k.entry(), **ks(k)} for k in ACCEPTANCE_KEYS]},
+        "receiver": {"enrolments": ENROLMENTS, "held": HELD},
+        "records": RECORD_CASES,
+        "batches": BATCH_CASES,
+        "registries": REGISTRY_CASES,
+        "acceptances": ACCEPTANCE_CASES,
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main(argv: list[str]) -> int:
+    data = render()
+    if argv[1:] == ["--check"]:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
