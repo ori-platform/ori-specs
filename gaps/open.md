@@ -602,14 +602,14 @@ detached metadata, and the signed digest read. No consumer implements it yet.
 
   Remaining: the `runtime_reachable` switchover, sequenced last because it
   changes when a physical backstop is allowed to act; hardware-in-the-loop
-  evidence for the broker-alive/runtime-dead case; and the safe-maintenance
-  lifecycle. Until that lifecycle exists, firmware-commands/v2 permits the
-  switchover and requires an installation that gates an unattended load on
-  liveness to perform no capability transition without a person at the load
-  or the load held safe by means outside the device. A device that gates its
+  evidence for the broker-alive/runtime-dead case. No contract defines an
+  unattended path through a capability transition; firmware-commands/v2 permits
+  the switchover and instead requires an installation that gates an unattended
+  load on liveness to perform no capability transition without a person at the
+  load or the load held safe by means outside the device. A device that gates its
   interlock on liveness also needs a decided way to clear a latched trip,
   which this contract does not define.
-  Tracked in the device firmware and `ori-specs`.
+  Tracked in the device firmware and `ori-specs` #916.
 
 ## firmware-commands/v1 protocol targets
 
