@@ -593,6 +593,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-api | v2 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit pending |
 | gateway-api | v3 | `draft` | `amendable` | — |
 | gateway-cloud-hop | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
+| gateway-cloud-hop | v2 | `draft` | `amendable` | — |
 | gateway-config | v1 | `draft` | `frozen` | conservative-baseline, gateway `a2e462d`, 2026-06-09; audit complete |
 | gateway-config | v2 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
 | gateway-config | v3 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
