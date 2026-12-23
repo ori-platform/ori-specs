@@ -630,7 +630,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-release-bundle | v3 | `draft` | `amendable` | — |
 | runtime-telemetry | v1 | `draft` | `frozen` | shipment, runtime `aa970be`, 2026-07-10; audit complete |
 | runtime-telemetry | v2 | `draft` | `frozen` | shipment, runtime `f87be13`, 2026-09-16; audit complete |
-| runtime-telemetry | v3 | `draft` | `amendable` | — |
+| runtime-telemetry | v3 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit pending |
+| runtime-telemetry | v4 | `draft` | `amendable` | — |
 | safety-profile | v1 | `draft` | `frozen` | shipment, runtime `5d14895`, 2026-09-07; audit complete |
 | safety-profile | v2 | `draft` | `amendable` | — |
 | safety-qualification-fixture | v1 | `draft` | `amendable` | — |
