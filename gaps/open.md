@@ -164,7 +164,7 @@ detached metadata, and the signed digest read. No consumer implements it yet.
 - **The installers (the CLI and the SDK)** do not apply its response rules or
   the metadata header's client refusals before verifying under signing/v2.
 - **The cloud service** does not read the digest read; it depends on
-  signing/v3's `skill_digest` purpose (#548), which no Hub signs yet.
+  signing/v3's `skill_digest` purpose, which no Hub signs yet.
 
 ## runtime-release-bundle/v1 implementation target
 
