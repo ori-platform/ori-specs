@@ -105,7 +105,7 @@ whole contract.
 | Runtime release bundle/install (signature suite) | [runtime-release-bundle/v3.md](runtime-release-bundle/v3.md) | `draft` | none recorded | `amendable` |
 | Runtime telemetry HTTP export | [runtime-telemetry/v1.md](runtime-telemetry/v1.md) | `draft` | producer (runtime) `shipped` in v2.0.0, `unassessed` | `frozen` (2026-07-10), audit `complete` |
 | Runtime telemetry HTTP export | [runtime-telemetry/v2.md](runtime-telemetry/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.10, `unassessed` | `frozen` (2026-09-16), audit `complete` |
-| Runtime telemetry HTTP export | [runtime-telemetry/v3.md](runtime-telemetry/v3.md) | `draft` | producer (runtime) `shipped` in v2.5.1, `unassessed` | `frozen` (2026-12-07), audit `pending` |
+| Runtime telemetry HTTP export | [runtime-telemetry/v3.md](runtime-telemetry/v3.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `pending` |
 | Runtime telemetry HTTP export (next) | [runtime-telemetry/v4.md](runtime-telemetry/v4.md) | `draft` | none recorded | `amendable` |
 | Safety profile | [safety-profile/v1.md](safety-profile/v1.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.8, `unassessed` | `frozen` (2026-09-07), audit `complete` |
 | Safety profile (next) | [safety-profile/v2.md](safety-profile/v2.md) | `draft` | none recorded | `amendable` |
