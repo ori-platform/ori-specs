@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the signing-domain corpora of the device key.
+
+Shares no code with scripts/generate-device-key-domain-vectors. Every
+signature is verified with this script's own affine Ed25519 arithmetic,
+cofactorless with strict decoding as ed25519-verification/v1 requires, and
+every canonical byte string, `manifest_hash` and `anchor_epoch_id` is
+recomputed with its own serializer. Read from the contracts:
+
+- the domains and their byte lengths from the tables of
+  firmware-telemetry/v3.md Device Key Domains and firmware-command-result/v1.md
+  Signing domain; the preimage form, the member and its one value, and the
+  `invalid_device_key_domains` refusal from firmware-telemetry/v3.md;
+- the refusal list each contract's corpus paragraph gives, and its digest pin;
+- the runtime key's domains from firmware-commands/v2.md, which none may equal;
+- the `anchor_epoch_id` preimage from device-provisioning/v2.md;
+- each signed object's source: the accepted cases of the envelope, fault,
+  manifest and command-result corpora, or the maintenance lifecycle event
+  example of firmware-telemetry/v3.md.
+
+Each case is judged by a verifier model that selects the form from the
+declaration alone: a manifest by whether it carries the member, every other
+message by its context's accepted manifest. An accepted case fails no check;
+a refusal fails exactly the check its reason names, and its signature is the
+declared signer's over the declared preimage.
+
+    python3 scripts/check-device-key-domain-vectors
+    python3 scripts/check-device-key-domain-vectors --mutations
+
+`--mutations` corrupts the corpora, the contract text and this script's model
+in turn; every mutant must be refused.
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+from typing import Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+DOCS = {
+    "ft3": ROOT / "firmware-telemetry" / "v3.md",
+    "fcr": ROOT / "firmware-command-result" / "v1.md",
+    "fc2": ROOT / "firmware-commands" / "v2.md",
+    "dp2": ROOT / "device-provisioning" / "v2.md",
+}
+CORPORA = {
+    "ft3": ROOT / "firmware-telemetry" / "signing-domain-vectors-v3.json",
+    "fcr": ROOT / "firmware-command-result" / "signing-domain-vectors-v1.json",
+}
+SOURCES = {
+    "envelope": ROOT / "firmware-telemetry" / "envelope-vectors-v2.json",
+    "fault": ROOT / "firmware-telemetry" / "fault-vectors-v3.json",
+    "manifest": ROOT / "firmware-telemetry" / "manifest-vectors-v3.json",
+    "command_result": ROOT / "firmware-command-result" / "command-result-vectors-v1.json",
+}
+
+
+class Failure(Exception):
+    pass
+
+
+# --- Ed25519, affine, cofactorless, strict ------------------------------------------
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = (-121665 * pow(121666, -1, P)) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+
+
+def _add(a: tuple[int, int], b: tuple[int, int]) -> tuple[int, int]:
+    (x1, y1), (x2, y2) = a, b
+    t = D * x1 * x2 * y1 * y2 % P
+    return ((x1 * y2 + x2 * y1) * pow(1 + t, -1, P) % P,
+            (y1 * y2 + x1 * x2) * pow(1 - t, -1, P) % P)
+
+
+def _mul(k: int, point: tuple[int, int]) -> tuple[int, int]:
+    out = (0, 1)
+    while k:
+        if k & 1:
+            out = _add(out, point)
+        point = _add(point, point)
+        k >>= 1
+    return out
+
+
+def _decode(raw: bytes) -> tuple[int, int] | None:
+    y = int.from_bytes(raw, "little")
+    sign = y >> 255
+    y &= (1 << 255) - 1
+    if y >= P:
+        return None
+    u, v = (y * y - 1) % P, (D * y * y + 1) % P
+    x = u * pow(v, 3, P) * pow(u * pow(v, 7, P), (P - 5) // 8, P) % P
+    if v * x * x % P == (-u) % P:
+        x = x * SQRT_M1 % P
+    elif v * x * x % P != u:
+        return None
+    if x == 0 and sign:
+        return None
+    if x & 1 != sign:
+        x = P - x
+    return x, y
+
+
+def _encode(point: tuple[int, int]) -> bytes:
+    x, y = point
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+_BY = 4 * pow(5, -1, P) % P
+BASE = _decode(_BY.to_bytes(32, "little"))
+assert BASE is not None
+
+
+def public_from_seed(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _encode(_mul(a, BASE))
+
+
+def verify(public: bytes, message: bytes, signature: bytes) -> bool:
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    a, r = _decode(public), _decode(signature[:32])
+    s = int.from_bytes(signature[32:], "little")
+    if a is None or r is None or s >= L:
+        return False
+    k = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), "little") % L
+    return _mul(s, BASE) == _add(r, _mul(k, a))
+
+
+# --- canonical bytes, this script's own --------------------------------------------
+
+def canon(value: object) -> str:
+    if isinstance(value, dict):
+        return "{" + ",".join(canon(k) + ":" + canon(value[k]) for k in sorted(value)) + "}"
+    if isinstance(value, list):
+        return "[" + ",".join(canon(v) for v in value) + "]"
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if value is None:
+        return "null"
+    if isinstance(value, str):
+        out = ['"']
+        for ch in value:
+            if ch in '"\\':
+                out.append("\\" + ch)
+            elif ord(ch) < 0x20:
+                out.append({"\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b",
+                            "\f": "\\f"}.get(ch, "\\u%04x" % ord(ch)))
+            else:
+                out.append(ch)
+        return "".join(out) + '"'
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    raise Failure(f"no canonical form for {value!r}")
+
+
+def cbytes(value: object) -> bytes:
+    return canon(value).encode("utf-8")
+
+
+def digest_id(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+# --- the model, from the contracts ------------------------------------------------
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
+
+
+def section(text: str, heading: str) -> str:
+    """The text under a heading line, up to the next heading of the same or higher level."""
+    level = heading.split(" ", 1)[0]
+    start = text.find("\n" + heading + "\n")
+    if start < 0:
+        raise Failure(f"no section {heading!r}")
+    body = text[start + len(heading) + 2:]
+    stop = re.search(rf"^#{{1,{len(level)}}} ", body, re.M)
+    return body if stop is None else body[:stop.start()]
+
+
+# Each table's rows, by the first words of their Purpose cell, to the purpose name.
+ROWS = {
+    "ft3": (("### Device Key Domains", "Capability manifest", "manifest"),
+            ("### Device Key Domains", "Reading envelope", "envelope"),
+            ("### Device Key Domains", "Fault event", "fault"),
+            ("### Device Key Domains", "Maintenance lifecycle event", "maintenance_event")),
+    "fcr": (("### Signing domain", "Command result", "command_result"),),
+}
+# Where each contract's corpus paragraph, its refusal list and its digest pin are.
+CORPUS_SECTIONS = {"ft3": "## Golden Vectors", "fcr": "## Golden vectors"}
+CORPUS_NAMES = {"ft3": "signing-domain-vectors-v3.json", "fcr": "signing-domain-vectors-v1.json"}
+# The five signatures each refusal list names, by the words that begin each bullet, as
+# (signer role, preimage form, context).
+REFUSAL_FORMS = (
+    ("over the object bytes alone, under the declaring", ("right", "bare", "declaring")),
+    ("in another purpose's domain, under the declaring", ("right", "cross_domain", "declaring")),
+    ("over the purpose's domain and the object bytes with no NUL", ("right", "domain_without_nul",
+                                                                     "declaring")),
+    ("a rogue key in the purpose's domain, under the declaring", ("rogue", "domain", "declaring")),
+    ("that does not declare the member", ("right", "domain", "not_declaring")),
+)
+# firmware-command-result/v1 refers to the telemetry corpus's list rather than repeating it.
+REFERS = {"fcr": "with the same accepted cases and refusals, and the same two manifests as contexts"}
+
+# The sentences that make binding the rules this checker's own code evaluates, each beside
+# its inversion. A pin guards an edit to its own sentence; it cannot detect a contradicting
+# sentence added elsewhere, so contract review remains necessary.
+NORMATIVE_CLAUSES = (
+    ("ft3", "It never tries another domain or the object bytes alone, before or after a failure.",
+     "It may try another domain or the object bytes alone after a failure."),
+    ("ft3", "A signature that does not verify in the form selected below is "
+            "`signature_verification_failed`, whatever other preimage it verifies over.",
+     "A signature that does not verify in the form selected below is "
+     "`signature_verification_failed`, unless another preimage verifies."),
+    ("ft3", "A receiver verifies a manifest that carries `device_key_domains` in the manifest "
+            "domain, and one that does not over its bytes alone.",
+     "A receiver verifies a manifest in the manifest domain."),
+    ("ft3", "A receiver verifies an envelope, a fault, a maintenance lifecycle event or a command "
+            "result in its purpose's domain when the accepted manifest whose `capability_hash` the "
+            "message carries declares the member, and over the object bytes alone when that "
+            "manifest does not.",
+     "A receiver verifies an envelope, a fault, a maintenance lifecycle event or a command "
+     "result in its purpose's domain."),
+    ("ft3", "stays in the bare form in this version, whatever the manifest declares.",
+     "takes a domain when the manifest declares the member."),
+    ("ft3", "The `v3` in a domain names this contract version, not the object's `v`.",
+     "The `v3` in a domain names the object's `v`."),
+    ("fcr", "`command_digest` does not change with the form the result is signed in:",
+     "`command_digest` changes with the form the result is signed in:"),
+)
+PREIMAGE_SENTENCE = ("the domain of the signed object's purpose; one zero byte, NUL; and the "
+                     "canonical bytes of the signed object exactly as transmitted")
+
+
+def contract_model(texts: dict[str, str] | None = None) -> dict:
+    texts = {k: p.read_text() for k, p in DOCS.items()} if texts is None else texts
+    for doc, sentence, _ in NORMATIVE_CLAUSES:
+        if flat(sentence) not in flat(texts[doc]):
+            raise Failure(f"{DOCS[doc].relative_to(ROOT)} no longer says: {sentence!r}. The pin "
+                          "guards this sentence only; review the contract for any rule stated "
+                          "elsewhere")
+    dkd = section(texts["ft3"], "### Device Key Domains")
+    if PREIMAGE_SENTENCE not in flat(dkd):
+        raise Failure("Device Key Domains does not state the preimage as domain, NUL, object")
+    fence = re.search(r'```json\n"([a-z_]+)": "([^"]+)"\n```', dkd)
+    if fence is None or f"The field's only value is the string `{fence.group(2)}`." not in flat(dkd):
+        raise Failure("Device Key Domains does not state its member and its only value")
+    member, value = fence.groups()
+    bullet = re.search(rf"- `{member}` is present and is not the string `{re.escape(value)}`, "
+                       r"including a value of another JSON type \(`([a-z_]+)`\)\.",
+                       flat(section(texts["ft3"], "### Manifest Validation")))
+    if bullet is None:
+        raise Failure("Manifest Validation does not refuse another value of the member")
+    domains, owner = {}, {}
+    for doc, rows in ROWS.items():
+        for heading, label, purpose in rows:
+            body = section(texts[doc], heading)
+            row = re.search(rf"^\| {re.escape(label)}[^|]*\| `([^`]+)` \| ([^|\n]+)\|", body, re.M)
+            if row is None:
+                raise Failure(f"{doc} {heading}: no row for {label!r}")
+            domain = row.group(1)
+            stated = re.search(rf"`{re.escape(domain)}`(?: and `[^`]+`)? (?:is|are) (\d+)\b",
+                               flat(body))
+            if stated is None or int(stated.group(1)) != len(domain.encode("ascii")):
+                raise Failure(f"{doc}: {domain!r} is not stated as its own byte length")
+            domains[purpose] = domain
+            owner[purpose] = doc
+    fc2 = section(texts["fc2"], "## Signing Domains")
+    runtime_domains = set(re.findall(r"^\| (?:Command|Runtime liveness)[^|]*\| `([^`]+)` \|",
+                                     fc2, re.M))
+    if len(runtime_domains) != 2:
+        raise Failure("firmware-commands/v2 Signing Domains no longer lists two domains")
+    reason_of = {purpose: "signature_verification_failed" for purpose in domains}
+    pins, refusals = {}, {}
+    for doc, heading in CORPUS_SECTIONS.items():
+        raw = section(texts[doc], heading)
+        body = flat(raw)
+        name = re.escape(CORPUS_NAMES[doc])
+        pin = re.search(rf"\[{name}\]\({name}\).*?Its SHA-256 is `([0-9a-f]{{64}})`", body)
+        if pin is None:
+            raise Failure(f"{doc}: no digest pinned for {CORPUS_NAMES[doc]}")
+        pins[doc] = pin.group(1)
+        if doc in REFERS:
+            if REFERS[doc] not in body:
+                raise Failure(f"{doc}: the corpus paragraph no longer refers to the telemetry list")
+            refusals[doc] = refusals["ft3"]
+            continue
+        lead = re.search(r"whose\s+signature\s+was\s+made\s+by:\n\n", raw)
+        if lead is None:
+            raise Failure(f"{doc}: the corpus paragraph lists no refusals")
+        block = raw[lead.end():].split("\n\n")[0]
+        listed = [flat(item) for item in re.split(r"^- ", block, flags=re.M) if item.strip()]
+        forms = []
+        for item in listed:
+            match = [f for words, f in REFUSAL_FORMS if words in item]
+            if len(match) != 1:
+                raise Failure(f"{doc}: refusal bullet not understood: {item[:70]!r}")
+            forms.append(match[0])
+        if sorted(forms) != sorted(f for _, f in REFUSAL_FORMS):
+            raise Failure(f"{doc}: the refusal list is not the five signatures")
+        refusals[doc] = forms
+    ep = re.search(r"### `anchor_epoch_id`\n\nOver the whole anchor:\n\n```json\n(\{.*\})\n```",
+                   texts["dp2"])
+    if ep is None:
+        raise Failure("device-provisioning/v2 no longer gives the anchor_epoch_id preimage")
+    epoch_fields = list(json.loads(ep.group(1)))
+    examples = {
+        "maintenance_event": _example(section(texts["ft3"], "## Signed Maintenance Lifecycle Events"),
+                                      "maintenance_event"),
+    }
+    if "a proper prefix of the value, and a boolean, `null` and an array." not in flat(
+            section(texts["ft3"], "## Golden Vectors")):
+        raise Failure("Golden Vectors no longer lists the member refusals this checker requires")
+    events = set(re.findall(r"^\| `([a-z_]+)` \|",
+                            section(texts["ft3"], "### Maintenance Events"), re.M))
+    return {"member": member, "value": value, "member_reason": bullet.group(1),
+            "domains": domains, "owner": owner, "reasons": reason_of,
+            "runtime_domains": runtime_domains, "pins": pins, "refusals": refusals,
+            "epoch_fields": epoch_fields, "examples": examples, "events": events,
+            "nul": True, "trial": False, "select": "declaration", "skip": frozenset()}
+
+
+def _example(text: str, outer: str | None) -> dict:
+    block = re.search(r"```json\n(.*?)\n```", text, re.S)
+    if block is None:
+        raise Failure("an example the checker compares with is gone")
+    value = json.loads(block.group(1), object_pairs_hook=lambda p: dict(p))
+    return value[outer] if outer else value
+
+
+def preimage(model: dict, form: str, purpose: str, body: bytes, cross: str | None = None) -> bytes:
+    if form == "bare":
+        return body
+    domain = model["domains"][cross if form == "cross_domain" else purpose].encode("ascii")
+    if form == "domain_without_nul":
+        return domain + body
+    return domain + (b"\x00" if model["nul"] else b"") + body
+
+
+# --- the verifier -------------------------------------------------------------------
+
+def judge(case: dict, corpus: dict, model: dict, keys: dict) -> set[str]:
+    """Every check the case's message fails at its verifier."""
+    purpose, obj = case["purpose"], case["object"]
+    body = cbytes(obj)
+    if bytes.fromhex(case["object_hex"]) != body:
+        raise Failure(f"{case['name']}: object bytes do not reproduce")
+    signature_text = case["signature"]
+    wire = '{"' + purpose + '":' + body.decode() + (
+        ',"manifest_hash":"' + digest_id(body) + '"' if purpose == "manifest" else "") + \
+        ',"signature":"' + signature_text + '"}'
+    if bytes.fromhex(case["message_hex"]) != wire.encode():
+        raise Failure(f"{case['name']}: wire message does not reproduce")
+    if not signature_text.startswith("ed25519:"):
+        raise Failure(f"{case['name']}: signature encoding")
+    signature = base64.b64decode(signature_text[8:], validate=True)
+    ctx = corpus["verifier_contexts"][case["context"]]
+    fails = set()
+    if obj.get("device_id") != ctx["device_id"]:
+        fails.add("device")
+    if purpose == "manifest":
+        if case["context"] != "registration" or obj.get("public_key_b64") != ctx["public_key_b64"]:
+            fails.add("anchor")
+        present = model["member"] in obj
+        if present and (type(obj[model["member"]]) is not str
+                        or obj[model["member"]] != model["value"]):
+            fails.add("member")
+        declared = present
+    else:
+        for field in ("capability_hash",):
+            if field in obj and obj[field] != ctx["capability_hash"]:
+                fails.add("manifest")
+        declared = ctx.get(model["member"]) == model["value"]
+    if model["select"] == "always_domain":
+        declared = True
+    elif model["select"] == "always_bare":
+        declared = False
+    key = keys["device"]
+    form = "domain" if declared else "bare"
+    ok = verify(key, preimage(model, form, purpose, body), signature)
+    if model["trial"]:
+        ok = ok or verify(key, preimage(model, "bare" if declared else "domain", purpose, body),
+                          signature)
+    if not ok:
+        fails.add("signature")
+    return fails - model["skip"]
+
+
+def check_sources(case: dict, model: dict, sources: dict, accepted_manifests: dict) -> None:
+    purpose, obj, name = case["purpose"], case["object"], case["name"]
+
+    def rebound(source: dict, fields: tuple[str, ...]) -> bool:
+        other = copy.deepcopy(source)
+        for f in fields:
+            if f in other:
+                other[f] = obj.get(f)
+        return list(other) == list(obj) and cbytes(other) == cbytes(obj)
+
+    if purpose == "manifest":
+        stripped = {k: v for k, v in obj.items() if k != model["member"]}
+        if not any(cbytes(stripped) == cbytes(m) for m in sources["manifest"]):
+            raise Failure(f"{name}: the manifest, without the member, is no accepted manifest of "
+                          "the manifest corpus")
+        return
+    if purpose in ("envelope", "fault", "command_result"):
+        if not any(rebound(s, ("capability_hash",)) for s in sources[purpose]):
+            raise Failure(f"{name}: not an accepted object of the {purpose} corpus, rebound")
+        return
+    example = model["examples"][purpose]
+    if list(example) != list(obj):
+        raise Failure(f"{name}: members are not the example's, in its order")
+    for k, v in example.items():
+        if isinstance(v, str) and "<" in v:
+            if not isinstance(obj[k], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", obj[k]):
+                raise Failure(f"{name}: {k} is not a digest")
+        elif obj[k] != v or type(obj[k]) is not type(v):
+            raise Failure(f"{name}: {k} differs from the example")
+    if purpose == "maintenance_event" and obj["event"] not in model["events"]:
+        raise Failure(f"{name}: event outside the closed vocabulary")
+
+
+def load_sources() -> dict:
+    env = json.loads(SOURCES["envelope"].read_text())
+    fault = json.loads(SOURCES["fault"].read_text())
+    man = json.loads(SOURCES["manifest"].read_text())
+    res = json.loads(SOURCES["command_result"].read_text())
+    return {
+        "envelope": [c["input"] for c in env["cases"]],
+        "fault": [c["input"] for c in fault["cases"]],
+        "manifest": [c["message"]["manifest"] for c in man["cases"]],
+        "command_result": [c["object"] for c in res["results"] if c["expect"] == "accept"],
+    }
+
+
+def check_corpus(doc: str, corpus: dict, model: dict, sources: dict, shared: dict) -> None:
+    purposes = {p for p, o in model["owner"].items() if o == doc}
+    keys = {"device": public_from_seed(bytes.fromhex(corpus["device_test_seed_hex"])),
+            "rogue": public_from_seed(bytes.fromhex(corpus["rogue_test_seed_hex"]))}
+    if base64.b64decode(corpus["device_public_key_b64"]) != keys["device"]:
+        raise Failure(f"{doc}: device public key does not derive from its seed")
+    if base64.b64decode(corpus["rogue_public_key_b64"]) != keys["rogue"]:
+        raise Failure(f"{doc}: rogue public key does not derive from its seed")
+    if keys["rogue"] == keys["device"]:
+        raise Failure(f"{doc}: the rogue key is the device key")
+    if corpus["declaration"] != {"member": model["member"], "value": model["value"]}:
+        raise Failure(f"{doc}: the corpus's declaration is not the contract's")
+    for p, domain in corpus["domains"].items():
+        if model["domains"].get(p) != domain:
+            raise Failure(f"{doc}: the corpus's {p} domain is not the contract's")
+    ctxs = corpus["verifier_contexts"]
+    for label in ("declaring", "not_declaring"):
+        ctx = ctxs[label]
+        if base64.b64decode(ctx["public_key_b64"]) != keys["device"]:
+            raise Failure(f"{doc}: {label} context names another device key")
+        if ctx["capability_hash"] != shared[label]:
+            raise Failure(f"{doc}: {label} context's manifest is not the telemetry corpus's")
+        anchor = {"capability_hash": ctx["capability_hash"], "device_id": ctx["device_id"],
+                  "posture": ctx["posture"], "public_key_b64": ctx["public_key_b64"], "v": 1}
+        if sorted(anchor) != sorted(model["epoch_fields"]) or \
+                ctx["anchor_epoch_id"] != digest_id(cbytes(anchor)):
+            raise Failure(f"{doc}: {label} anchor_epoch_id does not derive from its anchor")
+        want = model["value"] if label == "declaring" else None
+        if ctx[model["member"]] != want:
+            raise Failure(f"{doc}: {label} context's declaration is {ctx[model['member']]!r}")
+    names = [c["name"] for k in ("cases", "reject_cases") for c in corpus[k]]
+    if len(names) != len(set(names)):
+        raise Failure(f"{doc}: duplicate case name")
+    seen_accept, seen_refuse = set(), set()
+    for case in corpus["cases"]:
+        if case["purpose"] not in purposes:
+            raise Failure(f"{case['name']}: purpose {case['purpose']} is not {doc}'s")
+        fails = judge(case, corpus, model, keys)
+        if fails:
+            raise Failure(f"{case['name']}: refused, failing {sorted(fails)}")
+        check_signed_as_declared(case, model, keys)
+        check_sources(case, model, sources, shared)
+        label = case_label(case, model, corpus)
+        seen_accept.add((case["purpose"], case["signed_over"], label))
+    for case in corpus["reject_cases"]:
+        if case["purpose"] not in purposes:
+            raise Failure(f"{case['name']}: purpose {case['purpose']} is not {doc}'s")
+        reason = case["reason"]
+        wanted = {model["member_reason"]: "member"}.get(reason)
+        if wanted is None:
+            if reason != model["reasons"][case["purpose"]]:
+                raise Failure(f"{case['name']}: reason {reason}, not "
+                              f"{model['reasons'][case['purpose']]}")
+            wanted = "signature"
+        elif case["purpose"] != "manifest":
+            raise Failure(f"{case['name']}: {reason} on a {case['purpose']}")
+        fails = judge(case, corpus, model, keys)
+        if fails != {wanted}:
+            raise Failure(f"{case['name']}: failing {sorted(fails)}, not {wanted} alone")
+        check_signed_as_declared(case, model, keys)
+        check_sources(case, model, sources, shared)
+        if wanted == "signature":
+            seen_refuse.add((case["purpose"], case["signer"] == "rogue" and "rogue" or "right",
+                             case["signed_over"], case_label(case, model, corpus)))
+        else:
+            shared.setdefault("bad_values", []).append(case["object"][model["member"]])
+    for purpose in purposes:
+        for form, label in (("domain", "declaring"), ("bare", "not_declaring")):
+            if (purpose, form, label) not in seen_accept:
+                raise Failure(f"coverage: {purpose} has no accepted {form} case {label}")
+        for signer, form, label in model["refusals"][doc]:
+            if (purpose, signer, form, label) not in seen_refuse:
+                raise Failure(f"coverage: {purpose} has no refusal signed by the {signer} key "
+                              f"over {form}, {label}")
+
+
+def case_label(case: dict, model: dict, corpus: dict) -> str:
+    if case["purpose"] == "manifest":
+        return "declaring" if model["member"] in case["object"] else "not_declaring"
+    return case["context"]
+
+
+def check_signed_as_declared(case: dict, model: dict, keys: dict) -> None:
+    purpose, form = case["purpose"], case["signed_over"]
+    if case["signer"] not in ("device", "rogue"):
+        raise Failure(f"{case['name']}: signer {case['signer']} is neither the right key nor rogue")
+    cross = case.get("signed_in_domain_of")
+    if form == "cross_domain":
+        if cross == purpose or cross not in model["domains"]:
+            raise Failure(f"{case['name']}: the cross domain is not another purpose of its key")
+    elif cross is not None or form not in ("domain", "bare", "domain_without_nul"):
+        raise Failure(f"{case['name']}: unknown preimage form")
+    body = cbytes(case["object"])
+    data = preimage(model, form, purpose, body, cross)
+    if bytes.fromhex(case["preimage_hex"]) != data:
+        raise Failure(f"{case['name']}: preimage is not the declared form's")
+    signature = base64.b64decode(case["signature"][8:])
+    if not verify(keys[case["signer"]], data, signature):
+        raise Failure(f"{case['name']}: not signed by {case['signer']} over the declared preimage")
+
+
+def check_domains(model: dict) -> None:
+    raw = [d.encode("ascii") for d in model["domains"].values()]
+    if len(set(raw)) != len(raw) or len(raw) != 5:
+        raise Failure("the five purposes do not have five distinct domains")
+    for d in raw:
+        if b"\x00" in d or not d.startswith(b"ori."):
+            raise Failure(f"domain {d!r} holds a NUL or does not begin with ori.")
+    if model["runtime_domains"] & set(model["domains"].values()):
+        raise Failure("a device-key domain equals a runtime-key domain")
+
+
+def run(blobs: dict[str, bytes], model: dict) -> dict:
+    check_domains(model)
+    for doc, blob in blobs.items():
+        if hashlib.sha256(blob).hexdigest() != model["pins"][doc]:
+            raise Failure(f"{CORPORA[doc].relative_to(ROOT)}: digest differs from its contract's pin")
+    corpora = {doc: json.loads(blob) for doc, blob in blobs.items()}
+    sources = load_sources()
+    telemetry = corpora["ft3"]
+    shared: dict = {}
+    for case in telemetry["cases"]:
+        if case["purpose"] == "manifest":
+            label = "declaring" if model["member"] in case["object"] else "not_declaring"
+            shared[label] = digest_id(cbytes(case["object"]))
+    if set(shared) != {"declaring", "not_declaring"}:
+        raise Failure("the telemetry corpus does not hold both accepted manifests")
+    for doc, corpus in corpora.items():
+        check_corpus(doc, corpus, model, sources, shared)
+    bad = shared.get("bad_values", [])
+    value = model["value"]
+    kinds = {
+        "another version": any(isinstance(v, str) and v != value and re.fullmatch(
+            re.sub(r"\d+$", r"\\d+", re.escape(value)), v) for v in bad),
+        "letter case": any(isinstance(v, str) and v != value and v.lower() == value for v in bad),
+        "whitespace after": any(isinstance(v, str) and v != value and v.rstrip() == value
+                                for v in bad),
+        "proper prefix": any(isinstance(v, str) and v != value and value.startswith(v)
+                             for v in bad),
+        "a boolean": any(isinstance(v, bool) for v in bad),
+        "null": any(v is None for v in bad),
+        "an array": any(isinstance(v, list) for v in bad),
+    }
+    missing = [k for k, ok in kinds.items() if not ok]
+    if missing:
+        raise Failure(f"coverage: no member refusal for {missing}")
+    return corpora
+
+
+# --- mutations ----------------------------------------------------------------------
+
+def mutations(blobs: dict[str, bytes], model: dict) -> int:
+    base = {doc: json.loads(b) for doc, b in blobs.items()}
+
+    def repin(m: dict, corpora: dict) -> tuple[dict, dict]:
+        out = {d: (json.dumps(c, indent=2, ensure_ascii=False) + "\n").encode() for d, c in
+               corpora.items()}
+        m = copy.deepcopy(m)
+        m["pins"] = {d: hashlib.sha256(b).hexdigest() for d, b in out.items()}
+        return m, out
+
+    def corpus_mutant(doc: str, edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            corpora = copy.deepcopy(base)
+            edit(corpora[doc])
+            m, out = repin(model, corpora)
+            run(out, m)
+        return go
+
+    def model_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            m = copy.deepcopy(model)
+            edit(m)
+            run(blobs, m)
+        return go
+
+    def text_mutant(doc: str, old: str, new: str) -> Callable[[], None]:
+        def go() -> None:
+            texts = {k: p.read_text() for k, p in DOCS.items()}
+            pattern = r"\s+".join(re.escape(w) for w in old.split())
+            edited, n = re.subn(pattern, lambda _m: new, texts[doc], count=1)
+            if n != 1:
+                raise AssertionError(f"mutant target missing from {doc}: {old[:60]!r}")
+            texts[doc] = edited
+            run(blobs, contract_model(texts))
+        return go
+
+    def named(c: dict, name: str) -> dict:
+        return next(x for k in ("cases", "reject_cases") for x in c[k] if x["name"] == name)
+
+    def flip(name: str) -> Callable[[dict], None]:
+        def edit(c: dict) -> None:
+            case = named(c, name)
+            raw = bytearray(base64.b64decode(case["signature"][8:]))
+            raw[40] ^= 1
+            sig = "ed25519:" + base64.b64encode(bytes(raw)).decode()
+            case["message_hex"] = bytes.fromhex(case["message_hex"]).replace(
+                case["signature"].encode(), sig.encode()).hex()
+            case["signature"] = sig
+        return edit
+
+    def swap_signature(name: str, donor: str) -> Callable[[dict], None]:
+        """Give a case the signature, and so the form, of another case over the same object."""
+        def edit(c: dict) -> None:
+            case, other = named(c, name), named(c, donor)
+            case["message_hex"] = bytes.fromhex(case["message_hex"]).replace(
+                case["signature"].encode(), other["signature"].encode()).hex()
+            case["signature"] = other["signature"]
+        return edit
+
+    def drop(name: str) -> Callable[[dict], None]:
+        return lambda c: [c[k].remove(x) for k in ("cases", "reject_cases") for x in list(c[k])
+                          if x["name"] == name]
+
+    cases: list[tuple[str, Callable[[], None]]] = [
+        ("accepted envelope signature flipped", corpus_mutant("ft3", flip("envelope_in_domain"))),
+        ("declared envelope accepted over bare bytes", corpus_mutant("ft3", swap_signature(
+            "envelope_in_domain", "reject_envelope_bare_when_declared"))),
+        ("undeclared fault accepted in its domain", corpus_mutant("ft3", swap_signature(
+            "fault_bare_not_declared", "reject_fault_in_domain_not_declared"))),
+        ("declared manifest accepted bare", corpus_mutant("ft3", swap_signature(
+            "manifest_in_domain", "reject_manifest_bare_when_declared"))),
+        ("command result accepted in the fault domain", corpus_mutant("fcr", swap_signature(
+            "command_result_in_domain", "reject_command_result_in_fault_domain"))),
+        ("refusal relabelled", corpus_mutant("ft3", lambda c: named(
+            c, "reject_fault_rogue_key").update(reason="unsupported_version"))),
+        ("refusal's preimage misdeclared", corpus_mutant("fcr", lambda c: named(
+            c, "reject_command_result_bare_when_declared").update(signed_over="domain"))),
+        ("cross domain is the purpose's own", corpus_mutant("fcr", lambda c: named(
+            c, "reject_command_result_in_fault_domain").update(
+                signed_in_domain_of="command_result"))),
+        ("refusal also under the wrong manifest", corpus_mutant("ft3", lambda c: named(
+            c, "reject_envelope_rogue_key").update(context="not_declaring"))),
+        ("declaring context loses its declaration", corpus_mutant("fcr", lambda c: c[
+            "verifier_contexts"]["declaring"].update(device_key_domains=None))),
+        ("context names another manifest", corpus_mutant("fcr", lambda c: c[
+            "verifier_contexts"]["not_declaring"].update(capability_hash="sha256:" + "1" * 64))),
+        ("object edited after signing", corpus_mutant("ft3", lambda c: named(
+            c, "fault_in_domain")["object"].update(detail="replayed"))),
+        ("member value refusal with the right value", corpus_mutant("ft3", lambda c: named(
+            c, "reject_member_letter_case")["object"].update(device_key_domains="firmware-telemetry/v3"))),
+        ("rogue seed made the device's", corpus_mutant("fcr", lambda c: c.update(
+            rogue_test_seed_hex=c["device_test_seed_hex"],
+            rogue_public_key_b64=c["device_public_key_b64"]))),
+        ("NUL dropped", model_mutant(lambda m: m.update(nul=False))),
+        ("trial verification of the other form", model_mutant(lambda m: m.update(trial=True))),
+        ("form always the domain", model_mutant(lambda m: m.update(select="always_domain"))),
+        ("form always bare", model_mutant(lambda m: m.update(select="always_bare"))),
+        ("signature check skipped", model_mutant(lambda m: m.update(skip=frozenset({"signature"})))),
+        ("member check skipped", model_mutant(lambda m: m.update(skip=frozenset({"member"})))),
+        ("domains swapped in the model", model_mutant(lambda m: m["domains"].update(
+            envelope=m["domains"]["fault"], fault=m["domains"]["envelope"]))),
+        ("a domain equals the runtime's", model_mutant(lambda m: m["domains"].update(
+            fault="ori.firmware_command.v2"))),
+        ("digest pin wrong", model_mutant(lambda m: m["pins"].update(fcr="0" * 64))),
+        ("text: manifest domain", text_mutant(
+            "ft3", "| `ori.firmware_manifest.v3` |", "| `ori.firmware_manifest.v2` |")),
+        ("text: result domain", text_mutant(
+            "fcr", "| `ori.firmware_command_result.v1` |", "| `ori.firmware_command_result.v2` |")),
+        ("text: NUL dropped from the preimage", text_mutant(
+            "ft3", "purpose; one zero byte, NUL; and the canonical", "purpose; and the canonical")),
+        ("text: member value", text_mutant(
+            "ft3", "The field's only value is the string `firmware-telemetry/v3`.",
+            "The field's only value is the string `firmware-telemetry/v4`.")),
+        ("text: member reason", text_mutant(
+            "ft3", "(`invalid_device_key_domains`).", "(`invalid_key_domains`).")),
+        ("text: refusal bullet dropped", text_mutant(
+            "ft3", "- a rogue key in the purpose's domain, under the declaring manifest;", "")),
+        ("a domain begins with {", model_mutant(lambda m: m["domains"].update(
+            fault="{ori.firmware_fault.v3"))),
+        ("text: member refusal list", text_mutant(
+            "ft3", "and a boolean, `null` and an array.", "and values of other JSON types.")),
+        ("text: anchor preimage", text_mutant(
+            "dp2", '"posture":"sealed_flash","public_key_b64"', '"public_key_b64"')),
+        ("text: digest", text_mutant("ft3", model["pins"]["ft3"], "0" * 64)),
+        *((f"text: inverted {sentence[:40]!r}", text_mutant(doc, sentence, inverted))
+          for doc, sentence, inverted in NORMATIVE_CLAUSES),
+    ]
+    for doc, corpus in base.items():
+        for key in ("cases", "reject_cases"):
+            for entry in corpus[key]:
+                cases.append((f"{doc}: {entry['name']} dropped", corpus_mutant(doc, drop(entry["name"]))))
+    survived = 0
+    for label, mutant in cases:
+        try:
+            mutant()
+        except (Failure, KeyError, StopIteration, ValueError, TypeError) as refused:
+            print(f"refused  {label}: {refused}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    print(f"{len(cases)} mutants")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    try:
+        model = contract_model()
+    except Failure as failure:
+        print(f"device key domains: {failure}")
+        return 1
+    blobs = {doc: path.read_bytes() for doc, path in CORPORA.items()}
+    try:
+        corpora = run(blobs, model)
+    except (Failure, KeyError, TypeError, ValueError) as failure:
+        print(f"device key domain corpora: {failure!r}")
+        return 1
+    for doc, corpus in corpora.items():
+        print(f"{CORPORA[doc].relative_to(ROOT)}: {len(corpus['cases'])} accepted, "
+              f"{len(corpus['reject_cases'])} refused for their declared reason alone")
+    if argv == ["--mutations"]:
+        survived = mutations(blobs, model)
+        if survived:
+            print(f"{survived} mutant(s) survived")
+            return 1
+        print("every mutant refused")
+    elif argv:
+        print(__doc__)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
