@@ -546,7 +546,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | alert-delivery | v1 | `draft` | `frozen` | claiming-merge, runtime `def9da7`, 2026-12-14; audit complete |
 | alert-delivery | v2 | `draft` | `amendable` | — |
 | alert-delivery | v3 | `draft` | `amendable` | — |
-| alert-delivery-transport | v1 | `draft` | `amendable` | — |
+| alert-delivery-transport | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
 | app-notice | v1 | `draft` | `amendable` | — |
 | capability-grant | v1 | `draft` | `amendable` | — |
 | capability-grant | v2 | `draft` | `amendable` | — |
@@ -592,17 +592,17 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-api | v1 | `draft` | `frozen` | claiming-merge, gateway `663c99f`, 2026-06-04; audit complete |
 | gateway-api | v2 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit pending |
 | gateway-api | v3 | `draft` | `amendable` | — |
-| gateway-cloud-hop | v1 | `draft` | `amendable` | — |
+| gateway-cloud-hop | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
 | gateway-config | v1 | `draft` | `frozen` | conservative-baseline, gateway `a2e462d`, 2026-06-09; audit complete |
 | gateway-config | v2 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
-| gateway-config | v3 | `draft` | `amendable` | — |
+| gateway-config | v3 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
 | gateway-evidence-carriage | v1 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit complete |
 | gateway-evidence-carriage | v2 | `draft` | `amendable` | — |
-| gateway-operator-socket | v1 | `draft` | `amendable` | — |
+| gateway-operator-socket | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
 | gateway-mqtt-canonical-json | v1 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | lan-app-api | v1 | `draft` | `amendable` | — |
-| lan-app-api | v2 | `draft` | `amendable` | — |
-| node-state | v1 | `draft` | `amendable` | — |
+| lan-app-api | v2 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
+| node-state | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit complete |
 | offline-tokens | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | offline-tokens | v2 | `draft` | `frozen` | claiming-merge, runtime `31ef157`, 2026-09-26; audit complete |
 | operator-socket | v1 | `draft` | `frozen` | claiming-merge, runtime `4078762`, 2026-09-29; audit complete |
@@ -651,8 +651,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | tier-c-approval | v2 | `draft` | `amendable` | — |
 | tier-c-approvers | v1 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit complete |
 | tier-c-approvers | v2 | `draft` | `amendable` | — |
-| transport-security | v1 | `draft` | `amendable` | — |
-| webhook-bridge | v1 | `draft` | `amendable` | — |
+| transport-security | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit complete |
+| webhook-bridge | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
 
 ## Deprecation
 
