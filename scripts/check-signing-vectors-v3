@@ -1,0 +1,1524 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check signing/vectors-v3.json against signing/v3, skills-package/v4 and signature-suite/v1.
+
+Every verdict is recomputed here from the contracts' text and each case's `inputs`;
+`expected`, `message_b64`, `signing_input_b64`, `inputs.manifest` and `sizes` are only
+compared with the recomputation. This script shares no code with
+scripts/generate-signing-vectors-v3, and was written without reading it.
+
+Ed25519 is verified by the pure-Python RFC 8032 arithmetic below, under
+ed25519-verification/v1 (cofactorless, strict R decoding, S < L, the full 512-bit k)
+behind ed25519-key-admission/v1. ML-DSA-65 is verified with OpenSSL through
+pyca/cryptography (pure ML-DSA, empty context), as check-signature-suite-vectors-v1
+does; the generator signs with dilithium-py, so the two share no implementation.
+`skill.yaml` is composed with PyYAML and constructed here, node by node, under
+signing/v2 Profile 2's parse refusals.
+
+Held to:
+
+- constants: the purposes' domains, the two schemas, the stage order, the reasons,
+  the migration steps and the Size figures, each read from the text;
+- key sets: each public key is the one its disclosed seed derives, admitted (Ed25519
+  under ed25519-key-admission/v1, ML-DSA-65 by length), and no key twice;
+- every case: the verdict, stage and reason recomputed in signing/v3's Verification
+  order; the message and signing input; the parsed manifest; a stage-by-stage
+  evaluation that names every stage a refused case would also fail, so a reject that
+  would pass or fail earlier is a disagreement, and one that also fails a later
+  stage is reported as not refused alone;
+- every case past the `manifest` stage: the manifest is grammar-valid under the
+  skills-package/v3 rules this corpus exercises (see Limits);
+- coverage: every item of signing/v3's Vectors section, recognised from the
+  recomputation, never from a name or a note;
+- sizes: recomputed from the S3 cases and compared with the corpus and the text.
+
+    check-signing-vectors-v3 [--mutations] [--root DIR]
+
+`--mutations` runs every mutant through the same entry point as the plain run and
+requires each refused: corpus mutants (a verdict flipped, a stage or reason moved, a
+signature bit flipped, a message or signing input put where the rules give none, the
+digest-only case deleted, each size off by one, a request changed); verifier mutants (each
+model guard switched off, and each exception widened beside a corpus only the exact
+exception refuses); and text mutants (each pinned sentence inverted, each "refused alone"
+exception removed, each figure the checker reads changed). The `bundled` exception has no
+widening mutant: the sentinel is never a list, so no later stage can fail beside it.
+
+Readings: `request` compares exactly (signing/v3 Digest statement); a statement's
+identity rules are the ones Digest statement lists; `signatures: bundled` in a community
+manifest leaves no mapping the field table admits (`inputs.manifest` null); "each refused
+alone" is the case's reason as its only defect, with only the three exceptions the
+Vectors section lists (see inherent()); `message_b64` and `signing_input_b64` are null
+exactly when stage 1 refuses, as the corpus's `fields.message_b64` states. The widest
+digest statement of the Size section is recomputed here, not read from the corpus.
+
+Limits: the manifest grammar modelled is the subset of skills-package/v3 the sample
+manifest uses (identity fields, triggers, sensors, actions, prompts, config_schema
+under schema-descriptor/v2 and config); a construct outside it is reported, not
+judged. YAML structural admission limits (aliases, depth, node counts) are
+skills-package's and are not modelled beyond the 1 MiB size bound. A top-level
+field outside the field table is reported as a fixture error: that guards this
+corpus's own manifests and states no rule of skills-package/v4, which refuses
+only `signature` among fields outside its table.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import functools
+import hashlib
+import json
+import math
+import pathlib
+import re
+import sys
+import unicodedata
+from typing import Any
+
+import yaml
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric import mldsa
+
+PURPOSES = ("skill_upload", "skill_artifact", "skill_manifest", "skill_digest")
+REGISTRY = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+SIG_LEN = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+PUB_LEN = {"ed25519": 32, "ml-dsa-65": 1952, "ml-dsa-87": 2592}
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+METADATA_SCHEMA = "ori.skill_artifact_signature.v2"
+STATEMENT_SCHEMA = "ori.skill_digest_statement.v1"
+ORDER = {
+    "skill_upload": ("metadata", "digest", "signature_set", "key_resolution", "signature"),
+    "skill_artifact": ("metadata", "digest", "signature_set", "key_resolution", "signature"),
+    "skill_manifest": ("manifest", "signature_set", "key_resolution", "signature"),
+    "skill_digest": ("statement", "signature_set", "key_resolution", "signature", "request"),
+}
+REASONS = {
+    "metadata": ("invalid_artifact_signature_metadata",),
+    "manifest": ("invalid_manifest", "bundled_signature_not_allowed"),
+    "digest": ("artifact_digest_mismatch",),
+    "signature_set": ("malformed_signature_set", "unknown_algorithm", "algorithm_not_accepted",
+                      "missing_required_component"),
+    "key_resolution": ("unknown_signer",),
+    "signature": ("bad_signature",),
+    "statement": ("invalid_digest_statement",),
+    "request": ("statement_not_requested",),
+}
+KEY_SET_OF = {"skill_upload": "author", "skill_artifact": "hub_artifact_anchor",
+              "skill_manifest": "hub_manifest_anchor", "skill_digest": "hub_artifact_anchor"}
+SHA_FIELD = re.compile(r"sha256:[0-9a-f]{64}")
+B64 = re.compile(r"[A-Za-z0-9+/]*={0,2}")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+MANIFEST_FIELDS = ("name", "version", "author", "triggers", "sensors_required", "actions",
+                   "prompts", "config", "config_schema", "signatures")
+MAX_SKILL_YAML = 1 << 20
+
+
+class Failure(Exception):
+    pass
+
+
+#: Model guards `--mutations` switches off one at a time; the real check runs with none.
+OFF: frozenset[str] = frozenset()
+
+
+def off(flag: str) -> bool:
+    return flag in OFF
+
+
+# ---------------------------------------------------------------- Ed25519, RFC 8032
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+SQRT_M1 = pow(2, (P - 1) // 4, P)
+IDENTITY = (0, 1, 1, 0)
+
+
+def _add(a: tuple[int, int, int, int], b: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x1, y1, z1, t1 = a
+    x2, y2, z2, t2 = b
+    aa = (y1 - x1) * (y2 - x2) % P
+    bb = (y1 + x1) * (y2 + x2) % P
+    cc = 2 * t1 * t2 * D % P
+    dd = 2 * z1 * z2 % P
+    e, f, g, h = bb - aa, dd - cc, dd + cc, bb + aa
+    return (e * f % P, g * h % P, f * g % P, e * h % P)
+
+
+def _mul(k: int, pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    acc = IDENTITY
+    while k > 0:
+        if k & 1:
+            acc = _add(acc, pt)
+        pt = _add(pt, pt)
+        k >>= 1
+    return acc
+
+
+def _neg(pt: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    x, y, z, t = pt
+    return (-x % P, y, z, -t % P)
+
+
+def _encode(pt: tuple[int, int, int, int]) -> bytes:
+    x, y, z, _ = pt
+    zi = pow(z, P - 2, P)
+    x, y = x * zi % P, y * zi % P
+    return (y | ((x & 1) << 255)).to_bytes(32, "little")
+
+
+def _is_identity(pt: tuple[int, int, int, int]) -> bool:
+    x, y, z, _ = pt
+    return x % P == 0 and (y - z) % P == 0
+
+
+def _decode(raw: bytes) -> tuple[str | None, tuple[int, int, int, int] | None]:
+    """RFC 8032 5.1.3, strict: (refusal clause, point)."""
+    n = int.from_bytes(raw, "little")
+    sign, y = n >> 255, n & ((1 << 255) - 1)
+    if y >= P:
+        return "non_canonical", None
+    u, v = (y * y - 1) % P, (D * y * y + 1) % P
+    x2 = u * pow(v, P - 2, P) % P
+    x = pow(x2, (P + 3) // 8, P)
+    if (x * x - x2) % P:
+        x = x * SQRT_M1 % P
+    if (x * x - x2) % P:
+        return "off_curve", None
+    if x == 0 and sign:
+        return "invalid_sign", None
+    if (x & 1) != sign:
+        x = P - x
+    return None, (x, y, 1, x * y % P)
+
+
+_BY = 4 * pow(5, P - 2, P) % P
+_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202
+BASE = (_BX, _BY, 1, _BX * _BY % P)
+assert _decode(_encode(BASE))[1] is not None and _encode(BASE).hex().startswith("5866666666")
+
+
+@functools.cache
+def ed_admit(raw: bytes) -> str | None:
+    """ed25519-key-admission/v1's first refusal clause, or None."""
+    if len(raw) != 32:
+        return "length"
+    clause, pt = _decode(raw)
+    if clause:
+        return clause
+    assert pt is not None
+    if _is_identity(_mul(8, pt)):
+        return "small_order"
+    if not _is_identity(_mul(L, pt)):
+        return "mixed_order"
+    return None
+
+
+@functools.cache
+def ed_public(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = int.from_bytes(h[:32], "little")
+    a &= (1 << 254) - 8
+    a |= 1 << 254
+    return _encode(_mul(a, BASE))
+
+
+def ed_verify(public: bytes, sig: bytes, msg: bytes) -> bool:
+    """ed25519-verification/v1: accepted when no refusal clause holds."""
+    if len(sig) != 64 or ed_admit(public) is not None:
+        return False
+    r_raw, s = sig[:32], int.from_bytes(sig[32:], "little")
+    if s >= L:
+        return False
+    if _decode(r_raw)[0] is not None:
+        return False
+    _, a_pt = _decode(public)
+    assert a_pt is not None
+    k = int.from_bytes(hashlib.sha512(r_raw + public + msg).digest(), "little")
+    return _encode(_add(_mul(s, BASE), _neg(_mul(k, a_pt)))) == r_raw
+
+
+# ---------------------------------------------------------------- ML-DSA-65, OpenSSL
+
+@functools.cache
+def mldsa_public(seed: bytes) -> bytes:
+    return mldsa.MLDSA65PrivateKey.from_seed_bytes(seed).public_key().public_bytes_raw()
+
+
+def mldsa_verify(public: bytes, sig: bytes, msg: bytes) -> bool:
+    try:
+        mldsa.MLDSA65PublicKey.from_public_bytes(public).verify(sig, msg, b"")
+    except (InvalidSignature, ValueError):
+        return False
+    return True
+
+
+@functools.cache
+def verify_component(alg: str, public: bytes, sig: bytes, msg: bytes) -> bool:
+    if alg == "ed25519":
+        return ed_verify(public, sig, msg)
+    if alg == "ml-dsa-65":
+        return mldsa_verify(public, sig, msg)
+    return False
+
+
+# ---------------------------------------------------------------- parsing
+
+def _dup_refusing(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate field {k!r}")
+        out[k] = v
+    return out
+
+
+def _no_constant(name: str) -> Any:
+    raise ValueError(f"non-finite {name}")
+
+
+def strict_json(text: str) -> Any:
+    if off("duplicate_refusal"):
+        return json.loads(text, parse_constant=_no_constant)
+    return json.loads(text, object_pairs_hook=_dup_refusing, parse_constant=_no_constant)
+
+
+def lenient_json(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except ValueError:
+        return None
+
+
+def canonical(obj: Any, allow_nan: bool = False) -> bytes:
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=allow_nan).encode("utf-8")
+
+
+JSON_SCALAR_TAGS = {"tag:yaml.org,2002:str", "tag:yaml.org,2002:int", "tag:yaml.org,2002:float",
+                    "tag:yaml.org,2002:bool", "tag:yaml.org,2002:null"}
+
+
+def yaml_build(text: str, strict: bool) -> Any:
+    """signing/v2 Profile 2: refuse duplicate keys, non-string keys, non-JSON values and
+    non-finite numbers (strict), or coerce them as a careless verifier would (lenient)."""
+    loader = yaml.SafeLoader(text)
+    try:
+        node = loader.get_single_node()
+    finally:
+        loader.dispose()
+    cons = yaml.SafeLoader("")
+
+    def build(n: yaml.Node) -> Any:
+        if isinstance(n, yaml.MappingNode):
+            if n.tag != "tag:yaml.org,2002:map":
+                raise ValueError(f"non-JSON mapping {n.tag}")
+            out: dict[str, Any] = {}
+            for kn, vn in n.value:
+                key = build(kn)
+                if not isinstance(key, str):
+                    if strict:
+                        raise ValueError(f"non-string key {key!r}")
+                    key = str(key)
+                if key in out and strict:
+                    raise ValueError(f"duplicate key {key!r}")
+                out[key] = build(vn)
+            return out
+        if isinstance(n, yaml.SequenceNode):
+            if n.tag != "tag:yaml.org,2002:seq":
+                raise ValueError(f"non-JSON sequence {n.tag}")
+            return [build(v) for v in n.value]
+        assert isinstance(n, yaml.ScalarNode)
+        if n.tag not in JSON_SCALAR_TAGS:
+            if strict:
+                raise ValueError(f"non-JSON value {n.tag}")
+            return n.value
+        value = cons.construct_object(n, deep=True)
+        if isinstance(value, float) and not math.isfinite(value) and strict:
+            raise ValueError("non-finite number")
+        return value
+
+    if node is None:
+        raise ValueError("empty document")
+    return build(node)
+
+
+# ---------------------------------------------------------------- identity rules (skills-package/v3)
+
+def identity_ok(value: Any) -> bool:
+    if not isinstance(value, str) or not value.strip():
+        return False
+    for ch in value:
+        if ch == "\x7f" or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs"):
+            return False
+    return True
+
+
+def name_ok(value: Any) -> bool:
+    return identity_ok(value) and len(value) <= 64 and NAME_RE.fullmatch(value) is not None
+
+
+def version_ok(value: Any) -> bool:
+    return identity_ok(value) and len(value) <= 32
+
+
+def author_ok(value: Any) -> bool:
+    return identity_ok(value) and len(value) <= 128
+
+
+# ---------------------------------------------------------------- manifest grammar subset
+
+DESCRIPTOR_KEYS = {"type", "required", "default", "minimum", "maximum", "enum", "properties", "items"}
+RESERVED = {"value", "sensor_id", "sensor_type", "unit", "quality"}
+
+
+def _is_int(v: Any) -> bool:
+    return type(v) is int
+
+
+def _is_num(v: Any) -> bool:
+    return (type(v) is int or type(v) is float) and math.isfinite(v)
+
+
+def _type_ok(t: str, v: Any) -> bool:
+    return {"string": lambda: isinstance(v, str), "integer": lambda: _is_int(v),
+            "number": lambda: _is_num(v), "boolean": lambda: type(v) is bool,
+            "array": lambda: isinstance(v, list), "object": lambda: isinstance(v, dict)}[t]()
+
+
+def descriptor_errors(path: str, desc: Any, errs: list[str]) -> None:
+    if not isinstance(desc, dict):
+        errs.append(f"{path}: descriptor not a mapping")
+        return
+    for k in desc:
+        if k not in DESCRIPTOR_KEYS:
+            errs.append(f"{path}: unmodelled or unknown descriptor property {k!r}")
+    t = desc.get("type")
+    if t not in ("string", "integer", "number", "boolean", "array", "object"):
+        errs.append(f"{path}: type {t!r}")
+        return
+    for b in ("minimum", "maximum"):
+        if b in desc:
+            bv = desc[b]
+            if t not in ("integer", "number") or not _is_num(bv) or (t == "integer" and not _is_int(bv)):
+                errs.append(f"{path}: bound {b}")
+    if _is_num(desc.get("minimum")) and _is_num(desc.get("maximum")) and desc["minimum"] > desc["maximum"]:
+        errs.append(f"{path}: minimum exceeds maximum")
+    if t == "object":
+        props = desc.get("properties")
+        if not isinstance(props, dict):
+            errs.append(f"{path}: object without properties")
+        else:
+            for k, sub in props.items():
+                descriptor_errors(f"{path}.{k}", sub, errs)
+    if t == "array" and "items" not in desc:
+        errs.append(f"{path}: array without items")
+    if "items" in desc:
+        errs.append(f"{path}: items not modelled")
+    if "enum" in desc:
+        errs.append(f"{path}: enum not modelled")
+    if "default" in desc:
+        if desc.get("required") is True:
+            errs.append(f"{path}: default beside required")
+        value_errors(path, desc, desc["default"], errs)
+
+
+def value_errors(path: str, desc: dict[str, Any], v: Any, errs: list[str]) -> None:
+    t = desc.get("type")
+    if t is None or not _type_ok(t, v):
+        errs.append(f"{path}: value {v!r} is not {t}")
+        return
+    if t in ("integer", "number"):
+        if "minimum" in desc and v < desc["minimum"]:
+            errs.append(f"{path}: below minimum")
+        if "maximum" in desc and v > desc["maximum"]:
+            errs.append(f"{path}: above maximum")
+    if t == "object":
+        doc_errors(path, desc.get("properties") or {}, v, errs)
+
+
+def doc_errors(path: str, props: dict[str, Any], doc: dict[str, Any], errs: list[str]) -> None:
+    for k, v in doc.items():
+        if k not in props:
+            errs.append(f"{path}.{k}: undeclared")
+        else:
+            value_errors(f"{path}.{k}", props[k], v, errs)
+    for k, d in props.items():
+        if k not in doc and isinstance(d, dict) and d.get("required") is True:
+            errs.append(f"{path}.{k}: required")
+
+
+def grammar_errors(m: dict[str, Any]) -> list[str]:
+    """The skills-package/v3 rules the corpus's manifests exercise, signatures excluded."""
+    errs: list[str] = []
+    for k in m:
+        if k not in MANIFEST_FIELDS:
+            errs.append(f"unknown field {k}")
+    if not name_ok(m.get("name")):
+        errs.append("name")
+    if not version_ok(m.get("version")):
+        errs.append("version")
+    if not author_ok(m.get("author")):
+        errs.append("author")
+    triggers = m.get("triggers")
+    names: list[str] = []
+    if not isinstance(triggers, list) or not triggers:
+        errs.append("triggers")
+        triggers = []
+    for i, t in enumerate(triggers):
+        if not isinstance(t, dict):
+            errs.append(f"triggers[{i}]")
+            continue
+        for k in t:
+            if k not in ("name", "condition", "action_tier", "cooldown_seconds"):
+                errs.append(f"triggers[{i}].{k}: not modelled")
+        if not identity_ok(t.get("name")):
+            errs.append(f"triggers[{i}].name")
+        else:
+            names.append(t["name"])
+        if t.get("action_tier") not in ("A", "B", "C"):
+            errs.append(f"triggers[{i}].action_tier")
+        if "cooldown_seconds" in t and not (_is_int(t["cooldown_seconds"]) and 0 <= t["cooldown_seconds"] <= 86400):
+            errs.append(f"triggers[{i}].cooldown_seconds")
+        if "condition" in t and not (isinstance(t["condition"], str) and len(t["condition"]) <= 4096):
+            errs.append(f"triggers[{i}].condition")
+    if len(set(names)) != len(names):
+        errs.append("duplicate trigger names")
+    if "sensors_required" in m:
+        sr = m["sensors_required"]
+        if not isinstance(sr, list) or not all(isinstance(s, dict) and isinstance(s.get("type"), str) and set(s) == {"type"} for s in sr):
+            errs.append("sensors_required")
+    actions = m.get("actions")
+    if not isinstance(actions, dict) or set(actions) - {"available", "defaults"}:
+        errs.append("actions")
+    else:
+        avail = actions.get("available")
+        declared: set[str] = set()
+        if not isinstance(avail, list):
+            errs.append("actions.available")
+        else:
+            for i, a in enumerate(avail):
+                if not (isinstance(a, dict) and set(a) <= {"name", "tier"} and isinstance(a.get("name"), str)
+                        and a.get("tier", "A") in ("A", "B", "C")):
+                    errs.append(f"actions.available[{i}]")
+                else:
+                    declared.add(a["name"])
+        defaults = actions.get("defaults")
+        if not isinstance(defaults, dict) or set(defaults) != set(names):
+            errs.append("actions.defaults entries")
+        else:
+            for tn, lst in defaults.items():
+                if not (isinstance(lst, list) and lst and all(isinstance(x, str) and x in declared for x in lst)
+                        and len(set(lst)) == len(lst)):
+                    errs.append(f"actions.defaults.{tn}")
+    if "prompts" in m and not (isinstance(m["prompts"], dict) and all(isinstance(v, str) for v in m["prompts"].values())):
+        errs.append("prompts")
+    schema = m.get("config_schema")
+    config = m.get("config")
+    if schema is not None or "config_schema" in m:
+        if not isinstance(schema, dict):
+            errs.append("config_schema not a mapping")
+            schema = None
+        else:
+            for k, desc in schema.items():
+                if k in RESERVED:
+                    errs.append(f"config_schema.{k}: reserved")
+                descriptor_errors(f"config_schema.{k}", desc, errs)
+    if "config" in m:
+        if not isinstance(config, dict):
+            errs.append("config not a mapping")
+        elif schema is None:
+            if config:
+                errs.append("config without config_schema")
+        else:
+            doc_errors("config", schema, config, errs)
+    return errs
+
+
+# ---------------------------------------------------------------- the suite's set rules
+
+def judge_set(value: Any, policy: dict[str, Any]) -> tuple[str | None, list[tuple[str, str, bytes]]]:
+    """signature-suite/v1 Verification steps 1 to 3: (reason, [(id, text, sig)])."""
+    if not isinstance(value, list) or not value or not all(isinstance(s, str) for s in value):
+        return "malformed_signature_set", []
+    if not off("rule_per_string"):
+        for s in value:  # rule 2, against every string before rule 3
+            if ":" not in s or s.split(":", 1)[0] not in REGISTRY:
+                return "unknown_algorithm", []
+    comps: list[tuple[str, str, bytes]] = []
+    for s in value:  # rule 3
+        if ":" not in s or s.split(":", 1)[0] not in REGISTRY:  # only reached string by string
+            return "unknown_algorithm", []
+        ident, text = s.split(":", 1)
+        if B64.fullmatch(text) is None or len(text) % 4:
+            return "malformed_signature_set", []
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError:
+            return "malformed_signature_set", []
+        if base64.b64encode(raw).decode("ascii") != text:
+            return "malformed_signature_set", []
+        comps.append((ident, text, raw))
+    if any(len(raw) != SIG_LEN[ident] for ident, _, raw in comps):  # rule 4
+        return "malformed_signature_set", []
+    idents = [c[0] for c in comps]
+    if len(set(idents)) != len(idents):  # rule 5
+        return "malformed_signature_set", []
+    if [REGISTRY.index(i) for i in idents] != sorted(REGISTRY.index(i) for i in idents):  # rule 6
+        return "malformed_signature_set", []
+    if any(i not in policy["accepted"] for i in idents):
+        return "algorithm_not_accepted", comps
+    if any(r not in idents for r in policy["required"]):
+        return "missing_required_component", comps
+    return None, comps
+
+
+def suite_of(comps: list[tuple[str, str, bytes]]) -> str:
+    return ",".join(c[0] for c in comps)
+
+
+def signing_input(suite: str, message: bytes) -> bytes:
+    if off("suite_binding"):
+        return SUITE_DOMAIN + b"\0\0" + message
+    return SUITE_DOMAIN + b"\0" + suite.encode("ascii") + b"\0" + message
+
+
+def judge_keys(comps: list[tuple[str, str, bytes]], keys: dict[str, bytes]) -> str | None:
+    return "unknown_signer" if any(c[0] not in keys for c in comps) else None
+
+
+def judge_signatures(comps: list[tuple[str, str, bytes]], keys: dict[str, bytes], message: bytes) -> str | None:
+    data = signing_input(suite_of(comps), message)
+    checked = comps[:1] if off("every_component") else comps
+    ok = all(verify_component(i, keys[i], raw, data) for i, _, raw in checked)
+    return None if ok else "bad_signature"
+
+
+# ---------------------------------------------------------------- one case
+
+class Eval:
+    """The strict verdict, plus each stage judged on its own over leniently derived inputs."""
+
+    def __init__(self) -> None:
+        self.verdict: tuple[str, str | None, str | None] = ("accepted", None, None)
+        self.alone: dict[str, str] = {}  # stage -> reason, every stage judged independently
+        self.message: bytes | None = None
+        self.signing_input: bytes | None = None
+        self.manifest: Any = None
+        self.comps: list[tuple[str, str, bytes]] = []
+        self.payload: bytes | None = None
+        self.obj: Any = None
+
+
+def first_refusal(purpose: str, results: dict[str, str | None]) -> tuple[str, str | None, str | None]:
+    for stage in ORDER[purpose]:
+        if stage not in results:
+            raise Failure(f"stage {stage} not reached by the model")
+        if results[stage] is not None:
+            return ("refused", stage, results[stage])
+    return ("accepted", None, None)
+
+
+def evaluate(purpose: str, case: dict[str, Any], domains: dict[str, bytes],
+             keys: dict[str, bytes]) -> Eval:
+    ev = Eval()
+    inp = case["inputs"]
+    policy = case["policy"]
+    strict: dict[str, str | None] = {}
+    lenient: dict[str, str | None] = {}
+    set_value: Any = None
+    lenient_set: Any = None
+    lenient_payload: bytes | None = None
+
+    if purpose in ("skill_upload", "skill_artifact"):
+        artifact = base64.b64decode(inp["artifact_b64"], validate=True)
+        ev.payload = artifact
+        lenient_payload = artifact
+        ev.message = domains[purpose] + b"\0" + artifact
+        text = inp["metadata_json"]
+        meta: Any
+        try:
+            meta = strict_json(text)
+        except ValueError:
+            meta = None
+        reason = None
+        if not (isinstance(meta, dict) and set(meta) == {"artifact_sha256", "schema", "signatures"}
+                and meta["schema"] == METADATA_SCHEMA and isinstance(meta["artifact_sha256"], str)
+                and SHA_FIELD.fullmatch(meta["artifact_sha256"])):
+            reason = "invalid_artifact_signature_metadata"
+        strict["metadata"] = lenient["metadata"] = reason
+        loose = lenient_json(text)
+        if isinstance(loose, list) and loose and isinstance(loose[0], dict):
+            loose = loose[0]
+        want = "sha256:" + hashlib.sha256(artifact).hexdigest()
+        if reason is None:
+            strict["digest"] = (None if meta["artifact_sha256"] == want or off("digest")
+                                else "artifact_digest_mismatch")
+            set_value = meta["signatures"]
+        if isinstance(loose, dict):
+            dv = loose.get("artifact_sha256")
+            if isinstance(dv, str):
+                norm = dv.lower() if dv.lower().startswith("sha256:") else "sha256:" + dv.lower()
+                lenient["digest"] = None if norm == want else "artifact_digest_mismatch"
+            if "signatures" in loose:
+                lenient_set = loose["signatures"]
+
+    elif purpose == "skill_manifest":
+        text = inp["skill_yaml"]
+        mapping: Any = None
+        reason = None
+        if len(text.encode("utf-8")) > MAX_SKILL_YAML:
+            reason = "invalid_manifest"
+        else:
+            try:
+                mapping = yaml_build(text, strict=True)
+            except (ValueError, yaml.YAMLError):
+                reason = "invalid_manifest"
+        if reason is None and (not isinstance(mapping, dict) or "signatures" not in mapping
+                               or "signature" in mapping):
+            reason = "invalid_manifest"
+        if reason is None and mapping["signatures"] == "bundled":
+            reason = "bundled_signature_not_allowed"
+        strict["manifest"] = lenient["manifest"] = reason
+        # The mapping skills-package/v4's field table admits for a community package: a strict
+        # parse, a mapping, no field outside the table (signature, which v4 refuses, included), and signatures
+        # present and not the bundled sentinel, which the table gives to packages shipping
+        # with the runtime.
+        if isinstance(mapping, dict) and "signature" not in mapping and "signatures" in mapping \
+                and mapping["signatures"] != "bundled" and all(k in MANIFEST_FIELDS for k in mapping):
+            ev.manifest = mapping
+        try:
+            loose = yaml_build(text, strict=False)
+        except (ValueError, yaml.YAMLError):
+            loose = None
+        if isinstance(loose, list) and loose and isinstance(loose[0], dict):
+            loose = loose[0]
+        if isinstance(loose, dict) and "signatures" in loose:
+            lenient_set = loose["signatures"]
+            unsigned = {k: v for k, v in loose.items() if k != "signatures"}
+            lenient_payload = canonical(unsigned, allow_nan=True)
+        if ev.manifest is not None:
+            unsigned = {k: v for k, v in mapping.items() if k != "signatures"}
+            ev.payload = canonical(unsigned)
+            ev.message = domains[purpose] + b"\0" + ev.payload
+            ev.obj = mapping
+        if reason is None:
+            set_value = mapping["signatures"]
+
+    else:  # skill_digest
+        text = inp["statement_json"]
+        try:
+            st = strict_json(text)
+        except ValueError:
+            st = None
+        reason = None
+        if not (isinstance(st, dict)
+                and set(st) == {"artifact_sha256", "name", "schema", "signatures", "version"}
+                and st["schema"] == STATEMENT_SCHEMA and isinstance(st["artifact_sha256"], str)
+                and SHA_FIELD.fullmatch(st["artifact_sha256"])
+                and (off("statement_identity") or (name_ok(st["name"]) and version_ok(st["version"])))):
+            reason = "invalid_digest_statement"
+        strict["statement"] = lenient["statement"] = reason
+        loose = derived = lenient_json(text)
+        if isinstance(loose, list) and loose and isinstance(loose[0], dict):
+            loose = loose[0]
+        if isinstance(derived, dict):
+            ev.payload = canonical({k: v for k, v in derived.items() if k != "signatures"})
+            ev.message = domains[purpose] + b"\0" + ev.payload
+            ev.obj = derived
+        if isinstance(loose, dict):
+            if "signatures" in loose:
+                lenient_set = loose["signatures"]
+            lenient_payload = canonical({k: v for k, v in loose.items() if k != "signatures"})
+            req = inp["requested"]
+            lenient["request"] = (None if loose.get("name") == req["name"] and loose.get("version") == req["version"]
+                                  else "statement_not_requested")
+        if reason is None:
+            set_value = st["signatures"]
+            strict_req = inp["requested"]
+            strict["request"] = (None if requested_match(st, strict_req) else "statement_not_requested")
+
+    # stages 3 to 5, strict, once the stages before them pass
+    set_shaped = ("algorithm_not_accepted", "missing_required_component", None)
+    if strict[ORDER[purpose][0]] is None:
+        r, comps = judge_set(set_value, policy)
+        ev.comps = comps
+        if r in set_shaped and ev.message is not None:
+            ev.signing_input = signing_input(suite_of(comps), ev.message)
+        if strict.get("digest") is None:
+            strict["signature_set"] = r
+            if r is None:
+                strict["key_resolution"] = judge_keys(comps, keys)
+                if strict["key_resolution"] is None:
+                    assert ev.message is not None
+                    strict["signature"] = judge_signatures(comps, keys, ev.message)
+    ev.verdict = first_refusal(purpose, _fill(purpose, strict))
+    # fields.message_b64: no message, and so no signing input, for a document refused at
+    # stage 1; the payload stays for the coverage probes.
+    if ev.verdict[1] == ORDER[purpose][0]:
+        ev.message = ev.signing_input = None
+
+    # every stage on its own, over the lenient inputs
+    if lenient_set is not None:
+        r, comps = judge_set(lenient_set, policy)
+        lenient["signature_set"] = r
+        if comps:
+            lenient["key_resolution"] = judge_keys(comps, keys)
+            if any(c[0] in keys for c in comps) and lenient_payload is not None:
+                lenient["signature"] = judge_signatures_partial(comps, keys, domains[purpose] + b"\0" + lenient_payload)
+    ev.alone = {s: r for s, r in lenient.items() if r is not None}
+    return ev
+
+
+def requested_match(st: dict[str, Any], req: dict[str, Any]) -> bool:
+    """signing/v3 Digest statement: compared exactly as strings, no folding or normalisation."""
+    if off("exact_request"):
+        return (str(st["name"]).casefold() == str(req["name"]).casefold()
+                and str(st["version"]).casefold() == str(req["version"]).casefold())
+    return st["name"] == req["name"] and st["version"] == req["version"]
+
+
+def judge_signatures_partial(comps: list[tuple[str, str, bytes]], keys: dict[str, bytes], message: bytes) -> str | None:
+    data = signing_input(suite_of(comps), message)
+    ok = all(verify_component(i, keys[i], raw, data) for i, _, raw in comps if i in keys)
+    return None if ok else "bad_signature"
+
+
+def _fill(purpose: str, strict: dict[str, str | None]) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for stage in ORDER[purpose]:
+        if stage in strict:
+            out[stage] = strict[stage]
+            if strict[stage] is not None:
+                return out
+        else:
+            raise Failure(f"model reached no verdict at stage {stage}")
+    return out
+
+
+# ---------------------------------------------------------------- text
+
+def section(text: str, heading: str) -> str:
+    m = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.DOTALL | re.MULTILINE)
+    if not m:
+        raise Failure(f"no section {heading!r}")
+    return m.group(1)
+
+
+TEXTS = ("signing/v3.md", "skills-package/v4.md", "signature-suite/v1.md")
+
+# The sentences the model above depends on, each beside its inversion, which `--mutations`
+# must see refused. A pin guards an edit to its own sentence; it cannot detect a
+# contradicting sentence added elsewhere, so contract review remains necessary.
+PINS = (
+    ("signing/v3.md", "No two purposes share a domain, so a set signed for one purpose verifies under no other,",
+     "Two purposes may share a domain, so a set signed for one purpose may verify under another,"),
+    ("signing/v3.md", "- `schema` is exactly `ori.skill_artifact_signature.v2`.",
+     "- `schema` is any `ori.skill_artifact_signature` version."),
+    ("signing/v3.md", "`artifact_sha256` is SHA-256 over the exact artifact bytes, and MUST match before any signature is examined.",
+     "`artifact_sha256` is SHA-256 over the exact artifact bytes, and is matched after the signatures are examined."),
+    ("signing/v3.md", "The metadata is strict: an unknown, missing or duplicate field is refused,",
+     "The metadata is lenient: an unknown, missing or duplicate field is ignored,"),
+    ("signing/v3.md", "The statement is strict: an unknown, missing or duplicate field is refused.",
+     "The statement is lenient: an unknown, missing or duplicate field is ignored."),
+    ("signing/v3.md", "each a string, not empty or whitespace-only, with no character of category `Cc`, `Cf`, `Zl`, `Zp` or `Cs` and no DEL, `name` at most 64 characters matching `^[A-Za-z0-9][A-Za-z0-9._-]*$`, and `version` at most 32 characters.",
+     "each any string, with no constraint on its characters or length."),
+    ("signing/v3.md", "compared exactly as strings, with no case folding and no Unicode normalisation.",
+     "compared as strings after case folding and Unicode normalisation."),
+    ("signing/v3.md", "A verifier decides in this order, and refuses at the first failure.",
+     "A verifier decides in any order, and reports every failure."),
+    ("signing/v3.md", "manifest with no `signatures` field or with a `signature` field: `invalid_manifest`.",
+     "manifest with no `signatures` field or with a `signature` field is accepted."),
+    ("signing/v3.md", "Then the sentinel rule: `bundled_signature_not_allowed` for `signatures: bundled` outside the bundled path.",
+     "Then the sentinel rule: `signatures: bundled` is accepted outside the bundled path."),
+    ("signing/v3.md", "every manifest case of the corpus that passes this stage is grammar-valid,",
+     "a manifest case of the corpus that passes this stage may be grammar-invalid,"),
+    ("signing/v3.md", "`artifact_sha256` is the SHA-256 of the bytes received: `artifact_digest_mismatch`.",
+     "`artifact_sha256` is not compared with the bytes received."),
+    ("signing/v3.md", "1. `malformed_signature_set`, or `unknown_algorithm` for a string that breaks the suite's rule 2, a missing colon included;",
+     "1. `malformed_signature_set` for every rule, a missing colon included;"),
+    ("signing/v3.md", "A component whose identifier has no key in the resolved key set: `unknown_signer`.",
+     "A component whose identifier has no key in the resolved key set is skipped."),
+    ("signing/v3.md", "Every component present is verified, whether or not it is required.",
+     "Only the required components are verified."),
+    ("signing/v3.md", "The statement's `name` and `version` are the ones the consumer asked for,",
+     "The statement's `name` alone is the one the consumer asked for,"),
+    ("signing/v3.md", "each refused alone, that is as the case's only defect, except where the reason cannot stand alone:",
+     "each refused in some case, beside any other defect:"),
+    ("signing/v3.md", "a set naming an identifier no step accepts also has no key for it,",
+     "a set naming any refused identifier may also fail any later stage,"),
+    ("signing/v3.md", "the `bundled` sentinel also breaks the suite's rule 1,",
+     "the `bundled` sentinel may also fail any later stage,"),
+    ("signing/v3.md", "a statement whose `name` or `version` is missing or not a string also cannot match the request;",
+     "a statement with any defect may also fail any later stage;"),
+    ("skills-package/v4.md", "A manifest carrying a top-level `signature` field is refused at load with `SkillValidationError`,",
+     "A manifest carrying a top-level `signature` field is accepted,"),
+    ("skills-package/v4.md", "The signature covers the canonicalised `skill.yaml` only, with `signatures` removed.",
+     "The signature covers the canonicalised `skill.yaml` only, with `signatures` kept."),
+    ("signature-suite/v1.md", "Each rule is checked against every string before the next rule is checked,",
+     "Each string is checked against every rule before the next string is checked,"),
+    ("signature-suite/v1.md", "Rule 2 is reported as `unknown_algorithm` instead:",
+     "Rule 2 is reported as `malformed_signature_set` like the others:"),
+    ("signature-suite/v1.md", "ori.signature_suite.v1 0x00 <suite> 0x00 <message>",
+     "ori.signature_suite.v1 0x00 <message>"),
+    ("signature-suite/v1.md", "parameter set its identifier names and the **empty context string**,",
+     "parameter set its identifier names and any context string,"),
+    ("signature-suite/v1.md", "It reports the first refusal that applies and never continues past one:",
+     "It reports every refusal that applies and continues past each:"),
+)
+#: The "refused alone" sentence and its three exceptions: each must also be refused removed.
+EXCEPTION_PINS = PINS[16:20]
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def check_pins(texts: dict[str, str], errs: list[str]) -> None:
+    for path, sentence, _ in PINS:
+        if flat(sentence) not in flat(texts[path]):
+            errs.append(f"text: {path} no longer says {sentence!r}. A pin guards this sentence only; "
+                        "review the contract for any rule stated elsewhere")
+
+
+def check_text(texts: dict[str, str], corpus: dict[str, Any], errs: list[str]) -> dict[str, int]:
+    v3, pkg, suite = (texts[p] for p in TEXTS)
+    check_pins(texts, errs)
+    # Purposes table: purpose -> domain
+    rows = re.findall(r"^\| `(skill_\w+)` \| [^|]+ \| [^|]+ \| `(ori\.skill_\w+\.v3)`, one NUL byte", v3, re.MULTILINE)
+    domains = dict(rows)
+    if tuple(domains) != PURPOSES:
+        errs.append(f"text: Purposes table rows {list(domains)}")
+    if corpus["domains"] != domains:
+        errs.append(f"domains: corpus {corpus['domains']} vs text {domains}")
+    if f'"schema": "{METADATA_SCHEMA}"' not in section(v3, "Detached metadata"):
+        errs.append("text: metadata schema")
+    if f'"schema": "{STATEMENT_SCHEMA}"' not in section(v3, "Digest statement"):
+        errs.append("text: statement schema")
+    if corpus["metadata_schema"] != METADATA_SCHEMA or corpus["statement_schema"] != STATEMENT_SCHEMA:
+        errs.append("corpus schemas disagree with the text")
+    # Verification: stage order and reasons, as the text writes them
+    ver = section(v3, "Verification")
+    stages_in_text = re.findall(r"\*\*`(\w+)`\.?\*\*", ver)
+    expected_stage_seq = ["metadata", "manifest", "statement", "digest", "signature_set",
+                          "key_resolution", "signature", "request"]
+    if stages_in_text != expected_stage_seq:
+        errs.append(f"text: Verification stage sequence {stages_in_text}")
+    for reasons in REASONS.values():
+        for r in reasons:
+            if f"`{r}`" not in ver:
+                errs.append(f"text: reason {r} not in Verification")
+    if corpus["verification_order"] != {k: list(v) for k, v in ORDER.items()}:
+        errs.append(f"verification_order: corpus {corpus['verification_order']}")
+    if corpus["reasons"] != {k: list(v) for k, v in REASONS.items()}:
+        errs.append(f"reasons: corpus {corpus['reasons']}")
+    # suite registry and lengths
+    alg_rows = re.findall(r"^\| `([a-z0-9-]+)` \| [^|]+ \| ([\d,]+) bytes \| ([\d,]+) bytes \| ([\d,]+) characters \|",
+                          section(suite, "Algorithms"), re.MULTILINE)
+    reg = tuple(r[0] for r in alg_rows)
+    if reg != REGISTRY:
+        errs.append(f"text: registry {reg}")
+    for ident, pk, sg, ch in alg_rows:
+        if int(pk.replace(",", "")) != PUB_LEN[ident] or int(sg.replace(",", "")) != SIG_LEN[ident]:
+            errs.append(f"text: lengths of {ident}")
+        if len(ident) + 1 + 4 * -(-SIG_LEN[ident] // 3) != int(ch.replace(",", "")):
+            errs.append(f"text: signature text characters of {ident}")
+    if corpus["registry"] != list(REGISTRY) or corpus["signature_lengths"] != SIG_LEN:
+        errs.append("corpus registry or signature_lengths")
+    if corpus["suite_domain"] != SUITE_DOMAIN.decode():
+        errs.append("suite_domain")
+    # Migration table
+    steps = {}
+    for step, acc, req, gen in re.findall(r"^\| (S[123]) \| [^|]+ \| ([^|]+) \| ([^|]+) \| (\d+) \|",
+                                          section(v3, "Migration"), re.MULTILINE):
+        steps[step] = {"generation": int(gen), "accepted": re.findall(r"`([\w-]+)`", acc),
+                       "required": re.findall(r"`([\w-]+)`", req)}
+    if corpus["steps"] != steps or len(steps) != 3:
+        errs.append(f"steps: corpus {corpus['steps']} vs text {steps}")
+    for step, pol in steps.items():
+        if policy_invalid(pol):
+            errs.append(f"text: step {step} policy is invalid_policy: {policy_invalid(pol)}")
+    if "skill_manifest" not in pkg:
+        errs.append("text: skills-package/v4 does not name skill_manifest")
+    # Size figures
+    size = section(v3, "Size")
+    figures: dict[str, int] = {}
+    m = re.search(r"is ([\d,]+) bytes as a compact JSON array: (\d+) and\s+([\d,]+) characters", size)
+    if not m:
+        errs.append("text: Size set figure not found")
+    else:
+        figures["set_bytes"] = int(m.group(1).replace(",", ""))
+        figures["ed25519_chars"] = int(m.group(2))
+        figures["ml_dsa_65_chars"] = int(m.group(3).replace(",", ""))
+    m = re.search(r"\*\*Detached metadata\*\* with that set is ([\d,]+) bytes", size)
+    if not m:
+        errs.append("text: Size metadata figure not found")
+    else:
+        figures["metadata_bytes"] = int(m.group(1).replace(",", ""))
+    for key, pattern in (
+            ("skill_yaml_without_signatures_bytes", r"sample is ([\d,]+) bytes\s+without its set"),
+            ("skill_yaml_bytes", r"without its set and ([\d,]+) bytes with it"),
+            ("statement_bytes", r"\*\*A digest statement\*\* with that set is ([\d,]+) bytes"),
+            ("statement_max_bytes", r"and at most ([\d,]+) bytes with a 64-character")):
+        m = re.search(pattern, size)
+        if not m:
+            errs.append(f"text: Size figure {key} not found")
+        else:
+            figures[key] = int(m.group(1).replace(",", ""))
+    m = re.search(r"`ml-dsa-65`\s+is ([\d,]+) bytes as a compact JSON array", section(v3, "Purposes"))
+    if not m or int(m.group(1).replace(",", "")) != figures.get("set_bytes"):
+        errs.append("text: Purposes set size disagrees with Size")
+    if figures and figures["set_bytes"] != figures["ed25519_chars"] + figures["ml_dsa_65_chars"] + 4 + 1 + 2:
+        errs.append("text: Size set figure is not its characters, quotes, comma and brackets")
+    return figures
+
+
+def policy_invalid(pol: dict[str, Any]) -> str | None:
+    acc, req, gen = pol.get("accepted"), pol.get("required"), pol.get("generation")
+    if not (isinstance(acc, list) and isinstance(req, list) and type(gen) is int and gen >= 0):
+        return "shape"
+    if not req or not set(req) <= set(acc):
+        return "required"
+    if any(i not in REGISTRY for i in acc + req) or len(set(acc)) != len(acc) or len(set(req)) != len(req):
+        return "identifiers"
+    if {"ml-dsa-65", "ml-dsa-87"} <= set(acc):
+        return "two ML-DSA sets"
+    if gen > 2**53 - 1 - len(set(acc) - set(req)):
+        return "generation"
+    if set(acc) - {"ed25519", "ml-dsa-65"}:
+        return "signing/v3 accepts only ed25519 and ml-dsa-65"
+    return None
+
+
+# ---------------------------------------------------------------- key sets
+
+def check_keys(corpus: dict[str, Any], errs: list[str]) -> dict[str, dict[str, bytes]]:
+    held: dict[str, dict[str, bytes]] = {}
+    for ks, members in corpus["key_sets"].items():
+        for ident, member in members.items():
+            label = f"{ks}/{ident}"
+            seed = hashlib.sha256(b"ori.signing.v3.vectors\0" + label.encode()).digest()
+            if member["label"] != label or bytes.fromhex(member["seed_hex"]) != seed:
+                errs.append(f"key_sets {label}: seed is not the disclosed derivation")
+            pub = base64.b64decode(member["public_b64"], validate=True)
+            if base64.b64encode(pub).decode() != member["public_b64"]:
+                errs.append(f"key_sets {label}: non-canonical base64")
+            if ident == "ed25519":
+                derived = ed_public(seed)
+            elif ident == "ml-dsa-65":
+                derived = mldsa_public(seed)
+            else:
+                cls = mldsa.MLDSA87PrivateKey
+                derived = cls.from_seed_bytes(seed).public_key().public_bytes_raw()
+            if pub != derived:
+                errs.append(f"key_sets {label}: public key is not the seed's")
+    for name, vks in corpus["verifier_key_sets"].items():
+        src = corpus["key_sets"][vks["key_set"]]
+        keys: dict[str, bytes] = {}
+        for ident, b64 in vks["keys"].items():
+            raw = base64.b64decode(b64, validate=True)
+            if ident not in ("ed25519", "ml-dsa-65"):
+                errs.append(f"verifier_key_sets {name}: identifier {ident}")
+            if len(raw) != PUB_LEN.get(ident, -1):
+                errs.append(f"verifier_key_sets {name}/{ident}: refused at load, length")
+            if ident == "ed25519" and ed_admit(raw):
+                errs.append(f"verifier_key_sets {name}/{ident}: refused at load, {ed_admit(raw)}")
+            if b64 != src[ident]["public_b64"]:
+                errs.append(f"verifier_key_sets {name}/{ident}: not its key set's key")
+            keys[ident] = raw
+        if "ed25519" not in keys:
+            errs.append(f"verifier_key_sets {name}: no Ed25519 key")
+        held[name] = keys
+    # no key twice across the sets one verifier holds, compared by identity (bit 255 cleared)
+    seen: dict[bytes, str] = {}
+    for ks, members in corpus["key_sets"].items():
+        for ident, member in members.items():
+            raw = bytearray(base64.b64decode(member["public_b64"]))
+            if ident == "ed25519":
+                raw[31] &= 0x7F
+            if bytes(raw) in seen:
+                errs.append(f"key {ks}/{ident} is also {seen[bytes(raw)]}")
+            seen[bytes(raw)] = f"{ks}/{ident}"
+    return held
+
+
+# ---------------------------------------------------------------- main
+
+def b64_or_none(raw: bytes | None) -> str | None:
+    return None if raw is None else base64.b64encode(raw).decode("ascii")
+
+
+def one_byte_apart(a: bytes, b: bytes) -> bool:
+    return len(a) == len(b) and sum(x != y for x, y in zip(a, b)) == 1
+
+
+def run_checks(texts: dict[str, str], corpus: dict[str, Any]) -> tuple[list[str], list[str], dict[str, int]]:
+    """The whole check, the one entry point the plain run and every mutant go through."""
+    errs: list[str] = []
+    notes: list[str] = []
+    try:
+        figures = check_text(texts, corpus, errs)
+    except Failure as exc:
+        return [str(exc)], notes, {}
+    domains = {p: d.encode("ascii") for p, d in corpus["domains"].items()}
+    held = check_keys(corpus, errs)
+
+    # samples
+    art = base64.b64decode(corpus["sample_artifact"]["artifact_b64"], validate=True)
+    if hashlib.sha256(art).hexdigest() != corpus["sample_artifact"]["sha256"]:
+        errs.append("sample_artifact: sha256")
+    sm = corpus["sample_manifest"]
+    sample_map = yaml_build(sm["skill_yaml"], strict=True)
+    if sample_map != sm["manifest"]:
+        errs.append("sample_manifest: manifest is not its skill_yaml's strict parse")
+    sample_canon = canonical({k: v for k, v in sample_map.items() if k != "signatures"})
+    if base64.b64decode(sm["canonical_unsigned_b64"]) != sample_canon \
+            or hashlib.sha256(sample_canon).hexdigest() != sm["canonical_unsigned_sha256"]:
+        errs.append("sample_manifest: canonical unsigned bytes")
+    if grammar_errors(sample_map):
+        errs.append(f"sample_manifest: grammar {grammar_errors(sample_map)}")
+
+    counts: dict[str, int] = {}
+    evals: dict[str, dict[str, tuple[dict[str, Any], Eval]]] = {}
+    for purpose in PURPOSES:
+        cases = corpus[purpose]
+        evals[purpose] = {}
+        names = [c["name"] for c in cases]
+        if len(set(names)) != len(names):
+            errs.append(f"{purpose}: duplicate case names")
+        for case in cases:
+            where = f"{purpose}/{case['name']}"
+            if set(case) != {"name", "note", "purpose", "step", "policy", "key_set", "inputs", "message_b64",
+                             "signing_input_b64", "expected"}:
+                errs.append(f"{where}: fields {sorted(case)}")
+                continue
+            if case["purpose"] != purpose:
+                errs.append(f"{where}: purpose {case['purpose']}")
+            if case["policy"] != corpus["steps"].get(case["step"]):
+                errs.append(f"{where}: policy is not step {case['step']}'s")
+            if corpus["verifier_key_sets"].get(case["key_set"], {}).get("key_set") != KEY_SET_OF[purpose]:
+                errs.append(f"{where}: key set {case['key_set']} is not {KEY_SET_OF[purpose]}'s")
+                continue
+            keys = held[case["key_set"]]
+            ev = evaluate(purpose, case, domains, keys)
+            evals[purpose][case["name"]] = (case, ev)
+            got = ev.verdict
+            exp = case["expected"]
+            exp_t = (("accepted", None, None) if exp == {"result": "accepted"}
+                     else (exp.get("result"), exp.get("stage"), exp.get("reason")))
+            if exp_t[0] == "refused" and set(exp) != {"result", "stage", "reason"}:
+                errs.append(f"{where}: expected fields {sorted(exp)}")
+            if got != exp_t:
+                errs.append(f"{where}: recomputed {got}, recorded {exp_t}")
+            # aloneness: every other stage judged on its own
+            exempt = inherent(got[2], case, ev, corpus["steps"]) if got[0] == "refused" else set()
+            others = {s: r for s, r in ev.alone.items()
+                      if not (got[0] == "refused" and s == got[1]) and s not in exempt}
+            if others:
+                notes.append(f"{where}: refused at {got[1]} but also fails {others} on its own")
+            if ev.verdict[0] == "accepted" and ev.alone:
+                errs.append(f"{where}: accepted yet a stage fails on its own: {ev.alone}")
+            # recorded derivations
+            if case["message_b64"] != b64_or_none(ev.message):
+                errs.append(f"{where}: message_b64 recorded {'null' if case['message_b64'] is None else 'bytes'}"
+                            f" disagrees with the recomputation ({'null' if ev.message is None else 'bytes'})")
+            if case["signing_input_b64"] != b64_or_none(ev.signing_input):
+                errs.append(f"{where}: signing_input_b64 recorded {'null' if case['signing_input_b64'] is None else 'bytes'}"
+                            f" disagrees with the recomputation ({'null' if ev.signing_input is None else 'bytes'})")
+            if purpose == "skill_manifest":
+                if case["inputs"].get("manifest") != ev.manifest or set(case["inputs"]) != {"skill_yaml", "manifest"}:
+                    errs.append(f"{where}: inputs.manifest is not the mapping the field table admits")
+                if got[0] == "accepted" or got[1] != "manifest":
+                    g = grammar_errors(ev.obj)
+                    if g:
+                        errs.append(f"{where}: past the manifest stage but grammar-invalid: {g}")
+            counts[purpose] = counts.get(purpose, 0) + 1
+
+    coverage(corpus, evals, domains, held, sample_canon, art, errs)
+    sizes(corpus, evals, figures, errs)
+    return errs, notes, counts
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parent.parent)
+    ap.add_argument("--mutations", action="store_true")
+    args = ap.parse_args()
+    root: pathlib.Path = args.root
+    texts = {p: (root / p).read_text(encoding="utf-8") for p in TEXTS}
+    try:
+        corpus = strict_json((root / "signing/vectors-v3.json").read_text(encoding="utf-8"))
+    except ValueError as exc:
+        print(f"check-signing-vectors-v3: signing/vectors-v3.json: {exc}", file=sys.stderr)
+        return 1
+    errs, notes, counts = run_checks(texts, corpus)
+    total = sum(counts.values())
+    for n in notes:
+        print(f"note: {n}")
+    for e in errs:
+        print(f"FAIL: {e}", file=sys.stderr)
+    summary = ", ".join(f"{p} {counts.get(p, 0)}" for p in PURPOSES)
+    status = "OK" if not errs else f"{len(errs)} disagreement(s)"
+    print(f"check-signing-vectors-v3: {status}: {total} cases ({summary}); {len(notes)} not refused alone")
+    if errs:
+        return 1
+    if args.mutations:
+        killed, n = mutations(texts, corpus)
+        print(f"check-signing-vectors-v3: mutations: {killed} of {n} refused as predicted")
+        return 0 if killed == n else 1
+    return 0
+
+
+# ---------------------------------------------------------------- mutations
+
+MODEL_FLAGS = ("digest", "exact_request", "every_component", "suite_binding", "duplicate_refusal",
+               "statement_identity", "rule_per_string")
+INPUT_TEXT = {"skill_upload": "metadata_json", "skill_artifact": "metadata_json",
+              "skill_manifest": "skill_yaml", "skill_digest": "statement_json"}
+
+
+def _case(corpus: dict[str, Any], purpose: str, name: str) -> dict[str, Any]:
+    return next(c for c in corpus[purpose] if c["name"] == name)
+
+
+def _flip_component(case: dict[str, Any], ident: str) -> bool:
+    """Flip one bit of the carried component for `ident`, in the input text as carried."""
+    key = INPUT_TEXT[case["purpose"]]
+    text = case["inputs"][key]
+    m = re.search(re.escape(ident) + r":([A-Za-z0-9+/]+={0,2})", text)
+    if not m:
+        return False
+    raw = bytearray(base64.b64decode(m.group(1)))
+    raw[5] ^= 1
+    old, new = m.group(0), f"{ident}:{base64.b64encode(bytes(raw)).decode()}"
+    case["inputs"][key] = text[:m.start(0)] + new + text[m.end(0):]
+    parsed = case["inputs"].get("manifest")
+    if isinstance(parsed, dict) and isinstance(parsed.get("signatures"), list):
+        parsed["signatures"] = [new if x == old else x for x in parsed["signatures"]]
+    return True
+
+
+def _sentence_re(sentence: str) -> re.Pattern[str]:
+    return re.compile(r"\s+".join(re.escape(w) for w in sentence.split()))
+
+
+def corpus_mutants(corpus: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    out: list[tuple[str, dict[str, Any]]] = []
+
+    def mutant(label: str, edit: Any) -> None:
+        c = copy.deepcopy(corpus)
+        if edit(c) is not False:
+            out.append((label, c))
+
+    refused_bad = {"result": "refused", "stage": "signature", "reason": "bad_signature"}
+    for purpose in PURPOSES:
+        mutant(f"{purpose}: accepted verdict flipped to refused",
+               lambda c, p=purpose: _case(c, p, "s2_accepted_dual_set").__setitem__("expected", dict(refused_bad)))
+        mutant(f"{purpose}: refused verdict flipped to accepted",
+               lambda c, p=purpose: _case(c, p, "bad_signature_ed25519").__setitem__("expected", {"result": "accepted"}))
+        order = ORDER[purpose]
+        for stage in order:
+            first = next((c for c in corpus[purpose] if c["expected"].get("stage") == stage), None)
+            if first is None:
+                continue
+            moved = order[(order.index(stage) + 1) % len(order)]
+            mutant(f"{purpose}/{first['name']}: stage moved to {moved}",
+                   lambda c, p=purpose, n=first["name"], m=moved: _case(c, p, n)["expected"].__setitem__("stage", m))
+            for reason in REASONS[stage]:
+                if reason != first["expected"]["reason"]:
+                    mutant(f"{purpose}/{first['name']}: reason moved to {reason}",
+                           lambda c, p=purpose, n=first["name"], r=reason: _case(c, p, n)["expected"].__setitem__("reason", r))
+            if len(REASONS[stage]) == 1:
+                other = REASONS["signature"][0] if stage != "signature" else REASONS["key_resolution"][0]
+                mutant(f"{purpose}/{first['name']}: reason moved to {other}",
+                       lambda c, p=purpose, n=first["name"], r=other: _case(c, p, n)["expected"].__setitem__("reason", r))
+        for ident in ("ed25519", "ml-dsa-65"):
+            mutant(f"{purpose}: s3_accepted_dual_set {ident} signature bit flipped",
+                   lambda c, p=purpose, i=ident: _flip_component(_case(c, p, "s3_accepted_dual_set"), i))
+        first_stage = next(c["name"] for c in corpus[purpose] if c["expected"].get("stage") == order[0])
+        mutant(f"{purpose}/{first_stage}: a message put on a stage-1 refusal",
+               lambda c, p=purpose, n=first_stage: _case(c, p, n).__setitem__(
+                   "message_b64", _case(c, p, "s2_accepted_dual_set")["message_b64"]))
+        mutant(f"{purpose}/set_not_a_list: a signing input put on a malformed set",
+               lambda c, p=purpose: _case(c, p, "set_not_a_list").__setitem__(
+                   "signing_input_b64", _case(c, p, "s2_accepted_dual_set")["signing_input_b64"]))
+        for key, value in corpus["sizes"][purpose].items():
+            if key == "case":
+                continue
+            if isinstance(value, dict):
+                for sub in value:
+                    mutant(f"{purpose}: sizes.{key}.{sub} off by one",
+                           lambda c, p=purpose, k=key, s=sub: c["sizes"][p][k].__setitem__(s, c["sizes"][p][k][s] + 1))
+            else:
+                mutant(f"{purpose}: sizes.{key} off by one",
+                       lambda c, p=purpose, k=key: c["sizes"][p].__setitem__(k, c["sizes"][p][k] + 1))
+    for purpose in ("skill_upload", "skill_artifact"):
+        mutant(f"{purpose}: the digest-only case deleted", lambda c, p=purpose: c.__setitem__(
+            p, [x for x in c[p] if x["name"] != "digest_only_artifact_sha256_changed"]))
+    for name, field in (("request_other_name", "name"), ("request_other_version", "version")):
+        def ask_carried(c: dict[str, Any], n: str = name, f: str = field) -> None:
+            case = _case(c, "skill_digest", n)
+            case["inputs"]["requested"][f] = json.loads(case["inputs"]["statement_json"])[f]
+        mutant(f"skill_digest/{name}: the request {field} changed to the statement's", ask_carried)
+    mutant("skill_manifest/s2_accepted_dual_set: inputs.manifest altered",
+           lambda c: _case(c, "skill_manifest", "s2_accepted_dual_set")["inputs"]["manifest"].__setitem__("version", "9"))
+    return out
+
+
+def exception_mutants(corpus: dict[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """(flag, label, corpus) where only the exact exception refuses the corpus."""
+    out = []
+    c = copy.deepcopy(corpus)
+    for purpose in PURPOSES:
+        _flip_component(_case(c, purpose, "set_ml_dsa_87_not_accepted"), "ed25519")
+    out.append(("exact_exception_key", ("the unknown-identifier exception widened past key_resolution, "
+                                        "with each set_ml_dsa_87_not_accepted's Ed25519 component also invalid"), c))
+    c = copy.deepcopy(corpus)
+    c["skill_digest"] = [case for case in c["skill_digest"]
+                         if case["expected"].get("stage") != "statement" or _flip_component(case, "ed25519")]
+    out.append(("exact_exception_request", ("the statement exception widened past request, with every "
+                                            "statement-stage case's Ed25519 component also invalid and those "
+                                            "without one deleted"), c))
+    return out
+
+
+def text_mutants(texts: dict[str, str]) -> list[tuple[str, dict[str, str]]]:
+    out = []
+    for path, sentence, inverted in PINS:
+        edited = _sentence_re(sentence).sub(lambda _m, i=inverted: i, texts[path], count=1)
+        out.append((f"{path}: pin inverted: {inverted[:60]!r}", {**texts, path: edited}))
+    for path, sentence, _ in EXCEPTION_PINS:
+        edited = _sentence_re(sentence).sub("", texts[path], count=1)
+        out.append((f"{path}: exception removed: {sentence[:60]!r}", {**texts, path: edited}))
+    figures = (("signing/v3.md", "is 4,525 bytes as a compact JSON array:", "is 4,526 bytes as a compact JSON array:"),
+               ("signing/v3.md", "96 and 4,422 characters", "96 and 4,423 characters"),
+               ("signing/v3.md", "with that set is 4,675 bytes", "with that set is 4,676 bytes"),
+               ("signing/v3.md", "945 bytes without its set", "946 bytes without its set"),
+               ("signing/v3.md", "5,481 bytes with it", "5,482 bytes with it"),
+               ("signing/v3.md", "with that set is 4,721 bytes", "with that set is 4,722 bytes"),
+               ("signing/v3.md", "at most 4,888 bytes", "at most 4,887 bytes"),
+               ("signing/v3.md", "`ori.skill_digest.v3`, one NUL byte", "`ori.skill_digest.v4`, one NUL byte"),
+               ("signing/v3.md", "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | 2 |",
+                "| S3 | `ed25519`, `ml-dsa-65` | `ed25519`, `ml-dsa-65` | `ed25519` | 2 |"),
+               ("signature-suite/v1.md", "| 1,952 bytes | 3,309 bytes | 4,422 characters |",
+                "| 1,952 bytes | 3,310 bytes | 4,422 characters |"))
+    for path, old, new in figures:
+        edited = _sentence_re(old).sub(lambda _m, n=new: n, texts[path], count=1)
+        out.append((f"{path}: figure changed: {new[:60]!r}", {**texts, path: edited}))
+    return out
+
+
+def mutations(texts: dict[str, str], corpus: dict[str, Any]) -> tuple[int, int]:
+    """Every mutant goes through run_checks, the entry point the plain run uses."""
+    global OFF
+    killed = total = 0
+
+    def expect(label: str, refused: bool) -> None:
+        nonlocal killed, total
+        total += 1
+        if refused:
+            killed += 1
+        else:
+            print(f"  SURVIVED {label}", file=sys.stderr)
+
+    def refuses(t: dict[str, str], c: dict[str, Any]) -> bool:
+        errs = run_checks(t, c)[0]
+        return bool(errs) and not any(e.startswith("no section") for e in errs)
+
+    for label, mutated in corpus_mutants(corpus):
+        expect(f"corpus: {label}", refuses(texts, mutated))
+    for flag in MODEL_FLAGS:
+        OFF = frozenset({flag})
+        try:
+            expect(f"verifier: {flag} switched off", refuses(texts, corpus))
+        finally:
+            OFF = frozenset()
+    for flag, label, mutated in exception_mutants(corpus):
+        real = refuses(texts, mutated)
+        OFF = frozenset({flag})
+        try:
+            widened = refuses(texts, mutated)
+        finally:
+            OFF = frozenset()
+        # Killed only where the exact exception is what refuses: the widened model accepts.
+        expect(f"verifier: {label}", real and not widened)
+    for label, mutated_texts in text_mutants(texts):
+        unchanged = all(mutated_texts[p] == texts[p] for p in TEXTS)
+        expect(f"text: {label}", not unchanged and refuses(mutated_texts, corpus))
+    return killed, total
+
+
+
+
+def coverage(corpus: dict[str, Any], evals: dict[str, dict[str, tuple[dict[str, Any], Eval]]],
+             domains: dict[str, bytes], held: dict[str, dict[str, bytes]], sample_canon: bytes,
+             art: bytes, errs: list[str]) -> None:
+    for purpose in PURPOSES:
+        items = evals[purpose].values()
+        full = held[KEY_SET_OF[purpose]]
+        for step in ("S1", "S2", "S3"):
+            if not any(c["step"] == step and ev.verdict[0] == "accepted" for c, ev in items):
+                errs.append(f"coverage {purpose}: no set accepted at {step}")
+        for stage in ORDER[purpose]:
+            for reason in REASONS[stage]:
+                if not any(ev.verdict == ("refused", stage, reason)
+                           and not {s for s in ev.alone if s != stage} - inherent(reason, c, ev, corpus["steps"])
+                           for c, ev in items):
+                    errs.append(f"coverage {purpose}: no case refused alone for {stage}/{reason}")
+        sample_payload = {"skill_upload": art, "skill_artifact": art, "skill_manifest": sample_canon}.get(purpose)
+        if purpose == "skill_digest":
+            s3 = evals[purpose].get("s3_accepted_dual_set")
+            sample_payload = s3[1].payload if s3 else None
+        # a set verified under each other purpose, refused here
+        for other in PURPOSES:
+            if other == purpose:
+                continue
+            hit = False
+            for c, ev in items:
+                if ev.verdict != ("refused", "signature", "bad_signature") or ev.payload is None:
+                    continue
+                data = signing_input(suite_of(ev.comps), domains[other] + b"\0" + ev.payload)
+                if all(verify_component(i, full[i], raw, data) for i, _, raw in ev.comps if i in full):
+                    hit = True
+                    break
+            if not hit:
+                errs.append(f"coverage {purpose}: no set signed under {other} and refused here")
+        # a component moved from a set of another suite
+        hit = False
+        for c, ev in items:
+            if ev.verdict != ("refused", "signature", "bad_signature") or ev.message is None:
+                continue
+            own = suite_of(ev.comps)
+            for i, _, raw in ev.comps:
+                for alt in ("ed25519", "ed25519,ml-dsa-65", "ml-dsa-65", "ed25519,ml-dsa-87", "ed25519,ml-dsa-65,ml-dsa-87"):
+                    if alt != own and i in alt.split(",") and i in full and \
+                            verify_component(i, full[i], raw, signing_input(alt, ev.message)):
+                        hit = True
+        if not hit:
+            errs.append(f"coverage {purpose}: no component moved from a set of another suite")
+        # one byte of the payload changed, refused at the stage that sees it
+        hit = False
+        for c, ev in items:
+            if ev.verdict[0] == "refused" and ev.verdict[1] in ("digest", "signature") and ev.payload is not None \
+                    and sample_payload is not None and one_byte_apart(ev.payload, sample_payload):
+                hit = True
+        if not hit:
+            errs.append(f"coverage {purpose}: no case with one byte of the payload changed")
+        if purpose == "skill_manifest":
+            hit = False
+            for c, ev in items:
+                if ev.verdict == ("refused", "signature", "bad_signature") and isinstance(ev.obj, dict):
+                    a = {k: v for k, v in ev.obj.items() if k not in ("signatures", "config_schema")}
+                    b = {k: v for k, v in corpus["sample_manifest"]["manifest"].items()
+                         if k not in ("signatures", "config_schema")}
+                    if a == b and ev.obj.get("config_schema") != corpus["sample_manifest"]["manifest"]["config_schema"] \
+                            and not grammar_errors(ev.obj):
+                        hit = True
+            if not hit:
+                errs.append("coverage skill_manifest: no grammar-valid config_schema altered after signing")
+        if purpose == "skill_digest":
+            for field in ("name", "version"):
+                hit = False
+                for c, ev in items:
+                    if ev.verdict == ("refused", "request", "statement_not_requested") and isinstance(ev.obj, dict):
+                        req = c["inputs"]["requested"]
+                        other = "version" if field == "name" else "name"
+                        if ev.obj[field] != req[field] and ev.obj[other] == req[other]:
+                            hit = True
+                if not hit:
+                    errs.append(f"coverage skill_digest: no valid statement for another {field}")
+
+
+def inherent(reason: str, case: dict[str, Any], ev: Eval, steps: dict[str, Any]) -> set[str]:
+    """The later stages signing/v3's Vectors section lets a reason fail beside, and no other.
+
+    The text lists three: a set naming an identifier no step accepts also has no key for
+    it; the bundled sentinel also breaks the suite's rule 1; a statement whose name or
+    version is missing or not a string also cannot match the request.
+    """
+    every = set(ORDER[case["purpose"]])
+    if reason == "algorithm_not_accepted":
+        every_step = set().union(*(set(p["accepted"]) for p in steps.values()))
+        unaccepted = {i for i, _, _ in ev.comps if i not in case["policy"]["accepted"]}
+        if unaccepted and not unaccepted & every_step:
+            return every if off("exact_exception_key") else {"key_resolution"}
+    if reason == "bundled_signature_not_allowed":
+        return {"signature_set"}
+    if reason == "invalid_digest_statement" and isinstance(ev.obj, dict) \
+            and not (isinstance(ev.obj.get("name"), str) and isinstance(ev.obj.get("version"), str)):
+        return every if off("exact_exception_request") else {"request"}
+    return set()
+
+
+@functools.cache
+def widest_char_bytes() -> int:
+    return max(len(json.dumps(chr(c), ensure_ascii=False).encode()) - 2
+               for c in range(0x20, 0x110000) if identity_ok(chr(c)))
+
+
+def sizes(corpus: dict[str, Any], evals: dict[str, dict[str, tuple[dict[str, Any], Eval]]],
+          figures: dict[str, int], errs: list[str]) -> None:
+    rec = corpus["sizes"]
+    for purpose in PURPOSES:
+        r = rec.get(purpose, {})
+        pair = evals[purpose].get(r.get("case", ""))
+        if pair is None:
+            errs.append(f"sizes {purpose}: case {r.get('case')} not found")
+            continue
+        case, ev = pair
+        if case["step"] != "S3" or ev.verdict[0] != "accepted":
+            errs.append(f"sizes {purpose}: {case['name']} is not an accepted S3 case")
+        texts = [f"{i}:{t}" for i, t, _ in ev.comps]
+        set_bytes = len(json.dumps(texts, separators=(",", ":")).encode())
+        chars = {t.split(":", 1)[0]: len(t) for t in texts}
+        got: dict[str, Any] = {"case": case["name"], "set_bytes": set_bytes, "component_characters": chars}
+        if purpose in ("skill_upload", "skill_artifact"):
+            meta = strict_json(case["inputs"]["metadata_json"])
+            got["metadata_bytes"] = len(canonical(meta))
+            if canonical(meta).decode() != case["inputs"]["metadata_json"]:
+                errs.append(f"sizes {purpose}: the S3 metadata as carried is not its compact sorted JSON")
+            if got["metadata_bytes"] != figures.get("metadata_bytes"):
+                errs.append(f"sizes {purpose}: metadata {got['metadata_bytes']} bytes, text says {figures.get('metadata_bytes')}")
+        elif purpose == "skill_manifest":
+            y = case["inputs"]["skill_yaml"]
+            got["skill_yaml_bytes"] = len(y.encode("utf-8"))
+            stripped = re.sub(r"^signatures:\n(?:[ -].*\n?)*", "", y, flags=re.MULTILINE)
+            got["skill_yaml_without_signatures_bytes"] = len(stripped.encode("utf-8"))
+            if got["skill_yaml_bytes"] > MAX_SKILL_YAML:
+                errs.append("sizes skill_manifest: skill.yaml over 1 MiB")
+            for key in ("skill_yaml_bytes", "skill_yaml_without_signatures_bytes"):
+                if got[key] != figures.get(key):
+                    errs.append(f"sizes skill_manifest: {key} {got[key]}, text says {figures.get(key)}")
+        else:
+            st = strict_json(case["inputs"]["statement_json"])
+            got["statement_bytes"] = len(canonical(st))
+            if canonical(st).decode() != case["inputs"]["statement_json"]:
+                errs.append("sizes skill_digest: the S3 statement as carried is not its compact sorted JSON")
+            if got["statement_bytes"] != figures.get("statement_bytes"):
+                errs.append(f"sizes skill_digest: statement {got['statement_bytes']} bytes, text says "
+                            f"{figures.get('statement_bytes')}")
+            # The largest statement the identity rules admit with this set: name is ASCII
+            # under its pattern (one byte a character, nothing escaped), and a version
+            # character is at most four UTF-8 bytes unescaped (the characters JSON escapes
+            # are control characters, refused, or '"' and '\\', two bytes escaped).
+            widest = dict(st, name="A" * 64, version="\U0001F600" * 32)
+            if not (name_ok(widest["name"]) and version_ok(widest["version"])):
+                errs.append("sizes skill_digest: the widest statement breaks the identity rules")
+            if widest_char_bytes() != 4:
+                errs.append("sizes skill_digest: a version character can take other than four bytes at most")
+            widest_bytes = len(canonical(widest))
+            if widest_bytes != figures.get("statement_max_bytes"):
+                errs.append(f"sizes skill_digest: widest statement {widest_bytes} bytes, text says "
+                            f"{figures.get('statement_max_bytes')}")
+        if got["set_bytes"] != figures.get("set_bytes"):
+            errs.append(f"sizes {purpose}: set {set_bytes} bytes, text says {figures.get('set_bytes')}")
+        if chars != {"ed25519": figures.get("ed25519_chars"), "ml-dsa-65": figures.get("ml_dsa_65_chars")}:
+            errs.append(f"sizes {purpose}: component characters {chars} disagree with the text")
+        if got != r:
+            errs.append(f"sizes {purpose}: recomputed {got}, recorded {r}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
