@@ -543,7 +543,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 
 | Contract | Version | Maturity | Compatibility | Frozen by |
 | --- | --- | --- | --- | --- |
-| alert-delivery | v1 | `draft` | `frozen` | claiming-merge, runtime `def9da7`, 2026-12-14; audit complete |
+| alert-delivery | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit complete |
 | alert-delivery | v2 | `draft` | `amendable` | — |
 | alert-delivery | v3 | `draft` | `amendable` | — |
 | alert-delivery-transport | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit pending |
