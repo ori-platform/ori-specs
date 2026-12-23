@@ -1,0 +1,1095 @@
+#!/usr/bin/env python3
+"""Generate signing/vectors-v3.json.
+
+The corpus for signing/v3: the four skill signature purposes, `skill_upload`,
+`skill_artifact`, `skill_manifest` and `skill_digest`, each a signature set under
+signature-suite/v1, decided against the purpose's key set under the verifier's
+kept policy at each migration step S1 to S3, with the stage and reason
+signing/v3 *Verification* refuses each with.
+
+Ed25519 is signed by pyca/cryptography; ML-DSA by dilithium-py, FIPS 204
+deterministic signing with the empty context string. Every key derives from a
+disclosed test seed. The generator decides every case itself, in signing/v3's
+order, and refuses to write a corpus whose declared verdict differs from the
+one it reaches.
+
+    python3 scripts/generate-signing-vectors-v3          # write
+    python3 scripts/generate-signing-vectors-v3 --check  # reproduce
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import copy
+import hashlib
+import json
+import math
+import re
+import sys
+import unicodedata
+from pathlib import Path
+
+import yaml
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from dilithium_py.ml_dsa import ML_DSA_65, ML_DSA_87
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "signing" / "vectors-v3.json"
+
+SUITE_DOMAIN = b"ori.signature_suite.v1"
+PURPOSES = ("skill_upload", "skill_artifact", "skill_manifest", "skill_digest")
+DOMAIN = {
+    "skill_upload": b"ori.skill_upload.v3",
+    "skill_artifact": b"ori.skill_artifact.v3",
+    "skill_manifest": b"ori.skill_manifest.v3",
+    "skill_digest": b"ori.skill_digest.v3",
+}
+ARTIFACT_PURPOSES = ("skill_upload", "skill_artifact")
+METADATA_SCHEMA = "ori.skill_artifact_signature.v2"
+METADATA_SCHEMA_V2_CONTRACT = "ori.skill_artifact_signature.v1"
+METADATA_FIELDS = ("artifact_sha256", "schema", "signatures")
+STATEMENT_SCHEMA = "ori.skill_digest_statement.v1"
+STATEMENT_FIELDS = ("artifact_sha256", "name", "schema", "signatures", "version")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
+REGISTRY = ("ed25519", "ml-dsa-65", "ml-dsa-87")
+MLDSA = {"ml-dsa-65": ML_DSA_65, "ml-dsa-87": ML_DSA_87}
+SIGNATURE_LENGTH = {"ed25519": 64, "ml-dsa-65": 3309, "ml-dsa-87": 4627}
+PUBLIC_LENGTH = {"ed25519": 32, "ml-dsa-65": 1952, "ml-dsa-87": 2592}
+BOTH = ("ed25519", "ml-dsa-65")
+ED = ("ed25519",)
+STEPS = {
+    "S1": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S2": {"generation": 1, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519"]},
+    "S3": {"generation": 2, "accepted": ["ed25519", "ml-dsa-65"], "required": ["ed25519", "ml-dsa-65"]},
+}
+VERIFICATION_ORDER = {
+    "skill_upload": ["metadata", "digest", "signature_set", "key_resolution", "signature"],
+    "skill_artifact": ["metadata", "digest", "signature_set", "key_resolution", "signature"],
+    "skill_manifest": ["manifest", "signature_set", "key_resolution", "signature"],
+    "skill_digest": ["statement", "signature_set", "key_resolution", "signature", "request"],
+}
+REASONS = {
+    "metadata": ("invalid_artifact_signature_metadata",),
+    "manifest": ("invalid_manifest", "bundled_signature_not_allowed"),
+    "digest": ("artifact_digest_mismatch",),
+    "signature_set": ("malformed_signature_set", "unknown_algorithm", "algorithm_not_accepted",
+                      "missing_required_component"),
+    "key_resolution": ("unknown_signer",),
+    "signature": ("bad_signature",),
+    "statement": ("invalid_digest_statement",),
+    "request": ("statement_not_requested",),
+}
+# skills-package/v3's top-level field table, with v4's `signatures` in place of `signature`.
+MANIFEST_FIELDS = ("name", "version", "author", "triggers", "sensors_required", "actions", "prompts",
+                   "config", "config_schema", "signatures")
+BUNDLED = "bundled"
+
+
+# --- Keys and signing ---------------------------------------------------------
+
+
+def b64(data: bytes) -> str:
+    return base64.b64encode(data).decode("ascii")
+
+
+def seed(label: str) -> bytes:
+    return hashlib.sha256(b"ori.signing.v3.vectors\x00" + label.encode()).digest()
+
+
+class KeySet:
+    def __init__(self, label: str, algorithms: tuple[str, ...]):
+        self.label = label
+        self.seeds: dict[str, bytes] = {}
+        self.keys: dict[str, tuple[bytes, object]] = {}
+        for alg in algorithms:
+            s = seed(f"{label}/{alg}")
+            self.seeds[alg] = s
+            if alg == "ed25519":
+                private = Ed25519PrivateKey.from_private_bytes(s)
+                public = private.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
+                self.keys[alg] = (public, private)
+            else:
+                public, private = MLDSA[alg].key_derive(s)
+                self.keys[alg] = (public, private)
+            assert len(self.keys[alg][0]) == PUBLIC_LENGTH[alg]
+
+    def public_b64(self, alg: str) -> str:
+        return b64(self.keys[alg][0])
+
+    def sign(self, alg: str, data: bytes) -> bytes:
+        private = self.keys[alg][1]
+        if alg == "ed25519":
+            return private.sign(data)  # type: ignore[union-attr]
+        return MLDSA[alg].sign(private, data, deterministic=True)  # type: ignore[arg-type]
+
+    def entry(self) -> dict[str, dict[str, str]]:
+        return {alg: {"label": f"{self.label}/{alg}", "seed_hex": self.seeds[alg].hex(),
+                      "public_b64": self.public_b64(alg)} for alg in self.keys}
+
+
+AUTHOR = KeySet("author", BOTH)
+HUB_ARTIFACT = KeySet("hub_artifact_anchor", BOTH)
+HUB_MANIFEST = KeySet("hub_manifest_anchor", BOTH)
+# A key set no verifier holds: a forger's, and the only holder of an ml-dsa-87 key.
+ROGUE = KeySet("rogue", ("ed25519", "ml-dsa-65", "ml-dsa-87"))
+SETS = {ks.label: ks for ks in (AUTHOR, HUB_ARTIFACT, HUB_MANIFEST, ROGUE)}
+SIGNER = {"skill_upload": AUTHOR, "skill_artifact": HUB_ARTIFACT, "skill_manifest": HUB_MANIFEST,
+          "skill_digest": HUB_ARTIFACT}
+
+# The key set a verifier holds for a purpose: one key for each identifier its
+# signer signs with, so both, or at S1 its Ed25519 key alone (signing/v3 Key
+# sets). skill_artifact and skill_digest share the Hub artifact anchor.
+VERIFIER_KEY_SETS = {}
+for _ks in dict.fromkeys(SIGNER.values()):
+    VERIFIER_KEY_SETS[_ks.label] = (_ks, BOTH)
+    VERIFIER_KEY_SETS[f"{_ks.label}_ed25519_only"] = (_ks, ED)
+
+
+def held_keys(name: str) -> dict[str, bytes]:
+    ks, algs = VERIFIER_KEY_SETS[name]
+    return {a: ks.keys[a][0] for a in algs}
+
+
+def verifier_key_sets_json() -> dict:
+    return {name: {"key_set": ks.label, "keys": {a: ks.public_b64(a) for a in algs}}
+            for name, (ks, algs) in VERIFIER_KEY_SETS.items()}
+
+
+def load_key_sets() -> None:
+    """signing/v3 Key sets: each key admitted, and no key twice in one set."""
+    for name in VERIFIER_KEY_SETS:
+        keys = held_keys(name)
+        for alg, key in keys.items():
+            assert len(key) == PUBLIC_LENGTH[alg], name
+        assert len(set(keys.values())) == len(keys), name
+
+
+def canonical(value: object) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                      allow_nan=False).encode("utf-8")
+
+
+def compact_sorted(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def suite_of(algorithms) -> str:
+    return ",".join(a for a in REGISTRY if a in algorithms)
+
+
+def message(purpose: str, payload: bytes) -> bytes:
+    return DOMAIN[purpose] + b"\x00" + payload
+
+
+def signing_input(msg: bytes, algs) -> bytes:
+    return SUITE_DOMAIN + b"\x00" + suite_of(algs).encode() + b"\x00" + msg
+
+
+def sign_set(signers: dict, msg: bytes, algs) -> list[str]:
+    """Each component, in registry order, signs the signing input of the whole set.
+
+    `signers` maps an identifier to the KeySet that signs that component.
+    """
+    ordered = [a for a in REGISTRY if a in algs]
+    data = signing_input(msg, ordered)
+    return [f"{alg}:{b64(signers[alg].sign(alg, data))}" for alg in ordered]
+
+
+def by(ks: KeySet) -> dict:
+    return {a: ks for a in REGISTRY}
+
+
+def flip(component: str) -> str:
+    alg, text = component.split(":", 1)
+    raw = bytearray(base64.b64decode(text))
+    raw[-1] ^= 1
+    return f"{alg}:{b64(bytes(raw))}"
+
+
+ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+
+
+def noncanonical(component: str) -> str:
+    """Set a pad bit in the last character before the padding."""
+    alg, text = component.split(":", 1)
+    body = text.rstrip("=")
+    pad = text[len(body):]
+    assert pad, "a component whose base64 has padding"
+    last = body[-1]
+    return f"{alg}:{body[:-1]}{ALPHABET[ALPHABET.index(last) ^ 1]}{pad}"
+
+
+# --- The sample artifact and manifest -----------------------------------------
+
+# An opaque byte sequence, as v2's vector artifact is: the rule is over exact
+# bytes. It carries a NUL, CR LF, and bytes above 0x7f, so that any decoding,
+# newline normalisation or text handling of the artifact changes the payload.
+ARTIFACT = (b"ori skill artifact vector v3\x00"
+            b"skill.yaml\r\nhooks.py\r\n"
+            + bytes(range(0x80, 0x100))
+            + b"\x1f\x8b\x08\x00 end of artifact\n")
+
+# A community skill.yaml under skills-package/v4: every field from v3's table,
+# `config_schema` in schema-descriptor/v2's grammar, and a `config` it admits.
+# The prompt carries a non-ASCII character, which the canonical bytes keep
+# unescaped.
+MANIFEST_BASE = {
+    "name": "generator-fuel-watch",
+    "version": "1.4.0",
+    "author": "ikeja-energy-coop",
+    "triggers": [
+        {
+            "name": "generator_running_long",
+            "condition": "value > 4.5",
+            "action_tier": "A",
+            "cooldown_seconds": 1800,
+        }
+    ],
+    "sensors_required": [{"type": "active_power"}],
+    "actions": {
+        "available": [{"name": "notify_operator", "tier": "A"}],
+        "defaults": {"generator_running_long": ["notify_operator"]},
+    },
+    "prompts": {
+        "summary": "The generator has drawn more than 4.5 kW for an hour. Diesel costs about ₦1,150 a litre.",
+    },
+    "config_schema": {
+        "energy_cost_naira": {"type": "number", "minimum": 0, "default": 225},
+        "alert_contact": {"type": "string"},
+        "reminder_retries": {"type": "integer", "minimum": 0, "maximum": 3},
+        "quiet_hours": {
+            "type": "object",
+            "properties": {
+                "start_hour": {"type": "integer", "minimum": 0, "maximum": 23},
+                "end_hour": {"type": "integer", "minimum": 0, "maximum": 23},
+            },
+        },
+    },
+    "config": {
+        "energy_cost_naira": 1150,
+        "reminder_retries": 2,
+        "quiet_hours": {"start_hour": 22, "end_hour": 6},
+    },
+}
+
+
+def unsigned(manifest: dict) -> dict:
+    return {k: v for k, v in manifest.items() if k != "signatures"}
+
+
+def signed_manifest(base: dict, signers: dict, algs, purpose: str = "skill_manifest") -> dict:
+    m = copy.deepcopy(base)
+    m["signatures"] = sign_set(signers, message(purpose, canonical(unsigned(m))), algs)
+    return m
+
+
+def render_yaml(manifest) -> str:
+    return yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True, default_flow_style=False,
+                          width=1 << 20)
+
+
+# --- The generator's own verifier, in signing/v3 Verification's order -----------
+
+
+class Refused(Exception):
+    def __init__(self, stage: str, reason: str):
+        super().__init__(stage, reason)
+        self.stage = stage
+        self.reason = reason
+
+
+class _DuplicateKey(Exception):
+    pass
+
+
+def _strict_pairs(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise _DuplicateKey(k)
+        out[k] = v
+    return out
+
+
+def parse_metadata(text: str) -> dict:
+    """signing/v3 Detached metadata: exactly three fields, each once; the schema exact."""
+    try:
+        md = json.loads(text, object_pairs_hook=_strict_pairs)
+    except (ValueError, _DuplicateKey):
+        raise Refused("metadata", "invalid_artifact_signature_metadata")
+    if not isinstance(md, dict) or sorted(md) != list(METADATA_FIELDS):
+        raise Refused("metadata", "invalid_artifact_signature_metadata")
+    if md["schema"] != METADATA_SCHEMA:
+        raise Refused("metadata", "invalid_artifact_signature_metadata")
+    if not isinstance(md["artifact_sha256"], str) or not DIGEST_RE.fullmatch(md["artifact_sha256"]):
+        raise Refused("metadata", "invalid_artifact_signature_metadata")
+    # `signatures` is present; its value is judged as a signature set at stage 3.
+    return md
+
+
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+FORBIDDEN_CATEGORIES = ("Cc", "Cf", "Zl", "Zp", "Cs")
+
+
+def identity_ok(value, bound: int) -> bool:
+    """skills-package/v3's identity field rules, which v4 incorporates."""
+    return (isinstance(value, str) and value.strip() != "" and len(value) <= bound
+            and not any(unicodedata.category(ch) in FORBIDDEN_CATEGORIES or ch == "\x7f" for ch in value))
+
+
+def parse_statement(text: str) -> dict:
+    """signing/v3 Digest statement: exactly five fields, each once; schema exact; name and version identities."""
+    def bad():
+        return Refused("statement", "invalid_digest_statement")
+
+    try:
+        st = json.loads(text, object_pairs_hook=_strict_pairs)
+    except (ValueError, _DuplicateKey):
+        raise bad()
+    if not isinstance(st, dict) or sorted(st) != list(STATEMENT_FIELDS):
+        raise bad()
+    if st["schema"] != STATEMENT_SCHEMA:
+        raise bad()
+    if not isinstance(st["artifact_sha256"], str) or not DIGEST_RE.fullmatch(st["artifact_sha256"]):
+        raise bad()
+    if not identity_ok(st["name"], 64) or not NAME_RE.fullmatch(st["name"]):
+        raise bad()
+    if not identity_ok(st["version"], 32):
+        raise bad()
+    # `signatures` is present; its value is judged as a signature set at stage 3.
+    return st
+
+
+class _StrictLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_mapping(loader, node, deep=False):
+    loader.flatten_mapping(node)
+    out = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        if not isinstance(key, str):
+            raise Refused("manifest", "invalid_manifest")
+        if key in out:
+            raise Refused("manifest", "invalid_manifest")
+        out[key] = loader.construct_object(value_node, deep=True)
+    return out
+
+
+_StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_mapping)
+
+
+def _json_value(value) -> bool:
+    if value is None or isinstance(value, (bool, str, int)):
+        return True
+    if isinstance(value, float):
+        return math.isfinite(value)
+    if isinstance(value, list):
+        return all(_json_value(v) for v in value)
+    if isinstance(value, dict):
+        return all(isinstance(k, str) and _json_value(v) for k, v in value.items())
+    return False
+
+
+def parse_manifest(text: str) -> dict:
+    """v2 Profile 2's parse refusals, the v4 field table, and the bundled sentinel rule."""
+    try:
+        parsed = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - a SafeLoader subclass
+    except yaml.YAMLError:
+        raise Refused("manifest", "invalid_manifest")
+    if not isinstance(parsed, dict) or not _json_value(parsed):
+        raise Refused("manifest", "invalid_manifest")
+    if any(k not in MANIFEST_FIELDS for k in parsed) or "signatures" not in parsed:
+        raise Refused("manifest", "invalid_manifest")
+    if parsed["signatures"] == BUNDLED:
+        raise Refused("manifest", "bundled_signature_not_allowed")
+    return parsed
+
+
+def check_set(sigs, policy: dict) -> list[tuple[str, bytes]]:
+    """signature-suite/v1 Verification steps 1 to 3, each rule against every string in turn."""
+    def malformed():
+        return Refused("signature_set", "malformed_signature_set")
+
+    if not isinstance(sigs, list) or not sigs or not all(isinstance(s, str) for s in sigs):
+        raise malformed()                                                   # rule 1
+    for s in sigs:                                                          # rule 2
+        if ":" not in s or s.split(":", 1)[0] not in REGISTRY:
+            raise Refused("signature_set", "unknown_algorithm")
+    decoded = []
+    for s in sigs:                                                          # rule 3
+        alg, text = s.split(":", 1)
+        try:
+            raw = base64.b64decode(text, validate=True)
+        except ValueError:
+            raise malformed()
+        if b64(raw) != text:
+            raise malformed()
+        decoded.append((alg, raw))
+    if any(len(raw) != SIGNATURE_LENGTH[alg] for alg, raw in decoded):      # rule 4
+        raise malformed()
+    ids = [alg for alg, _ in decoded]
+    if len(set(ids)) != len(ids):                                           # rule 5
+        raise malformed()
+    if ids != [a for a in REGISTRY if a in ids]:                            # rule 6
+        raise malformed()
+    if any(a not in policy["accepted"] for a in ids):
+        raise Refused("signature_set", "algorithm_not_accepted")
+    if any(a not in ids for a in policy["required"]):
+        raise Refused("signature_set", "missing_required_component")
+    return decoded
+
+
+def verify_component(alg: str, key: bytes, data: bytes, sig: bytes) -> bool:
+    if alg == "ed25519":
+        try:
+            Ed25519PublicKey.from_public_bytes(key).verify(sig, data)
+            return True
+        except InvalidSignature:
+            return False
+    return MLDSA[alg].verify(key, data, sig)
+
+
+def decide(purpose: str, inputs: dict, policy: dict, key_set: str) -> dict:
+    keys = held_keys(key_set)   # resolved from trusted context before stage 1
+    try:
+        if purpose == "skill_digest":
+            pass
+        elif purpose in ARTIFACT_PURPOSES:
+            md = parse_metadata(inputs["metadata_json"])
+            artifact = base64.b64decode(inputs["artifact_b64"], validate=True)
+            if md["artifact_sha256"] != "sha256:" + hashlib.sha256(artifact).hexdigest():
+                raise Refused("digest", "artifact_digest_mismatch")
+            sigs, payload = md["signatures"], artifact
+        else:
+            parsed = parse_manifest(inputs["skill_yaml"])
+            assert inputs["manifest"] == parsed, "the recorded mapping is the strict parse of skill_yaml"
+            sigs, payload = parsed["signatures"], canonical(unsigned(parsed))
+        if purpose == "skill_digest":
+            st = parse_statement(inputs["statement_json"])
+            sigs, payload = st["signatures"], canonical(unsigned(st))
+        decoded = check_set(sigs, policy)
+        if any(alg not in keys for alg, _ in decoded):
+            raise Refused("key_resolution", "unknown_signer")
+        data = signing_input(message(purpose, payload), [alg for alg, _ in decoded])
+        results = [verify_component(alg, keys[alg], data, raw) for alg, raw in decoded]
+        if not all(results):
+            raise Refused("signature", "bad_signature")
+        if purpose == "skill_digest" and (st["name"], st["version"]) != (
+                inputs["requested"]["name"], inputs["requested"]["version"]):
+            raise Refused("request", "statement_not_requested")
+    except Refused as r:
+        return refused(r.stage, r.reason)
+    return accepted()
+
+
+# --- Cases ---------------------------------------------------------------------
+
+SECTIONS: dict[str, list[dict]] = {p: [] for p in PURPOSES}
+
+
+def accepted() -> dict:
+    return {"result": "accepted"}
+
+
+def refused(stage: str, reason: str) -> dict:
+    return {"result": "refused", "stage": stage, "reason": reason}
+
+
+def derived(purpose: str, inputs: dict) -> tuple[str | None, str | None]:
+    """The message and signing input a verifier derives, where the inputs yield them."""
+    # A document refused at stage 1 yields no message: no rule defines one for it.
+    try:
+        if purpose == "skill_digest":
+            st = parse_statement(inputs["statement_json"])
+            payload, sigs = canonical(unsigned(st)), st["signatures"]
+        elif purpose in ARTIFACT_PURPOSES:
+            md = parse_metadata(inputs["metadata_json"])
+            payload, sigs = base64.b64decode(inputs["artifact_b64"]), md["signatures"]
+        else:
+            m = parse_manifest(inputs["skill_yaml"])
+            payload, sigs = canonical(unsigned(m)), m["signatures"]
+    except Refused:
+        return None, None
+    msg = message(purpose, payload)
+    try:
+        decoded = check_set(sigs, {"accepted": list(REGISTRY), "required": []})
+    except Refused:
+        return b64(msg), None
+    return b64(msg), b64(signing_input(msg, [a for a, _ in decoded]))
+
+
+def case(purpose: str, name: str, step: str, inputs: dict, expected: dict, note: str, *,
+         key_set: str | None = None) -> None:
+    key_set = key_set or SIGNER[purpose].label
+    policy = STEPS[step]
+    if expected["result"] == "refused":
+        assert expected["stage"] in VERIFICATION_ORDER[purpose], (name, expected)
+        assert expected["reason"] in REASONS[expected["stage"]], (name, expected)
+    reached = decide(purpose, inputs, policy, key_set)
+    assert reached == expected, f"{purpose}/{name}: declared {expected}, decided {reached}"
+    msg, sig_input = derived(purpose, inputs)
+    SECTIONS[purpose].append({
+        "name": name,
+        "note": note,
+        "purpose": purpose,
+        "step": step,
+        "policy": policy,
+        "key_set": key_set,
+        "inputs": inputs,
+        "message_b64": msg,
+        "signing_input_b64": sig_input,
+        "expected": expected,
+    })
+
+
+def artifact_inputs(metadata, artifact: bytes = ARTIFACT) -> dict:
+    text = metadata if isinstance(metadata, str) else compact_sorted(metadata)
+    return {"artifact_b64": b64(artifact), "metadata_json": text}
+
+
+def metadata(sigs, artifact: bytes = ARTIFACT, **override) -> dict:
+    md = {"artifact_sha256": "sha256:" + hashlib.sha256(artifact).hexdigest(), "schema": METADATA_SCHEMA,
+          "signatures": sigs}
+    md.update(override)
+    return md
+
+
+REQUESTED = {"name": "generator-fuel-watch", "version": "1.4.0"}
+
+
+def statement(sigs, **override) -> dict:
+    st = {"artifact_sha256": "sha256:" + hashlib.sha256(ARTIFACT).hexdigest(), "name": REQUESTED["name"],
+          "schema": STATEMENT_SCHEMA, "signatures": sigs, "version": REQUESTED["version"]}
+    st.update(override)
+    return st
+
+
+def statement_inputs(st, requested: dict = REQUESTED) -> dict:
+    text = st if isinstance(st, str) else compact_sorted(st)
+    return {"statement_json": text, "requested": dict(requested)}
+
+
+def signed_statement(signers: dict, algs, purpose: str = "skill_digest", **override) -> dict:
+    st = statement(None, **override)
+    st["signatures"] = sign_set(signers, message(purpose, canonical(unsigned(st))), algs)
+    return st
+
+
+def manifest_inputs(manifest, text: str | None = None, parsed: bool = True) -> dict:
+    text = render_yaml(manifest) if text is None else text
+    return {"skill_yaml": text, "manifest": manifest if parsed else None}
+
+
+def build_shared(purpose: str) -> None:
+    """The cases every purpose carries: acceptance per step, the set, key and signature stages."""
+    ks = SIGNER[purpose]
+    ed_only = f"{ks.label}_ed25519_only"
+    artifact = purpose in ARTIFACT_PURPOSES
+    digest = purpose == "skill_digest"
+    if artifact:
+        payload = ARTIFACT
+    elif digest:
+        payload = canonical(unsigned(statement(None)))
+    else:
+        payload = canonical(unsigned(MANIFEST_BASE))
+    msg = message(purpose, payload)
+
+    def with_set(sigs) -> dict:
+        """The purpose's inputs carrying `sigs` as the signature set, exactly as given."""
+        if artifact:
+            return artifact_inputs(metadata(sigs))
+        if digest:
+            return statement_inputs(statement(sigs))
+        m = copy.deepcopy(MANIFEST_BASE)
+        m["signatures"] = sigs
+        return manifest_inputs(m)
+
+    good = sign_set(by(ks), msg, BOTH)
+    ed_c, ml_c = good
+    ed_alone = sign_set(by(ks), msg, ED)
+    c = lambda *a, **k: case(purpose, *a, **k)  # noqa: E731
+
+    # --- accepted, per the Migration table --------------------------------------
+    c("s1_accepted_ed25519_key_set_ed25519_set", "S1", with_set(ed_alone), accepted(),
+      "S1: the verifier holds the signer's Ed25519 key alone, and the signer produces ed25519",
+      key_set=ed_only)
+    c("s1_accepted_full_key_set_ed25519_set", "S1", with_set(ed_alone), accepted(),
+      "S1: the verifier holds both keys; the signer produces ed25519")
+    c("s1_accepted_dual_set", "S1", with_set(good), accepted(),
+      "S1: the verifier verifies the dual form when it sees it; both components verify")
+    c("s2_accepted_dual_set", "S2", with_set(good), accepted(),
+      "S2: the signer produces ed25519 and ml-dsa-65")
+    c("s2_accepted_ed25519_set", "S2", with_set(ed_alone), accepted(),
+      "S2: a set carrying only a valid Ed25519 component is accepted until S3")
+    c("s3_accepted_dual_set", "S3", with_set(good), accepted(),
+      "S3: both components required, both verify")
+
+    # --- signature_set: malformed_signature_set rules 1 to 6 ----------------------
+    if artifact or digest:
+        c("set_not_a_list", "S2", with_set(ed_c), refused("signature_set", "malformed_signature_set"),
+          "signatures is a single string, not a list (suite rule 1)")
+        c("set_bundled_sentinel", "S2", with_set(BUNDLED), refused("signature_set", "malformed_signature_set"),
+          "signatures is the manifest's bundled sentinel, which is never an artifact signature: not a list "
+          "(suite rule 1)")
+    else:
+        c("set_not_a_list", "S2", with_set(ed_c), refused("signature_set", "malformed_signature_set"),
+          "signatures is a single string other than bundled, not a list (suite rule 1)")
+        c("set_bundled_in_a_list", "S2", with_set([BUNDLED]), refused("signature_set", "unknown_algorithm"),
+          "signatures is [bundled]: a list, so not the sentinel, and its one string has no colon (suite rule 2)")
+    c("set_empty", "S2", with_set([]), refused("signature_set", "malformed_signature_set"),
+      "an empty set (suite rule 1)")
+    c("set_member_not_string", "S2", with_set([ed_c, 7]), refused("signature_set", "malformed_signature_set"),
+      "a member that is a number (suite rule 1)")
+    c("set_unknown_algorithm", "S2", with_set([ed_c, "ml-dsa-44:" + ml_c.split(":", 1)[1]]),
+      refused("signature_set", "unknown_algorithm"), "an identifier the suite does not define (suite rule 2)")
+    c("set_component_without_colon", "S2", with_set([ed_c.replace(":", "", 1), ml_c]),
+      refused("signature_set", "unknown_algorithm"), "a component with no colon (suite rule 2)")
+    c("set_identifier_case", "S2", with_set(["Ed25519:" + ed_c.split(":", 1)[1], ml_c]),
+      refused("signature_set", "unknown_algorithm"),
+      "Ed25519 capitalised: not the identifier exactly as the table writes it (suite rule 2)")
+    c("set_noncanonical_pad_bits", "S2", with_set([noncanonical(ed_c), ml_c]),
+      refused("signature_set", "malformed_signature_set"),
+      "the Ed25519 component's base64 sets a pad bit, so it does not re-encode to the same text (suite rule 3)")
+    c("set_unpadded_base64", "S2", with_set([ed_c.rstrip("="), ml_c]),
+      refused("signature_set", "malformed_signature_set"),
+      "the Ed25519 component's base64 without its padding (suite rule 3)")
+    c("set_trailing_newline", "S2", with_set([ed_c, ml_c + "\n"]),
+      refused("signature_set", "malformed_signature_set"),
+      "the ML-DSA-65 component followed by a newline (suite rule 3)")
+    c("set_wrong_signature_length", "S2",
+      with_set(["ed25519:" + b64(base64.b64decode(ed_c.split(":", 1)[1])[:63]), ml_c]),
+      refused("signature_set", "malformed_signature_set"), "an Ed25519 component of 63 bytes (suite rule 4)")
+    c("set_duplicate_identifier", "S2", with_set([ed_c, ed_c, ml_c]),
+      refused("signature_set", "malformed_signature_set"), "ed25519 twice (suite rule 5)")
+    c("set_out_of_registry_order", "S2", with_set([ml_c, ed_c]),
+      refused("signature_set", "malformed_signature_set"), "ml-dsa-65 before ed25519 (suite rule 6)")
+    c("set_lower_rule_in_later_string", "S2", with_set([noncanonical(ed_c), "ml-dsa-44:" + ml_c.split(":", 1)[1]]),
+      refused("signature_set", "unknown_algorithm"),
+      "the first string breaks rule 3, the second rule 2: each rule is checked against every string "
+      "before the next, so rule 2 refuses")
+
+    # --- signature_set: policy ----------------------------------------------------
+    c("set_ml_dsa_87_not_accepted", "S2",
+      with_set(sign_set({"ed25519": ks, "ml-dsa-87": ROGUE}, msg, ("ed25519", "ml-dsa-87"))),
+      refused("signature_set", "algorithm_not_accepted"),
+      "an ml-dsa-87 component, outside the policy's accepted set, decided before the key set, which holds "
+      "no ml-dsa-87 key, is consulted")
+    c("set_s3_ed25519_only", "S3", with_set(ed_alone), refused("signature_set", "missing_required_component"),
+      "at S3 a valid ed25519 set lacks the required ml-dsa-65")
+    c("set_s1_ml_dsa_65_only", "S1", with_set(sign_set(by(ks), msg, ("ml-dsa-65",))),
+      refused("signature_set", "missing_required_component"),
+      "a valid ml-dsa-65 set lacks the required ed25519")
+
+    # --- key_resolution -------------------------------------------------------------
+    c("unknown_signer_ml_dsa_key_not_held", "S1", with_set(good), refused("key_resolution", "unknown_signer"),
+      "S1, the verifier holding the signer's Ed25519 key alone: the dual set's ml-dsa-65 component, valid "
+      "under the signer's ML-DSA key, has no key in the resolved key set", key_set=ed_only)
+
+    # --- signature --------------------------------------------------------------------
+    c("bad_signature_ed25519", "S3", with_set([flip(ed_c), ml_c]), refused("signature", "bad_signature"),
+      "at S3 the Ed25519 component is invalid; the ML-DSA-65 component is valid")
+    c("bad_signature_ml_dsa_65", "S3", with_set([ed_c, flip(ml_c)]), refused("signature", "bad_signature"),
+      "at S3 the ML-DSA-65 component is invalid; the Ed25519 component is valid")
+    c("bad_signature_optional_beside_valid_required", "S2", with_set([ed_c, flip(ml_c)]),
+      refused("signature", "bad_signature"),
+      "at S2 an invalid ml-dsa-65 component, not required, beside the valid required ed25519: every component "
+      "present is verified, and the valid one does not compensate")
+    c("bad_signature_ed25519_alone", "S1", with_set([flip(ed_alone[0])]), refused("signature", "bad_signature"),
+      "at S1 the one Ed25519 component is invalid")
+    c("bad_signature_key_set_not_held", "S2", with_set(sign_set(by(ROGUE), msg, BOTH)),
+      refused("signature", "bad_signature"),
+      "signed by a key set the verifier does not hold: the signed object names no key, so each "
+      "component is checked against the resolved key set's key and fails")
+    c("bad_signature_component_from_another_suite", "S2", with_set([ed_c]), refused("signature", "bad_signature"),
+      "the Ed25519 component of the dual set, signed under suite ed25519,ml-dsa-65, presented alone as ed25519")
+    if artifact:
+        bare = ARTIFACT
+        bare_note = "v2's Ed25519 signature over the bare artifact bytes, carried in a v3 set"
+    elif digest:
+        bare = payload
+        bare_note = "an Ed25519 signature over the bare canonical statement bytes, with no domain, carried in the set"
+    else:
+        bare = canonical(unsigned(MANIFEST_BASE))
+        bare_note = "v2's Ed25519 signature over the bare canonical unsigned manifest bytes, carried in a v3 set"
+    c("bad_signature_bare_payload_in_set" if digest else "bad_signature_v2_signature_in_set", "S1", with_set(["ed25519:" + b64(ks.sign("ed25519", bare))]),
+      refused("signature", "bad_signature"), bare_note + ": it signs no signing input")
+    c("bad_signature_message_not_signing_input", "S1", with_set(["ed25519:" + b64(ks.sign("ed25519", msg))]),
+      refused("signature", "bad_signature"),
+      "the Ed25519 component signs the purpose's message itself, not the suite's signing input")
+    for other in PURPOSES:
+        if other == purpose:
+            continue
+        c(f"bad_signature_signed_for_{other}", "S3", with_set(sign_set(by(ks), message(other, payload), BOTH)),
+          refused("signature", "bad_signature"),
+          f"both components signed by the verifier's own key set over this payload under the {other} domain "
+          f"{DOMAIN[other].decode()}: no two purposes share a domain, even under one key")
+
+
+def build_artifact(purpose: str) -> None:
+    ks = SIGNER[purpose]
+    msg = message(purpose, ARTIFACT)
+    good = sign_set(by(ks), msg, BOTH)
+    c = lambda *a, **k: case(purpose, *a, **k)  # noqa: E731
+    bad = refused("metadata", "invalid_artifact_signature_metadata")
+    md = metadata(good)
+
+    c("metadata_unknown_field", "S2", artifact_inputs(dict(md, signer="author-123")), bad,
+      "an unknown field, signer, beside the three")
+    for field in METADATA_FIELDS:
+        c(f"metadata_missing_{field}", "S2", artifact_inputs({k: v for k, v in md.items() if k != field}), bad,
+          f"no {field} field")
+    dup = compact_sorted(md)
+    assert dup.startswith('{"artifact_sha256":')
+    dup = '{"schema":"' + METADATA_SCHEMA + '",' + dup[1:]
+    c("metadata_duplicate_field", "S2", artifact_inputs(dup), bad,
+      "schema twice, both times the right value: a duplicate field is refused, not merged")
+    c("metadata_schema_of_signing_v2", "S2", artifact_inputs(dict(md, schema=METADATA_SCHEMA_V2_CONTRACT)), bad,
+      "signing/v2's schema ori.skill_artifact_signature.v1, otherwise this version's metadata and set")
+    c("metadata_schema_unknown_version", "S2", artifact_inputs(dict(md, schema="ori.skill_artifact_signature.v3")),
+      bad, "a schema this version does not name")
+    v2_md = {"artifact_sha256": md["artifact_sha256"], "schema": METADATA_SCHEMA_V2_CONTRACT,
+             "signature": "ed25519:" + b64(ks.sign("ed25519", ARTIFACT))}
+    c("metadata_signing_v2_whole", "S1", artifact_inputs(v2_md), bad,
+      "signing/v2 detached metadata exactly: schema ori.skill_artifact_signature.v1 and a valid v2 "
+      "signature, carried in signature, refused at its schema check")
+    c("metadata_not_an_object", "S2", artifact_inputs(compact_sorted([md])), bad,
+      "the metadata is a JSON array holding the metadata object")
+    c("metadata_digest_uppercase_hex", "S2",
+      artifact_inputs(dict(md, artifact_sha256="sha256:" + hashlib.sha256(ARTIFACT).hexdigest().upper())), bad,
+      "artifact_sha256 is the right digest in uppercase hex, outside the shape's 64 lowercase hex")
+    c("metadata_digest_without_prefix", "S2",
+      artifact_inputs(dict(md, artifact_sha256=hashlib.sha256(ARTIFACT).hexdigest())), bad,
+      "artifact_sha256 is the right digest without its sha256: prefix")
+
+    real = md["artifact_sha256"]
+    other_digest = real[:-1] + ("0" if real[-1] != "0" else "1")
+    assert DIGEST_RE.fullmatch(other_digest) and other_digest != real
+    c("digest_only_artifact_sha256_changed", "S2", artifact_inputs(dict(md, artifact_sha256=other_digest)),
+      refused("digest", "artifact_digest_mismatch"),
+      "the artifact exactly as signed and its set valid; only artifact_sha256 changed, its last hex digit, to "
+      "another well-formed lowercase digest. Every later stage would pass")
+
+    changed = bytearray(ARTIFACT)
+    changed[0] ^= 0x01
+    changed = bytes(changed)
+    c("digest_payload_byte_changed", "S2", artifact_inputs(md, changed),
+      refused("digest", "artifact_digest_mismatch"),
+      "the artifact's first byte changed after signing; the metadata as signed")
+    c("signature_payload_byte_changed_digest_recomputed", "S2", artifact_inputs(metadata(good, changed), changed),
+      refused("signature", "bad_signature"),
+      "the artifact's first byte changed after signing, and artifact_sha256 recomputed over the changed bytes")
+
+
+def build_manifest() -> None:
+    purpose = "skill_manifest"
+    ks = HUB_MANIFEST
+    c = lambda *a, **k: case(purpose, *a, **k)  # noqa: E731
+    good = signed_manifest(MANIFEST_BASE, by(ks), BOTH)
+    bad = refused("manifest", "invalid_manifest")
+    text = render_yaml(good)
+
+    # --- manifest: v2 Profile 2's parse refusals --------------------------------------
+    line = "version: 1.4.0\n"
+    assert text.count(line) == 1
+    c("manifest_duplicate_key", "S2", manifest_inputs(good, text.replace(line, line + line), parsed=False), bad,
+      "version twice, both times 1.4.0; the set is valid over the manifest without the duplicate")
+
+    lax = copy.deepcopy(MANIFEST_BASE)
+    lax["prompts"]["7"] = "Fuel is low."
+    lax_signed = signed_manifest(lax, by(ks), BOTH)
+    with_int_key = copy.deepcopy(lax_signed)
+    with_int_key["prompts"] = {"summary": lax["prompts"]["summary"], 7: "Fuel is low."}
+    c("manifest_non_string_key", "S2", manifest_inputs(with_int_key, render_yaml(with_int_key), parsed=False), bad,
+      "a prompts key that YAML reads as the integer 7; the set signs the mapping with that key coerced to the "
+      "string \"7\", so a verifier that coerces instead of refusing accepts it")
+
+    lax = copy.deepcopy(MANIFEST_BASE)
+    lax["version"] = "2026-12-23"
+    lax_signed = signed_manifest(lax, by(ks), BOTH)
+    dated = render_yaml(lax_signed)
+    quoted = "version: '2026-12-23'\n"
+    assert dated.count(quoted) == 1
+    dated = dated.replace(quoted, "version: 2026-12-23\n")
+    c("manifest_non_json_value", "S2", manifest_inputs(None, dated, parsed=False), bad,
+      "version 2026-12-23 unquoted, which YAML reads as a date, not a JSON value; the set signs it as the "
+      "string \"2026-12-23\", so a verifier that stringifies instead of refusing accepts it")
+
+    lax = copy.deepcopy(MANIFEST_BASE)
+    lax["config"]["energy_cost_naira"] = float("inf")
+    lax_input = json.dumps(unsigned(lax), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                           allow_nan=True).encode("utf-8")
+    lax["signatures"] = sign_set(by(ks), message(purpose, lax_input), BOTH)
+    c("manifest_non_finite_number", "S2", manifest_inputs(None, render_yaml(lax), parsed=False), bad,
+      "config.energy_cost_naira is .inf; the set signs canonical JSON spelling it Infinity, so a verifier "
+      "that allows non-finite numbers accepts it")
+
+    c("manifest_not_a_mapping", "S2", manifest_inputs(None, render_yaml([good]), parsed=False), bad,
+      "skill.yaml is a list holding the signed manifest")
+
+    # --- manifest: the field, under skills-package/v4 -------------------------------------
+    v2_style = copy.deepcopy(MANIFEST_BASE)
+    v2_style["signature"] = "ed25519:" + b64(ks.sign("ed25519", canonical(MANIFEST_BASE)))
+    c("manifest_signing_v2_signature_field", "S1", manifest_inputs(v2_style, parsed=False), bad,
+      "a signing/v2 skill.yaml: signature carrying a valid v2 Ed25519 signature over the canonical unsigned "
+      "manifest, and no signatures; skills-package/v4 refuses a manifest carrying signature")
+    both = copy.deepcopy(MANIFEST_BASE)
+    both["signature"] = v2_style["signature"]
+    both = signed_manifest(both, by(ks), BOTH)
+    c("manifest_signature_beside_signatures", "S2", manifest_inputs(both, parsed=False), bad,
+      "v2's signature beside a v3 set, the set signing the manifest with signature in it, so it verifies: "
+      "refused for carrying signature alone")
+    c("manifest_missing_signatures", "S2", manifest_inputs(MANIFEST_BASE, parsed=False), bad,
+      "a community skill.yaml with no signatures field")
+    sentinel = copy.deepcopy(MANIFEST_BASE)
+    sentinel["signatures"] = BUNDLED
+    c("manifest_bundled_sentinel", "S2", manifest_inputs(sentinel, parsed=False),
+      refused("manifest", "bundled_signature_not_allowed"),
+      "a community skill.yaml carrying signatures: bundled, outside the bundled path; it is never decoded")
+
+    # --- signature: the manifest changed after signing ------------------------------------
+    one_byte = copy.deepcopy(good)
+    one_byte["version"] = "1.4.1"
+    before, after = canonical(unsigned(good)), canonical(unsigned(one_byte))
+    assert len(before) == len(after) and sum(x != y for x, y in zip(before, after)) == 1
+    c("signature_payload_byte_changed", "S2", manifest_inputs(one_byte), refused("signature", "bad_signature"),
+      "version 1.4.0 changed to 1.4.1 after signing: one byte of the canonical unsigned manifest")
+    widened = copy.deepcopy(good)
+    widened["config_schema"]["reminder_retries"]["maximum"] = 99
+    c("signature_config_schema_altered", "S2", manifest_inputs(widened), refused("signature", "bad_signature"),
+      "config_schema's reminder_retries maximum widened from 3 to 99 after signing: grammar-valid, and config "
+      "still within it, so only the signature refuses it")
+    reordered = {k: good[k] for k in reversed(list(good))}
+    reordered["triggers"] = [{k: v for k, v in reversed(list(t.items()))} for t in good["triggers"]]
+    relexed = render_yaml(reordered)
+    assert relexed.count("\nname: generator-fuel-watch\n") == 1
+    relexed = relexed.replace("\nname: generator-fuel-watch\n", "\nname: \"generator-fuel-watch\"  # quoted\n")
+    c("accepted_key_order_and_quoting_outside_signature", "S2",
+      manifest_inputs(reordered, relexed),
+      accepted(),
+      "the signed manifest with its keys in reverse order, a value quoted and a comment added: lexical choices "
+      "outside the canonical bytes, accepted")
+
+
+def build_digest() -> None:
+    purpose = "skill_digest"
+    ks = HUB_ARTIFACT
+    c = lambda *a, **k: case(purpose, *a, **k)  # noqa: E731
+    bad = refused("statement", "invalid_digest_statement")
+    good = signed_statement(by(ks), BOTH)
+
+    def resigned(**override) -> dict:
+        return signed_statement(by(ks), BOTH, **override)
+
+    # --- statement ------------------------------------------------------------------
+    def signed_as_carried(st: dict) -> dict:
+        """Sign the statement exactly as carried, so that only its shape refuses it."""
+        st = dict(st)
+        st["signatures"] = sign_set(by(ks), message(purpose, canonical(unsigned(st))), BOTH)
+        return st
+
+    c("statement_unknown_field", "S2",
+      statement_inputs(signed_as_carried(dict(unsigned(good), artifact_size=len(ARTIFACT)))), bad,
+      "an unknown field, artifact_size, beside the five; the set signs the statement with it")
+    for field in STATEMENT_FIELDS:
+        rest = {k: v for k, v in unsigned(good).items() if k != field}
+        st = rest if field == "signatures" else signed_as_carried(rest)
+        extra = (", so it also names no requested " + field) if field in ("name", "version") else ""
+        c(f"statement_missing_{field}", "S2", statement_inputs(st), bad,
+          f"no {field} field; the set, where present, signs the statement as carried{extra}")
+    dup = compact_sorted(good)
+    assert dup.startswith('{"artifact_sha256":')
+    dup = '{"version":"' + REQUESTED["version"] + '",' + dup[1:]
+    c("statement_duplicate_field", "S2", statement_inputs(dup), bad,
+      "version twice, both times the right value: a duplicate field is refused, not merged")
+    c("statement_wrong_schema", "S2", statement_inputs(resigned(schema="ori.skill_digest_statement.v2")), bad,
+      "schema ori.skill_digest_statement.v2, signed over the statement as carried")
+    c("statement_metadata_schema", "S2", statement_inputs(resigned(schema=METADATA_SCHEMA)), bad,
+      "the detached metadata's schema ori.skill_artifact_signature.v2 in place of the statement's")
+    c("statement_not_an_object", "S2", statement_inputs(compact_sorted([good])), bad,
+      "the statement is a JSON array holding the statement object")
+    c("statement_digest_uppercase_hex", "S2",
+      statement_inputs(resigned(artifact_sha256="sha256:" + hashlib.sha256(ARTIFACT).hexdigest().upper())), bad,
+      "artifact_sha256 in uppercase hex, outside the shape's 64 lowercase hex, signed as carried")
+    c("statement_digest_without_prefix", "S2",
+      statement_inputs(resigned(artifact_sha256=hashlib.sha256(ARTIFACT).hexdigest())), bad,
+      "artifact_sha256 without its sha256: prefix, signed as carried")
+    c("statement_name_not_a_string", "S2", statement_inputs(resigned(name=7)), bad,
+      "name is the number 7, signed as carried")
+    c("statement_name_charset", "S2",
+      statement_inputs(resigned(name="generator fuel watch"), {"name": "generator fuel watch", "version": "1.4.0"}),
+      bad, "name holds spaces, outside skills-package's name pattern; requested as carried, signed as carried")
+    c("statement_version_format_character", "S2",
+      statement_inputs(resigned(version="1.4.0\u202e"), {"name": REQUESTED["name"], "version": "1.4.0\u202e"}),
+      bad, "version carries U+202E, a format character the identity rules refuse; requested as carried, signed "
+           "as carried")
+    c("statement_version_empty", "S2", statement_inputs(resigned(version=""), {"name": REQUESTED["name"],
+                                                                            "version": ""}),
+      bad, "version is empty; requested as carried, signed as carried")
+
+    # --- signature --------------------------------------------------------------------
+    hexdigit = good["artifact_sha256"][-1]
+    changed = dict(good, artifact_sha256=good["artifact_sha256"][:-1] + ("0" if hexdigit != "0" else "1"))
+    c("signature_payload_byte_changed", "S2", statement_inputs(changed), refused("signature", "bad_signature"),
+      "the last hex digit of artifact_sha256 changed after signing: one byte of the canonical statement")
+    artifact_set = sign_set(by(ks), message("skill_artifact", ARTIFACT), BOTH)
+    c("signature_skill_artifact_metadata_set", "S3", statement_inputs(statement(artifact_set)),
+      refused("signature", "bad_signature"),
+      "the S3 skill_artifact set from the artifact's detached metadata, signed by the same Hub artifact anchor "
+      "over the artifact bytes, carried as the statement's set")
+
+    # --- request ------------------------------------------------------------------------
+    c("request_other_version", "S3", statement_inputs(resigned(version="1.3.9")),
+      refused("request", "statement_not_requested"),
+      "a valid statement for generator-fuel-watch 1.3.9, the consumer having asked for 1.4.0")
+    c("request_other_name", "S3", statement_inputs(resigned(name="generator-fuel-watch-pro")),
+      refused("request", "statement_not_requested"),
+      "a valid statement for generator-fuel-watch-pro 1.4.0, the consumer having asked for generator-fuel-watch")
+    c("request_case_differs", "S3", statement_inputs(good, {"name": "Generator-Fuel-Watch", "version": "1.4.0"}),
+      refused("request", "statement_not_requested"),
+      "a valid statement for generator-fuel-watch, the consumer having asked for Generator-Fuel-Watch: names "
+      "compare exactly")
+
+
+def sizes() -> dict:
+    """The Size section's figures, measured on each purpose's S3 accepted case."""
+    out = {}
+    for purpose in PURPOSES:
+        s3 = next(c for c in SECTIONS[purpose] if c["name"] == "s3_accepted_dual_set")
+        if purpose in ARTIFACT_PURPOSES:
+            md = json.loads(s3["inputs"]["metadata_json"])
+            sigs = md["signatures"]
+            entry = {"metadata_bytes": len(compact_sorted(md).encode("utf-8"))}
+        elif purpose == "skill_digest":
+            st = json.loads(s3["inputs"]["statement_json"])
+            sigs = st["signatures"]
+            entry = {"statement_bytes": len(compact_sorted(st).encode("utf-8"))}
+        else:
+            sigs = s3["inputs"]["manifest"]["signatures"]
+            no_sigs = render_yaml(unsigned(s3["inputs"]["manifest"])).encode("utf-8")
+            entry = {"skill_yaml_bytes": len(s3["inputs"]["skill_yaml"].encode("utf-8")),
+                     "skill_yaml_without_signatures_bytes": len(no_sigs)}
+        entry = {"case": s3["name"],
+                 "set_bytes": len(json.dumps(sigs, separators=(",", ":")).encode("utf-8")),
+                 "component_characters": {s.split(":", 1)[0]: len(s) for s in sigs},
+                 **entry}
+        out[purpose] = entry
+    return out
+
+
+def build() -> dict:
+    for section in SECTIONS.values():
+        section.clear()
+    load_key_sets()
+    for purpose in PURPOSES:
+        build_shared(purpose)
+    for purpose in ARTIFACT_PURPOSES:
+        build_artifact(purpose)
+    build_manifest()
+    build_digest()
+    for purpose, section in SECTIONS.items():
+        names = [c["name"] for c in section]
+        assert len(names) == len(set(names)), f"duplicate case name in {purpose}"
+        reasons = {(c["expected"].get("stage"), c["expected"].get("reason")) for c in section}
+        for stage in VERIFICATION_ORDER[purpose]:
+            for reason in REASONS[stage]:
+                assert (stage, reason) in reasons, f"{purpose} has no case refused at {stage} as {reason}"
+        for step in STEPS:
+            assert any(c["step"] == step and c["expected"]["result"] == "accepted" for c in section), (purpose, step)
+
+    sample = signed_manifest(MANIFEST_BASE, by(HUB_MANIFEST), BOTH)
+    sample_unsigned = canonical(unsigned(sample))
+    measured = sizes()
+    return {
+        "schema": "ori.skill_signing_vectors.v3",
+        "contract": "signing/v3",
+        "comment": "Deterministic interoperability vectors only. Every key derives from a disclosed seed and must "
+                   "never be used in production. Each case is one verification of one purpose's signature set, "
+                   "decided against the named verifier key set under the named step's kept policy, in signing/v3's "
+                   "Verification order; every skill is a community skill, never the bundled path.",
+        "seed_derivation": "sha256(\"ori.signing.v3.vectors\\0\" + label), label <key set>/<identifier>; Ed25519 "
+                           "keys take it as the RFC 8032 private key, ML-DSA keys as the FIPS 204 seed of "
+                           "ML-DSA.KeyGen_internal",
+        "signing": "Ed25519 by RFC 8032; ML-DSA by FIPS 204 deterministic signing with the empty context string. "
+                   "Each component signs ori.signature_suite.v1 NUL <suite> NUL <message>, the message being the "
+                   "purpose's domain, NUL, then the payload: the artifact bytes exactly as received, the "
+                   "canonical unsigned manifest bytes (signing/v2 Profile 2 with signatures removed), or the "
+                   "canonical digest statement bytes (the statement with signatures removed, canonicalised as a "
+                   "manifest).",
+        "suite_domain": SUITE_DOMAIN.decode(),
+        "domains": {p: d.decode() for p, d in DOMAIN.items()},
+        "metadata_schema": METADATA_SCHEMA,
+        "statement_schema": STATEMENT_SCHEMA,
+        "registry": list(REGISTRY),
+        "signature_lengths": SIGNATURE_LENGTH,
+        "verification_order": VERIFICATION_ORDER,
+        "reasons": {stage: list(r) for stage, r in REASONS.items()},
+        "steps": STEPS,
+        "key_sets": {label: ks.entry() for label, ks in SETS.items()},
+        "verifier_key_sets": verifier_key_sets_json(),
+        "sample_artifact": {"artifact_b64": b64(ARTIFACT), "sha256": hashlib.sha256(ARTIFACT).hexdigest()},
+        "sample_manifest": {
+            "note": "the community skill.yaml every skill_manifest case derives from, signed by the Hub manifest "
+                    "anchor's key set at S2 and S3",
+            "manifest": sample,
+            "skill_yaml": render_yaml(sample),
+            "canonical_unsigned_b64": b64(sample_unsigned),
+            "canonical_unsigned_sha256": hashlib.sha256(sample_unsigned).hexdigest(),
+        },
+        "sizes": measured,
+        "fields": {
+            "purpose": "the purpose the verifier selects; the section's",
+            "step": "the migration step whose policy the verifier keeps",
+            "policy": "the verifier's kept policy for the purpose: generation, accepted, required",
+            "key_set": "the name in verifier_key_sets of the key set the verifier resolves from trusted context "
+                       "for the purpose, before stage 1",
+            "inputs": "skill_upload and skill_artifact: artifact_b64, the artifact bytes exactly as received, and "
+                      "metadata_json, the detached metadata's exact JSON text. skill_manifest: skill_yaml, the "
+                      "exact skill.yaml text, and manifest, its parsed mapping, or null when a strict parse "
+                      "refuses it or skills-package/v4's field table does. skill_digest: statement_json, the "
+                      "digest statement's exact JSON text, and requested, the name and version the consumer "
+                      "asked for",
+            "message_b64": "the purpose's domain, NUL, then the payload the verifier derives from the inputs. It is "
+                           "null for a document refused at stage 1 (metadata, manifest or statement), for which no "
+                           "rule defines a message, signing_input_b64 included.",
+            "signing_input_b64": "ori.signature_suite.v1 NUL <suite> NUL <message>, the suite being that of the "
+                                 "carried set; null when the set breaks suite rules 1 to 6",
+            "expected": "{result: accepted} or {result: refused, stage, reason}, the first refusal in "
+                        "verification_order",
+            "sizes": "set_bytes: the S3 set as a compact JSON array; metadata_bytes: its detached metadata as "
+                     "compact JSON with sorted keys; statement_bytes: the S3 digest statement as compact JSON "
+                     "with sorted keys",
+        },
+        "skill_upload": SECTIONS["skill_upload"],
+        "skill_artifact": SECTIONS["skill_artifact"],
+        "skill_manifest": SECTIONS["skill_manifest"],
+        "skill_digest": SECTIONS["skill_digest"],
+    }
+
+
+def render() -> bytes:
+    return (json.dumps(build(), indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if not OUT.exists() or OUT.read_bytes() != data:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces byte for byte")
+        return 0
+    OUT.write_bytes(data)
+    print(f"wrote {OUT.relative_to(ROOT)} sha256 {hashlib.sha256(data).hexdigest()}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
