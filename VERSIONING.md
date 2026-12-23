@@ -644,6 +644,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | signing | v1 | `draft` | `frozen` | shipment, runtime `1411814`, 2026-06-12; audit complete |
 | signing | v2 | `draft` | `amendable` | — |
 | skill-hook-isolation | v1 | `draft` | `amendable` | — |
+| skills-hub-api | v1 | `draft` | `amendable` | — |
 | skills-package | v1 | `draft` | `frozen` | shipment, runtime `eee40d3`, 2026-05-08; audit complete |
 | skills-package | v2 | `draft` | `frozen` | shipment, runtime `1b4c659`, 2026-08-17; audit complete |
 | skills-package | v3 | `draft` | `amendable` | — |
@@ -653,7 +654,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | tier-c-approvers | v1 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit complete |
 | tier-c-approvers | v2 | `draft` | `amendable` | — |
 | transport-security | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit complete |
-| webhook-bridge | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
+| webhook-bridge | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit complete |
+| webhook-bridge | v2 | `draft` | `amendable` | — |
 
 ## Deprecation
 

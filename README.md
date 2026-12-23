@@ -72,7 +72,7 @@ whole contract.
 | Gateway API | [gateway-api/v2.md](gateway-api/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, gateway `shipped` in v1.0.0-rc.1, claimed, `unassessed` | `frozen` (2026-12-02), audit `pending` |
 | Gateway API (next) | [gateway-api/v3.md](gateway-api/v3.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway cloud hop | [gateway-cloud-hop/v1.md](gateway-cloud-hop/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
-| Gateway cloud hop (next) | [gateway-cloud-hop/v2.md](gateway-cloud-hop/v2.md) | `draft` | none recorded | `amendable` |
+| Gateway cloud hop (next) | [gateway-cloud-hop/v2.md](gateway-cloud-hop/v2.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway config surface | [gateway-config/v1.md](gateway-config/v1.md) | `draft` | gateway `implemented-unreleased`, `non-conforming` at assessed current snapshot `4c28c93` (1 divergence) | `frozen` (2026-06-09), audit `complete` |
 | Gateway config surface | [gateway-config/v2.md](gateway-config/v2.md) | `draft` | gateway `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `e75a964` (2 divergences, 3 missing requirements, 1 prior assessment); current `97e1b39` unassessed | `frozen` (2026-12-05), audit `complete` |
 | Gateway config surface (next) | [gateway-config/v3.md](gateway-config/v3.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
@@ -119,6 +119,7 @@ whole contract.
 | Skill signing contract | [signing/v1.md](signing/v1.md) | `draft` | verifier (runtime) `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `1411814` (1 divergence); current `d2aba48` unassessed, issuer (skills-hub) `implemented-unreleased`, `unassessed`, verifier (sdk-python) `implemented-unreleased`, `unassessed` | `frozen` (2026-06-12), audit `complete` |
 | Skill signing contract | [signing/v2.md](signing/v2.md) | `draft` | none recorded | `amendable` |
 | Skill hook isolation | [skill-hook-isolation/v1.md](skill-hook-isolation/v1.md) | `draft` | none recorded | `amendable` |
+| Skills Hub API | [skills-hub-api/v1.md](skills-hub-api/v1.md) | `draft` | none recorded | `amendable` |
 | Skill package format (previous) | [skills-package/v1.md](skills-package/v1.md) | `draft` | consumer (runtime) `shipped` in v0.9.0-beta.1, `unassessed`, producer (sdk-python) `implemented-unreleased`, `unassessed`, consumer (skills-hub) `implemented-unreleased`, `unassessed` | `frozen` (2026-05-08), audit `complete` |
 | Skill package format | [skills-package/v2.md](skills-package/v2.md) | `draft` | consumer (runtime) `shipped` in v2.4.0-rc.3, `unassessed` | `frozen` (2026-08-17), audit `complete` |
 | Skill package format (next) | [skills-package/v3.md](skills-package/v3.md) | `draft` | none recorded | `amendable` |
@@ -128,7 +129,8 @@ whole contract.
 | Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Tier C approver registry (signature suite) | [tier-c-approvers/v2.md](tier-c-approvers/v2.md) | `draft` | none recorded | `amendable` |
 | Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `complete` |
-| Webhook bridge | [webhook-bridge/v1.md](webhook-bridge/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
+| Webhook bridge | [webhook-bridge/v1.md](webhook-bridge/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `complete` |
+| Webhook bridge (next) | [webhook-bridge/v2.md](webhook-bridge/v2.md) | `draft` | none recorded | `amendable` |
 
 Companion documents carry no record of their own; see
 [VERSIONING.md](VERSIONING.md#companion-documents):
