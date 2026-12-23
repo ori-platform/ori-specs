@@ -18,10 +18,10 @@ whole contract.
 
 | Contract | File | Maturity | Adoption | Compatibility |
 | --- | --- | --- | --- | --- |
-| Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed`, runtime `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-14), audit `complete` |
+| Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed`, runtime `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-14), audit `complete` |
 | Alert delivery report (shared node-state enrolment) | [alert-delivery/v2.md](alert-delivery/v2.md) | `draft` | none recorded | `amendable` |
 | Alert delivery report (`app` channel) | [alert-delivery/v3.md](alert-delivery/v3.md) | `draft` | none recorded | `amendable` |
-| Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `pending` |
 | App notice carrier | [app-notice/v1.md](app-notice/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Capability grant | [capability-grant/v1.md](capability-grant/v1.md) | `draft` | none recorded | `amendable` |
 | Capability grant (signature suite) | [capability-grant/v2.md](capability-grant/v2.md) | `draft` | none recorded | `amendable` |
@@ -57,7 +57,7 @@ whole contract.
 | Evidence exchange (off-site delivery) | [evidence-exchange/v3.md](evidence-exchange/v3.md) | `draft` | none recorded | `amendable` |
 | Evidence exchange (off-site delivery) | [evidence-exchange/v4.md](evidence-exchange/v4.md) | `draft` | none recorded | `amendable` |
 | Evidence Transport | [evidence-transport/v1.md](evidence-transport/v1.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `non-conforming` at assessed implementation snapshot `43f03e8` (1 divergence), gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-10-01), audit `complete` |
-| Evidence Transport | [evidence-transport/v2.md](evidence-transport/v2.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `partial` at assessed implementation snapshot `43f03e8` (4 missing requirements), gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-10-01), audit `complete` |
+| Evidence Transport | [evidence-transport/v2.md](evidence-transport/v2.md) | `draft` | authority (evidence-authority) `shipped` in ingest-v0.1.0, `partial` at assessed implementation snapshot `43f03e8` (4 missing requirements), gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-10-01), audit `complete` |
 | Evidence Transport | [evidence-transport/v3.md](evidence-transport/v3.md) | `draft` | none recorded | `amendable` |
 | Firmware commands | [firmware-commands/v1.md](firmware-commands/v1.md) | `draft` | producer (runtime) `shipped` in v2.1.0, claimed, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-07-17), audit `complete` |
 | Firmware commands | [firmware-commands/v2.md](firmware-commands/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, consumer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-12-07), audit `pending` |
@@ -69,19 +69,19 @@ whole contract.
 | Firmware telemetry / evidence Layer 1 | [firmware-telemetry/v2.md](firmware-telemetry/v2.md) | `draft` | verifier (runtime) `shipped` in v2.5.2, `unassessed`, producer (edge-firmware) `implemented-unreleased`, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Firmware telemetry / evidence Layer 1 (signature suite) | [firmware-telemetry/v3.md](firmware-telemetry/v3.md) | `draft` | verifier (runtime) `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway API | [gateway-api/v1.md](gateway-api/v1.md) | `draft` | runtime `shipped` in v1.0.0, `unassessed`, gateway `implemented-unreleased`, claimed, `unassessed`, consumer (sdk-python) `implemented-unreleased`, `unassessed` | `frozen` (2026-06-04), audit `complete` |
-| Gateway API | [gateway-api/v2.md](gateway-api/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, gateway `shipped` in v1.0.0-rc.1, `unassessed` | `frozen` (2026-12-02), audit `pending` |
+| Gateway API | [gateway-api/v2.md](gateway-api/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, gateway `shipped` in v1.0.0-rc.1, claimed, `unassessed` | `frozen` (2026-12-02), audit `pending` |
 | Gateway API (next) | [gateway-api/v3.md](gateway-api/v3.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
-| Gateway cloud hop | [gateway-cloud-hop/v1.md](gateway-cloud-hop/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| Gateway cloud hop | [gateway-cloud-hop/v1.md](gateway-cloud-hop/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
 | Gateway config surface | [gateway-config/v1.md](gateway-config/v1.md) | `draft` | gateway `implemented-unreleased`, `non-conforming` at assessed current snapshot `4c28c93` (1 divergence) | `frozen` (2026-06-09), audit `complete` |
 | Gateway config surface | [gateway-config/v2.md](gateway-config/v2.md) | `draft` | gateway `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `e75a964` (2 divergences, 3 missing requirements, 1 prior assessment); current `97e1b39` unassessed | `frozen` (2026-12-05), audit `complete` |
-| Gateway config surface (next) | [gateway-config/v3.md](gateway-config/v3.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| Gateway config surface (next) | [gateway-config/v3.md](gateway-config/v3.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
 | Gateway Evidence Carriage | [gateway-evidence-carriage/v1.md](gateway-evidence-carriage/v1.md) | `draft` | gateway `shipped` in v1.0.0-rc.1, claimed, `unassessed` | `frozen` (2026-12-02), audit `complete` |
 | Gateway Evidence Carriage (next) | [gateway-evidence-carriage/v2.md](gateway-evidence-carriage/v2.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
-| Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
-| Gateway MQTT canonical JSON | [gateway-mqtt-canonical-json/v1.md](gateway-mqtt-canonical-json/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.3, `unassessed`, gateway `implemented-unreleased`, `unassessed` | `frozen` (2026-08-25), audit `complete` |
+| Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `pending` |
+| Gateway MQTT canonical JSON | [gateway-mqtt-canonical-json/v1.md](gateway-mqtt-canonical-json/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.3, `unassessed`, gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | LAN application API | [lan-app-api/v1.md](lan-app-api/v1.md) | `draft` | none recorded | `amendable` |
-| LAN application API (signature suite) | [lan-app-api/v2.md](lan-app-api/v2.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
-| Node state | [node-state/v1.md](node-state/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| LAN application API (signature suite) | [lan-app-api/v2.md](lan-app-api/v2.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
+| Node state | [node-state/v1.md](node-state/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `complete` |
 | Offline Tier C tokens | [offline-tokens/v1.md](offline-tokens/v1.md) | `draft` | verifier (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Offline Tier C tokens | [offline-tokens/v2.md](offline-tokens/v2.md) | `draft` | verifier (runtime) `shipped` in v2.5.0-rc.12, claimed, `unassessed` | `frozen` (2026-09-26), audit `complete` |
 | Reasoning authority | [reasoning-authority/v1.md](reasoning-authority/v1.md) | `draft` | runtime `implemented-unreleased`, `unassessed` | `amendable` |
@@ -95,11 +95,11 @@ whole contract.
 | Runtime health socket RPC (previous) | [runtime-health/v1.md](runtime-health/v1.md) | `draft` | producer (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, consumer (sdk-python) `implemented-unreleased`, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
 | Runtime health socket RPC | [runtime-health/v2.md](runtime-health/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.3, `non-conforming` at assessed current snapshot `d2aba48` (2 divergences), cli `implemented-unreleased`, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | Runtime health socket RPC | [runtime-health/v3.md](runtime-health/v3.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.12, `non-conforming` at assessed current snapshot `3ec61ee` (2 divergences, 2 prior assessments) | `frozen` (2026-10-01), audit `complete` |
-| Runtime health socket RPC | [runtime-health/v4.md](runtime-health/v4.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, consumer (gateway) `shipped` in v1.0.0-rc.1, `unassessed` | `frozen` (2026-12-02), audit `pending` |
+| Runtime health socket RPC | [runtime-health/v4.md](runtime-health/v4.md) | `draft` | producer (runtime) `shipped` in v2.5.2, `unassessed`, consumer (gateway) `shipped` in v1.0.0-rc.1, claimed, `unassessed` | `frozen` (2026-12-02), audit `pending` |
 | Runtime health socket RPC (next) | [runtime-health/v5.md](runtime-health/v5.md) | `draft` | none recorded | `amendable` |
 | Android runtime mobile payload | [runtime-mobile/v1.md](runtime-mobile/v1.md) | `draft` | producer (runtime) `shipped` in v2.0.0, `unassessed` | `frozen` (2026-07-10), audit `complete` |
 | Android runtime payload publication | [runtime-mobile/v2.md](runtime-mobile/v2.md) | `draft` | producer (runtime) `shipped` in v2.5.0-rc.10, claimed, `unassessed`, verifier (runtime) `shipped` in v2.5.0-rc.10, claimed, `unassessed` | `frozen` (2026-09-16), audit `complete` |
-| Runtime posture record | [runtime-posture/v1.md](runtime-posture/v1.md) | `draft` | producer (runtime) `shipped` in v2.5.1, `unassessed`, verifier (gateway) `shipped` in v1.0.0, `unassessed` | `frozen` (2026-12-05), audit `complete` |
+| Runtime posture record | [runtime-posture/v1.md](runtime-posture/v1.md) | `draft` | producer (runtime) `shipped` in v2.5.1, `unassessed`, verifier (gateway) `shipped` in v1.0.0, claimed, `unassessed` | `frozen` (2026-12-05), audit `complete` |
 | Runtime release bundle/install | [runtime-release-bundle/v1.md](runtime-release-bundle/v1.md) | `draft` | producer (runtime) `shipped` in v2.3.0, `unassessed`, consumer (runtime) `shipped` in v2.3.0, `unassessed` | `frozen` (2026-08-13), audit `complete` |
 | Runtime release bundle/install (next) | [runtime-release-bundle/v2.md](runtime-release-bundle/v2.md) | `draft` | none recorded | `amendable` |
 | Runtime release bundle/install (signature suite) | [runtime-release-bundle/v3.md](runtime-release-bundle/v3.md) | `draft` | none recorded | `amendable` |
@@ -126,8 +126,8 @@ whole contract.
 | Tier C Approval (next) | [tier-c-approval/v2.md](tier-c-approval/v2.md) | `draft` | none recorded | `amendable` |
 | Tier C approver registry | [tier-c-approvers/v1.md](tier-c-approvers/v1.md) | `draft` | runtime `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Tier C approver registry (signature suite) | [tier-c-approvers/v2.md](tier-c-approvers/v2.md) | `draft` | none recorded | `amendable` |
-| Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
-| Webhook bridge | [webhook-bridge/v1.md](webhook-bridge/v1.md) | `draft` | none recorded | `amendable` |
+| Transport security | [transport-security/v1.md](transport-security/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `complete` |
+| Webhook bridge | [webhook-bridge/v1.md](webhook-bridge/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
 
 Companion documents carry no record of their own; see
 [VERSIONING.md](VERSIONING.md#companion-documents):
