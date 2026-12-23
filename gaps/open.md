@@ -151,6 +151,21 @@ accurate description of what a repo implements.
   sustainable. Rollback of a failure *during* registration is not implemented —
   the runtime logs at CRITICAL and re-raises, leaving an incomplete graph.
 
+## skills-hub-api/v1 implementation targets
+
+The Hub's distribution reads were undefined; [skills-hub-api/v1.md](../skills-hub-api/v1.md)
+now defines the list, the skill detail, the artifact download with its
+detached metadata, and the signed digest read. No consumer implements it yet.
+
+- **The Hub** serves none of the four reads under this version, nor its
+  refusal vocabulary, concealment or bounds. Its scan-status route under
+  `/api/skills/scans/` also answers the download and digest read of a skill
+  named `scans`, which *Path* makes reads of that skill.
+- **The installers (the CLI and the SDK)** do not apply its response rules or
+  the metadata header's client refusals before verifying under signing/v2.
+- **The cloud service** does not read the digest read; it depends on
+  signing/v3's `skill_digest` purpose (#548), which no Hub signs yet.
+
 ## runtime-release-bundle/v1 implementation target
 
 - **Installed target is not recorded**
