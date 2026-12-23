@@ -1,0 +1,1343 @@
+#!/usr/bin/env python3
+"""Check the commissioned-safety-binding/v3 added-zone corpus against the contract.
+
+`added-zone-vectors-v3.json` is the corpus for the added zone of v3.md's
+*Change Lifecycle*: a revision's zone that shares no `zone_id`, actuator
+identity or `sensor_id` with any retained zone. This script was written from
+the contract text and v2's corpus; it shares no code with the generator, and
+holds the corpus to the contract rather than to the generator's output:
+
+- the file's SHA-256 is the one v3.md's section states for it;
+- every case is `binding-vectors-v2.json`'s accepted case
+  `proof_only_revision_carries_its_control_leg`, named by `derived_from`, with
+  only the changes the corpus comment and v3.md's *This version's added-zone
+  corpus* allow: the zone `pump-circuit` on GPIO 27 with sensor
+  `load-current-pump` added to the binding, its hardware, or either part of
+  it, added to the declared inventory, or both; the posture; a leg's time; and
+  `inventory_generation`, which is v2's 7 where the declared inventory is
+  v2's and 8 where it differs, since a generation is never reused for
+  different inventory contents. The added zone is the v2
+  zone with its name, pin, sensor id and calibration reference replaced, and
+  its proof either the v2 zone's two legs at other times, its circuit leg
+  alone, or an undemonstrated circuit leg alone. The added sensor has its own
+  `calibration_ref`, and a revision that adds a zone restates `reason`, as the
+  section and the comment say; a revision adding none keeps v2's;
+- every verdict is recomputed from the document and `verifier_context`
+  through v3.md's binding stages after `authority`, in the order of its
+  verification table: `freshness`, `mapping_self_consistency`,
+  `proof_consistency` (the observation rules and the revision rule, with the
+  added-zone rule), `bounds`, `disambiguation`, `inventory` (without the
+  source comparison, as the corpus comment says) and `activation_posture`.
+  An accept case has no defect and its `expected_state` is the one the state
+  rule gives: `in_force` when every zone has both legs, else `provisional`. A
+  reject case has exactly one defect, decided at the stage it names and at no
+  earlier one, with `signature_valid: true`, and removing that defect makes
+  it accept;
+- `expected_state` is on every accept case and on no reject case;
+- the corpus holds each item the section lists, one case for each, and the
+  case the section says a retained-proof consumer refuses is refused by this
+  checker's model of that misreading.
+
+The revision's zones are matched to the retained zones (`accepted_zone_state`)
+by `zone_id`, by actuator identity (a local-GPIO actuator by its pin, a
+firmware actuator by its board and channel) or by `sensor_id`. A zone matching
+none is an added zone and is held to no retained time. Hardened posture is
+`staging` and `production`, as *Undemonstrated bindings* names them; declared
+hardware no zone binds is refused there, as *Disambiguation* says. The corpus
+asserts no verdict for it under `development`.
+
+It pins the contract sentences it evaluates, by exact match after collapsing
+whitespace; a reworded sentence fails the check. A pin cannot detect a
+contradicting sentence elsewhere in the document, so read any edit near one.
+
+Run from the repository root:
+
+    python3 scripts/check-commissioned-binding-added-zone-vectors-v3 [--mutations]
+
+Standard library only. Exits non-zero on the first unmet requirement.
+`--mutations` also checks that each of a set of broken corpora and contract
+texts, and each of a set of misreadings of the rules by a verifier, is
+refused, and exits non-zero if any survives.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import pathlib
+import re
+import sys
+from typing import Any, Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+V3 = ROOT / "commissioned-safety-binding" / "v3.md"
+CORPUS = ROOT / "commissioned-safety-binding" / "added-zone-vectors-v3.json"
+V2_CORPUS = ROOT / "commissioned-safety-binding" / "binding-vectors-v2.json"
+
+SOURCE = "proof_only_revision_carries_its_control_leg"
+ADDED_ZONE_ID = "pump-circuit"
+ADDED_PIN = 27
+ADDED_SENSOR = "load-current-pump"
+
+CIRCUIT_METHODS = ("actuate_and_observe", "pre_energisation")
+CONTROL_METHOD = "commanded_and_observed"
+UNDEMONSTRATED = "undemonstrated"
+COMMANDS = {"open_protected_circuit": "open", "close_protected_circuit": "closed"}
+LOAD_FLAGS = {"open_protected_circuit": (True, False), "close_protected_circuit": (False, True)}
+POSTURES = {"development", "staging", "production"}
+
+ACCEPT_KEYS = {"name", "note", "derived_from", "binding", "expected_state", "verifier_context"}
+REJECT_KEYS = {
+    "name",
+    "note",
+    "derived_from",
+    "binding",
+    "verifier_context",
+    "reason",
+    "stage",
+    "signature_valid",
+}
+TOP_KEYS = {"contract", "version", "comment", "acceptance_order", "cases", "reject_cases"}
+
+# The sentences this checker evaluates, as v3.md states them.
+PINS = (
+    # Change Lifecycle: the added zone.
+    "**A revision's zone that shares no `zone_id`, actuator identity or "
+    "`sensor_id` with any retained zone is an added zone.** It is held to no "
+    "retained time: each leg it claims is verified as at a first commissioning, "
+    "and until it has both legs the revision is provisional, under "
+    "[Provisional And In Force](#provisional-and-in-force), the zones it leaves "
+    "unchanged included. Those zones are held to their own retained proofs, as "
+    "above.",
+    "A revision that adds a zone names the `inventory_generation` that declares "
+    "the zone's hardware.",
+    # Inventory generation: the allocation guarantees.
+    "- a generation is **never reused for different inventory contents**.",
+    # Change Lifecycle: matching.
+    "**A revision's zone is held to every retained zone it shares a `zone_id`, an "
+    "actuator identity or a `sensor_id` with**, and a change against any of them "
+    "needs the fresh legs above. Actuator identity is compared as the inventory "
+    "compares it, a local-GPIO actuator by its pin and a firmware actuator by its "
+    "board and its channel together, and a sensor by its `sensor_id`. A zone that "
+    "matches several retained zones is held to each of them.",
+    # Change Lifecycle: a changed zone's claimed legs, and unclaimed legs.
+    "A revision changing a zone's `sensor` (any of its fields), its actuator "
+    "identity or its mapping — anything in the zone but its `zone_id`, its "
+    "`rated_capacity` and its proof — MUST NOT carry a leg it claims from the "
+    "retained record: every leg it claims, whichever field changed and the "
+    "control leg included, MUST be performed after the retained proof of that "
+    "leg. A leg it does not claim — a circuit leg recorded `undemonstrated`, or a "
+    "control leg recorded `undemonstrated` or left absent — carries no proof, is "
+    "held to no time, and leaves the zone provisional,",
+    "**A field has changed exactly when its canonical bytes differ.**",
+    # Change Lifecycle: an unchanged zone's claimed legs.
+    "**A revision's zone that changes nothing against the retained zone it "
+    "matches, or only renames itself, MUST NOT carry a claimed leg dated before the "
+    "retained proof of that leg**, and the revision is refused as `stale_proof`. A "
+    "leg whose `performed_at_ms` equals the retained one is accepted, an idempotent "
+    "re-presentation. The comparison is with the leg retained for the same "
+    "hardware, the retained zone that match resolved to, never with a zone found "
+    "by the revision's new name. Where nothing is retained for a leg, for example a "
+    "control leg retained `undemonstrated` or absent, there is nothing to compare "
+    "and the leg is held to no time, as before.",
+    # Change Lifecycle: freshness.
+    "- A consumer MUST reject a binding whose `binding_seq` does not strictly exceed "
+    "the accepted one, and whose `supersedes` does not match the accepted "
+    "document's hash.",
+    # Provisional And In Force: the state rule.
+    "| **provisional** | passing every stage with any zone missing either leg |",
+    "| **in force** | passing every stage with **both legs proven for every zone** |",
+    "**Both legs, per zone, and neither substitutes for the other.** A zone is in "
+    "force only when its `proof.method` is not `undemonstrated` *and* its "
+    "`proof.control_path.method` is `commanded_and_observed` on a `local_gpio` "
+    "actuator. One zone short of that leaves the whole binding provisional.",
+    "`control_path` is **optional in the grammar and absent means unproven.**",
+    # Undemonstrated bindings: the posture rule.
+    "**A zone whose circuit leg is `undemonstrated` MUST NOT activate a profile "
+    "whose action actuates.** In staging and production this is a hardened startup "
+    "failure,",
+    "In development posture the runtime starts with a consolidated WARNING and the "
+    "zone's actuating profiles inactive.",
+    # The mapping.
+    "A consumer MUST refuse a mapping in which the two outcomes name the same coil "
+    "state, or in which `de_energised_terminal_state` disagrees with whichever "
+    "outcome maps to `de_energised`.",
+    # The observation rules.
+    "- `coil_state` MUST equal the mapping's entry for `commanded`.",
+    "- `terminal_state_observed` MUST be `open` for `open_protected_circuit` and "
+    "`closed` for `close_protected_circuit`.",
+    "- `load_present_before` and `load_present_after` MUST be `true, false` for "
+    "`open_protected_circuit` and `false, true` for `close_protected_circuit`.",
+    "Their change MUST exceed the declared `noise_floor` in the direction implied "
+    "by the independently determined load-presence change; otherwise the consumer "
+    "refuses with `proof_contradiction`.",
+    "- In a control-path observation, where both `sensor_before` and "
+    "`sensor_after` are recorded, their change MUST exceed `noise_floor` in the "
+    "direction the load-presence change implies, or the consumer refuses with "
+    "`proof_contradiction`.",
+    "- The direction a load-presence change implies is defined for "
+    "`positive_is_load_draw` alone: a load leaving lowers the reading, and a load "
+    "arriving raises it.",
+    "- For `kind: local_gpio`, where `gpio_level` is present it MUST agree with "
+    "`identity.active_high`: an energised coil is driven `high` when `active_high` "
+    "is true and `low` when it is false.",
+    "And for every leg, over its observations as a set: **both outcomes MUST be "
+    "observed.**",
+    # Bounds.
+    "- `rated_capacity.value` MUST be greater than zero and MUST NOT exceed "
+    "`sensor.range_max`.",
+    "- Where a profile's condition multiplies capacity, the resulting trip point "
+    "MUST also fall at or below `sensor.range_max`.",
+    "- `range_min` MUST be less than `range_max`, and `value` MUST fall within the "
+    "closed range.",
+    # Disambiguation and the inventory.
+    "- Two zones MUST NOT name the same actuator identity.",
+    "- Two zones MUST NOT name the same `sensor_id`.",
+    "- A `sensor_id` or actuator identity not present in the device's declared "
+    "inventory is refused,",
+    "- A device with declared actuating hardware that no zone binds has no "
+    "actuating profile for that hardware. This is a refusal in hardened posture, "
+    "not a silent deactivation.",
+    # Error semantics.
+    "| `unknown_hardware` | inventory | Named sensor, operating input or actuator "
+    "absent from declared inventory,",
+    "| `unbound_actuator` | inventory | Declared actuating hardware that no zone binds |",
+    "| `undemonstrated_binding` | activation_posture | An undemonstrated zone under "
+    "hardened posture |",
+    "| `stale_proof` | proof_consistency |",
+    # The added-zone corpus section.
+    "Every case is v2's `proof_only_revision_carries_its_control_leg`, whose one "
+    "zone carries its proof, with the zone `pump-circuit` on GPIO 27 and sensor "
+    "`load-current-pump` added to the binding, to the declared inventory, or to "
+    "both. The added sensor has its own `calibration_ref`, and a binding that adds "
+    "the zone says so in `reason`. v2's binding and its declared inventory are "
+    "generation 7's; where a case's declared inventory differs from v2's, it is "
+    "generation 8, the case's own, and the case's binding names 8. Its documents "
+    "are in v2's form, as the proof corpus's are, and are driven like it through "
+    "the stages after `authority`. It holds:",
+    "- the added zone with both legs proven, in force;",
+    "- the added zone with both legs performed before every retained time of the "
+    "zone in force, in force, which a consumer that holds every zone to the "
+    "retained proof refuses as `stale_proof`;",
+    "- the added zone with its control leg absent, provisional, and with its "
+    "circuit leg undemonstrated under development posture, provisional;",
+    "- the added zone proven beside the zone in force carrying a circuit leg "
+    "earlier than its retained proof, refused as `stale_proof`;",
+    "- the added hardware declared and no zone binding it, refused as "
+    "`unbound_actuator` under production posture;",
+    "- the added zone in a binding that names generation 7, whose inventory "
+    "declares neither its sensor nor its actuator, refused as `unknown_hardware`;",
+    "- the added zone at generation 8 with its actuator declared and its sensor "
+    "not, and with its sensor declared and its actuator not, each refused as "
+    "`unknown_hardware`;",
+    "- the added zone with its circuit leg undemonstrated under production "
+    "posture, refused as `undemonstrated_binding`. Each of these reject cases has "
+    "exactly one defect.",
+    "`scripts/check-commissioned-binding-added-zone-vectors-v3`, which shares no "
+    "code with it, recomputes each verdict from the documents.",
+)
+
+# The section's items, one case each: how the case departs from the v2 case,
+# and its verdict.
+#   binding:   the added zone's proof form, or None when no zone is added
+#              ("proven": both legs; "no_control": circuit leg alone;
+#              "undemonstrated": an undemonstrated circuit leg alone);
+#   inventory: which added hardware the declared inventory declares ("both",
+#              "sensor", "actuator" or "none"); the binding names generation 7
+#              when it is "none", v2's inventory, and 8 otherwise;
+#   posture:   the deployment posture;
+#   held:      the zone in force's legs ("v2": v2's times; "circuit_earlier":
+#              its circuit leg earlier than its retained proof);
+#   dated:     the added zone's claimed legs ("after": each later than every
+#              retained time; "before": each earlier than every retained time);
+#   verdict:   ("accepted", state) or ("refused", stage, reason);
+#   repair:    for a reject case, the one change that removes its defect;
+#   twin:      the case the repaired reject case must then equal, if any;
+#   separates: misreadings that must decide this case against its verdict.
+PLAN: dict[str, dict] = {
+    "added_zone_proven_reaches_in_force": dict(
+        binding="proven", inventory="both", posture="production", held="v2", dated="after",
+        verdict=("accepted", "in_force"), separates=()),
+    "added_zone_legs_dated_before_the_retained_proof_accepted": dict(
+        binding="proven", inventory="both", posture="production", held="v2", dated="before",
+        verdict=("accepted", "in_force"), separates=("every_zone_held_to_retained",)),
+    "added_zone_without_control_leg_is_provisional": dict(
+        binding="no_control", inventory="both", posture="production", held="v2", dated="after",
+        verdict=("accepted", "provisional"), separates=("state_over_matched_zones",)),
+    "added_zone_undemonstrated_in_development_is_provisional": dict(
+        binding="undemonstrated", inventory="both", posture="development", held="v2",
+        dated="after", verdict=("accepted", "provisional"),
+        separates=("undemonstrated_refused_in_every_posture", "state_over_matched_zones")),
+    "zone_in_force_leg_earlier_than_retained_beside_an_added_zone": dict(
+        binding="proven", inventory="both", posture="production", held="circuit_earlier",
+        dated="after", verdict=("refused", "proof_consistency", "stale_proof"),
+        repair="held", twin="added_zone_proven_reaches_in_force",
+        separates=("added_zone_excuses_retained",)),
+    "added_hardware_declared_and_left_unbound": dict(
+        binding=None, inventory="both", posture="production", held="v2", dated="after",
+        verdict=("refused", "inventory", "unbound_actuator"), repair="inventory", twin=None,
+        separates=("unbound_not_refused",)),
+    "added_zone_on_hardware_not_declared": dict(
+        binding="proven", inventory="none", posture="production", held="v2", dated="after",
+        verdict=("refused", "inventory", "unknown_hardware"), repair="inventory",
+        twin="added_zone_proven_reaches_in_force",
+        separates=("added_zone_exempt_from_inventory",)),
+    "added_zone_sensor_not_declared": dict(
+        binding="proven", inventory="actuator", posture="production", held="v2", dated="after",
+        verdict=("refused", "inventory", "unknown_hardware"), repair="inventory",
+        twin="added_zone_proven_reaches_in_force",
+        separates=("added_zone_exempt_from_inventory", "sensor_not_looked_up")),
+    "added_zone_actuator_not_declared": dict(
+        binding="proven", inventory="sensor", posture="production", held="v2", dated="after",
+        verdict=("refused", "inventory", "unknown_hardware"), repair="inventory",
+        twin="added_zone_proven_reaches_in_force",
+        separates=("added_zone_exempt_from_inventory", "actuator_not_looked_up")),
+    "added_zone_undemonstrated_in_production": dict(
+        binding="undemonstrated", inventory="both", posture="production", held="v2",
+        dated="after", verdict=("refused", "activation_posture", "undemonstrated_binding"),
+        repair="posture", twin="added_zone_undemonstrated_in_development_is_provisional",
+        separates=("added_zone_exempt_from_activation",)),
+}
+
+
+class Failure(Exception):
+    pass
+
+
+# A verifier's misreading, set only by --mutations to show the corpus refuses it:
+# "every_zone_held_to_retained" holds a zone that matches no retained zone to
+# every retained zone's legs, as if unchanged against it;
+# "state_over_matched_zones" decides the state over the zones that match a
+# retained zone alone; "undemonstrated_refused_in_every_posture" refuses an
+# undemonstrated circuit leg under development posture too;
+# "added_zone_excuses_retained" holds no zone to a retained proof when the
+# revision adds a zone; "unbound_not_refused" never refuses declared hardware
+# no zone binds; "added_zone_exempt_from_inventory" does not look an added
+# zone's hardware up in the declared inventory; "sensor_not_looked_up" and
+# "actuator_not_looked_up" look up a zone's actuator alone and its sensor alone;
+# "added_zone_exempt_from_activation" does not judge an added zone's posture.
+MISREADING: str | None = None
+MISREADINGS = (
+    "every_zone_held_to_retained",
+    "state_over_matched_zones",
+    "undemonstrated_refused_in_every_posture",
+    "added_zone_excuses_retained",
+    "unbound_not_refused",
+    "added_zone_exempt_from_inventory",
+    "sensor_not_looked_up",
+    "actuator_not_looked_up",
+    "added_zone_exempt_from_activation",
+)
+
+
+# --- contract model -----------------------------------------------------------
+
+
+def _flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _section(text: str, heading: str) -> str:
+    start = text.index(heading)
+    rest = text[start + len(heading) :]
+    level = len(heading) - len(heading.lstrip("#"))
+    end = re.search(r"\n#{1,%d} " % level, rest)
+    return rest if end is None else rest[: end.start()]
+
+
+def contract_model(text: str) -> dict:
+    flat = _flat(text)
+    for pin in PINS:
+        if pin not in flat:
+            raise Failure(
+                f"v3.md no longer says, verbatim: {pin!r}. This checker evaluates "
+                "that rule with its own predicate; read the edit and update both."
+            )
+    try:
+        order = _section(text, "### Verification Order")
+    except ValueError:
+        raise Failure("v3.md has no Verification Order section") from None
+    rows = []
+    for m in re.finditer(r"^\| (\d+) \| `([a-z_]+)` \|([^\n]*)\|\s*$", order, re.M):
+        n = int(m.group(1))
+        if n == 1 and rows:
+            break  # the firmware profile's table follows the binding's
+        if n != len(rows) + 1:
+            raise Failure(f"binding verification-order row {n} is out of sequence")
+        rows.append((m.group(2), re.findall(r"`([a-z_]+)`", m.group(3))))
+    stages = [s for s, _ in rows]
+    if "authority" not in stages:
+        raise Failure("v3.md's binding verification order has no authority stage")
+    after = stages[stages.index("authority") + 1 :]
+    unknown = [s for s in after if s not in STAGES]
+    if unknown:
+        raise Failure(f"v3.md names stages after authority this checker does not model: {unknown}")
+    reasons = dict(rows)
+    stage_of: dict[str, str] = {}
+    for stage in after:
+        want = STAGE_REASONS[stage]
+        if set(reasons[stage]) != want:
+            raise Failure(
+                f"v3.md's {stage} stage refuses with {reasons[stage]}, not {sorted(want)}"
+            )
+        for r in reasons[stage]:
+            stage_of[r] = stage
+    try:
+        sec = _section(text, "#### This version's added-zone corpus")
+    except ValueError:
+        raise Failure("v3.md has no added-zone corpus section") from None
+    found = re.findall(r"SHA-256\s+`([0-9a-f]{64})`", sec)
+    if len(found) != 1:
+        raise Failure("v3.md's added-zone corpus section does not state one SHA-256")
+    return {"after_authority": after, "stage_of": stage_of, "digest": found[0]}
+
+
+# --- the binding model --------------------------------------------------------
+
+
+def _bytes(v: Any) -> str:
+    # json.dumps keeps the sign of a zero and the int/float distinction.
+    return json.dumps(v, sort_keys=True, separators=(",", ":"))
+
+
+def _number(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def actuator_key(actuator: dict) -> tuple:
+    """Actuator identity as the inventory compares it."""
+    kind, identity = actuator.get("kind"), actuator.get("identity")
+    if not isinstance(identity, dict):
+        raise Failure("an actuator has no identity object")
+    if kind == "local_gpio":
+        return ("local_gpio", identity.get("gpio_pin"))
+    if kind == "firmware_channel":
+        return ("firmware_channel", identity.get("firmware_device_id"), identity.get("channel"))
+    raise Failure(f"actuator kind {kind!r} is not one v3.md defines")
+
+
+def retained_key(was: dict) -> tuple:
+    identity = was["identity"]
+    if "gpio_pin" in identity:
+        return ("local_gpio", identity["gpio_pin"])
+    return ("firmware_channel", identity.get("firmware_device_id"), identity.get("channel"))
+
+
+def legs(zone: dict) -> list[tuple[str, dict, str]]:
+    """The legs a zone claims: (leg, record, retained time field)."""
+    proof = zone["proof"]
+    out = []
+    if proof.get("method") != UNDEMONSTRATED:
+        out.append(("circuit", proof, "proof_at_ms"))
+    control = proof.get("control_path")
+    if control is not None and control.get("method") != UNDEMONSTRATED:
+        out.append(("control", control, "control_proof_at_ms"))
+    return out
+
+
+def matches(zone: dict, retained: dict) -> list[str]:
+    key = actuator_key(zone["actuator"])
+    return [
+        rid
+        for rid, was in retained.items()
+        if rid == zone["zone_id"]
+        or retained_key(was) == key
+        or was["sensor"]["sensor_id"] == zone["sensor"]["sensor_id"]
+    ]
+
+
+def shape(binding: Any, ctx: Any, where: str) -> None:
+    """Refuse, as outside this corpus's stages, what an earlier stage decides."""
+    if not isinstance(binding, dict) or not isinstance(ctx, dict):
+        raise Failure(f"{where}: binding or verifier_context is not an object")
+    if binding.get("device_id") != ctx.get("device_id"):
+        raise Failure(f"{where}: device_id differs from the context's, decided at device_id")
+    zones = binding.get("zones")
+    if not isinstance(zones, list) or not zones:
+        raise Failure(f"{where}: zones is not a non-empty list, decided at parses")
+    if ctx.get("deployment_posture") not in POSTURES:
+        raise Failure(f"{where}: deployment_posture is not one of {sorted(POSTURES)}")
+    for zi, zone in enumerate(zones):
+        for k in ("zone_id", "rated_capacity", "sensor", "actuator", "proof"):
+            if k not in zone:
+                raise Failure(f"{where}: zone {zi} has no {k}, decided at parses")
+        actuator_key(zone["actuator"])
+        proof = zone["proof"]
+        method = proof.get("method")
+        if method == UNDEMONSTRATED:
+            if proof.get("observations") != [] or "reason" not in proof:
+                raise Failure(f"{where}: zone {zi} undemonstrated circuit leg is malformed")
+        elif method not in CIRCUIT_METHODS:
+            raise Failure(f"{where}: zone {zi} circuit method {method!r} is malformed")
+        control = proof.get("control_path")
+        if control is not None:
+            cm = control.get("method")
+            if cm == UNDEMONSTRATED:
+                if control.get("observations") != [] or "reason" not in control:
+                    raise Failure(f"{where}: zone {zi} undemonstrated control leg is malformed")
+            elif cm != CONTROL_METHOD or zone["actuator"]["kind"] != "local_gpio":
+                raise Failure(f"{where}: zone {zi} control method {cm!r} is malformed here")
+        for leg, record, _f in legs(zone):
+            if not isinstance(record.get("performed_at_ms"), int):
+                raise Failure(f"{where}: zone {zi} {leg} leg has no integer performed_at_ms")
+            obs = record.get("observations")
+            if not isinstance(obs, list) or not obs:
+                raise Failure(f"{where}: zone {zi} {leg} leg has no observations")
+            for o in obs:
+                paired = ("sensor_before" in o) == ("sensor_after" in o)
+                if not paired:
+                    raise Failure(f"{where}: zone {zi} {leg} observation has unpaired readings")
+                if leg == "control" and "gpio_level" not in o:
+                    raise Failure(f"{where}: zone {zi} control observation has no gpio_level")
+    retained = ctx.get("accepted_zone_state")
+    if not isinstance(retained, dict):
+        raise Failure(f"{where}: verifier_context has no accepted_zone_state")
+
+
+def stage_freshness(b: dict, c: dict) -> list[tuple]:
+    seq, sup = b.get("binding_seq"), b.get("supersedes")
+    if not isinstance(seq, int) or seq <= c["accepted_binding_seq"] or sup != c["accepted_binding_hash"]:
+        return [("stale", "binding_seq or supersedes")]
+    return []
+
+
+def stage_mapping(b: dict, c: dict) -> list[tuple]:
+    out = []
+    states = {"energised", "de_energised"}
+    for zone in b["zones"]:
+        m = zone["actuator"]["commissioned_mapping"]
+        o, cl, t = (
+            m.get("open_protected_circuit"),
+            m.get("close_protected_circuit"),
+            m.get("de_energised_terminal_state"),
+        )
+        if o not in states or cl not in states or o == cl:
+            out.append(("mapping_contradiction", zone["zone_id"]))
+            continue
+        if t != ("open" if o == "de_energised" else "closed"):
+            out.append(("mapping_contradiction", zone["zone_id"]))
+    return out
+
+
+def _response(o: dict, sensor: dict, leg: str) -> bool:
+    """The noise-floor rule: True when the observation's readings satisfy it."""
+    if "sensor_before" not in o:
+        return leg == "control"
+    before, after, floor = o["sensor_before"], o["sensor_after"], sensor.get("noise_floor")
+    if not (_number(before) and _number(after) and _number(floor) and floor > 0):
+        return False
+    arriving = o["commanded"] == "close_protected_circuit"
+    if sensor.get("direction") != "positive_is_load_draw":
+        return abs(after - before) > floor
+    toward = (after - before) if arriving else (before - after)
+    return toward > floor
+
+
+def observation_defects(zone: dict) -> list[str]:
+    out = []
+    mapping = zone["actuator"]["commissioned_mapping"]
+    local = zone["actuator"]["kind"] == "local_gpio"
+    active_high = zone["actuator"]["identity"].get("active_high")
+    for leg, record, _f in legs(zone):
+        seen = set()
+        for o in record["observations"]:
+            cmd = o.get("commanded")
+            if cmd not in COMMANDS:
+                out.append(f"{leg}: commanded {cmd!r}")
+                continue
+            seen.add(cmd)
+            if o.get("coil_state") != mapping.get(cmd):
+                out.append(f"{leg}: coil_state")
+            if o.get("terminal_state_observed") != COMMANDS[cmd]:
+                out.append(f"{leg}: terminal_state_observed")
+            if (o.get("load_present_before"), o.get("load_present_after")) != LOAD_FLAGS[cmd]:
+                out.append(f"{leg}: load presence")
+                continue
+            if not _response(o, zone["sensor"], leg):
+                out.append(f"{leg}: sensor response")
+            if local and "gpio_level" in o:
+                energised = o.get("coil_state") == "energised"
+                want = "high" if energised == bool(active_high) else "low"
+                if o["gpio_level"] != want:
+                    out.append(f"{leg}: gpio_level")
+        if seen != set(COMMANDS):
+            out.append(f"{leg}: one outcome")
+    return out
+
+
+def revision_defects(b: dict, c: dict) -> list[str]:
+    """The revision rule, with the added-zone rule: each claimed leg against
+    every retained zone its zone matches. Changed: strictly later. Unchanged:
+    no earlier. Nothing retained, or no match: held to no time."""
+    retained = c["accepted_zone_state"]
+    added = [z for z in b["zones"] if not matches(z, retained)]
+    if MISREADING == "added_zone_excuses_retained" and added:
+        return []
+    out = []
+    for zone in b["zones"]:
+        rids = matches(zone, retained)
+        as_unchanged = False
+        if not rids and MISREADING == "every_zone_held_to_retained":
+            rids, as_unchanged = list(retained), True
+        for rid in rids:
+            was = retained[rid]
+            changed = not as_unchanged and any(
+                _bytes(x) != _bytes(y)
+                for x, y in (
+                    (zone["sensor"], was["sensor"]),
+                    (zone["actuator"]["identity"], was["identity"]),
+                    (zone["actuator"]["commissioned_mapping"], was["mapping"]),
+                )
+            )
+            for leg, record, field in legs(zone):
+                at = was.get(field)
+                if at is None:
+                    continue
+                t = record["performed_at_ms"]
+                if (changed and t <= at) or (not changed and t < at):
+                    out.append(f"{zone['zone_id']} {leg} leg against {rid}")
+    return out
+
+
+def stage_proof(b: dict, c: dict) -> list[tuple]:
+    out = [("proof_contradiction", f"{z['zone_id']} {d}") for z in b["zones"] for d in observation_defects(z)]
+    out += [("stale_proof", d) for d in revision_defects(b, c)]
+    return out
+
+
+def stage_bounds(b: dict, c: dict) -> list[tuple]:
+    out = []
+    k = c.get("profile_multiplier")
+    for zone in b["zones"]:
+        v, s = zone["rated_capacity"].get("value"), zone["sensor"]
+        lo, hi = s.get("range_min"), s.get("range_max")
+        ok = (
+            _number(v) and _number(lo) and _number(hi)
+            and v > 0 and v <= hi and lo < hi and lo <= v
+            and (k is None or v * k <= hi)
+        )
+        if not ok:
+            out.append(("out_of_bounds", zone["zone_id"]))
+    return out
+
+
+def stage_disambiguation(b: dict, c: dict) -> list[tuple]:
+    out = []
+    keys = [actuator_key(z["actuator"]) for z in b["zones"]]
+    sensors = [z["sensor"]["sensor_id"] for z in b["zones"]]
+    if len(set(keys)) != len(keys):
+        out.append(("ambiguous_binding", "actuator identity"))
+    if len(set(sensors)) != len(sensors):
+        out.append(("ambiguous_binding", "sensor_id"))
+    for z in b["zones"]:
+        oc = z.get("operating_condition")
+        if isinstance(oc, dict) and oc.get("sensor_id") == z["sensor"]["sensor_id"]:
+            out.append(("ambiguous_binding", "operating input"))
+    return out
+
+
+def hardened(c: dict) -> bool:
+    return c["deployment_posture"] in ("staging", "production")
+
+
+def stage_inventory(b: dict, c: dict) -> list[tuple]:
+    inv = c["declared_inventory"]
+    sensors = set(inv["sensor_ids"])
+    actuators = {actuator_key(a) for a in inv["actuators"]}
+    retained = c["accepted_zone_state"]
+    out = []
+    for z in b["zones"]:
+        if MISREADING == "added_zone_exempt_from_inventory" and not matches(z, retained):
+            continue
+        # One defect per zone: the zone's hardware is not the declared one,
+        # whether its sensor, its actuator or both are missing.
+        sensor_missing = (z["sensor"]["sensor_id"] not in sensors
+                          and MISREADING != "sensor_not_looked_up")
+        actuator_missing = (actuator_key(z["actuator"]) not in actuators
+                            and MISREADING != "actuator_not_looked_up")
+        if sensor_missing or actuator_missing:
+            out.append(("unknown_hardware", z["zone_id"]))
+    bound = {actuator_key(z["actuator"]) for z in b["zones"]}
+    if hardened(c) and MISREADING != "unbound_not_refused":
+        out += [("unbound_actuator", str(a)) for a in sorted(actuators - bound, key=str)]
+    return out
+
+
+def stage_activation(b: dict, c: dict) -> list[tuple]:
+    if not hardened(c) and MISREADING != "undemonstrated_refused_in_every_posture":
+        return []
+    retained = c["accepted_zone_state"]
+    return [
+        ("undemonstrated_binding", z["zone_id"])
+        for z in b["zones"]
+        if z["proof"]["method"] == UNDEMONSTRATED
+        and not (MISREADING == "added_zone_exempt_from_activation" and not matches(z, retained))
+    ]
+
+
+STAGES: dict[str, Callable[[dict, dict], list[tuple]]] = {
+    "freshness": stage_freshness,
+    "mapping_self_consistency": stage_mapping,
+    "proof_consistency": stage_proof,
+    "bounds": stage_bounds,
+    "disambiguation": stage_disambiguation,
+    "inventory": stage_inventory,
+    "activation_posture": stage_activation,
+}
+STAGE_REASONS = {
+    "freshness": {"stale"},
+    "mapping_self_consistency": {"mapping_contradiction"},
+    "proof_consistency": {"proof_contradiction", "stale_proof"},
+    "bounds": {"out_of_bounds"},
+    "disambiguation": {"ambiguous_binding"},
+    "inventory": {"unknown_hardware", "unbound_actuator"},
+    "activation_posture": {"undemonstrated_binding"},
+}
+
+
+def state(b: dict, c: dict) -> str:
+    retained = c["accepted_zone_state"]
+    zones = b["zones"]
+    if MISREADING == "state_over_matched_zones":
+        zones = [z for z in zones if matches(z, retained)]
+    for z in zones:
+        control = z["proof"].get("control_path")
+        if (
+            z["proof"]["method"] == UNDEMONSTRATED
+            or control is None
+            or control.get("method") != CONTROL_METHOD
+            or z["actuator"]["kind"] != "local_gpio"
+        ):
+            return "provisional"
+    return "in_force"
+
+
+def evaluate(b: dict, c: dict, model: dict, where: str) -> tuple[tuple, list[tuple]]:
+    """Return (verdict, every defect across the stages, as (stage, reason, detail))."""
+    shape(b, c, where)
+    found = []
+    for stage in model["after_authority"]:
+        for reason, detail in STAGES[stage](b, c):
+            found.append((stage, reason, detail))
+    if not found:
+        return ("accepted", state(b, c)), found
+    stage, reason, _d = found[0]
+    return ("refused", stage, reason), found
+
+
+# --- derivation ---------------------------------------------------------------
+
+
+def _without_times(zone: dict) -> dict:
+    z = copy.deepcopy(zone)
+    z["proof"].pop("performed_at_ms", None)
+    if isinstance(z["proof"].get("control_path"), dict):
+        z["proof"]["control_path"].pop("performed_at_ms", None)
+    return z
+
+
+def added_zone_form(zone: dict, base: dict, where: str) -> str:
+    """Hold an added zone to the v2 zone it is made from; return its proof form."""
+    skeleton = copy.deepcopy(base)
+    skeleton["zone_id"] = ADDED_ZONE_ID
+    skeleton["actuator"]["identity"]["gpio_pin"] = ADDED_PIN
+    skeleton["sensor"]["sensor_id"] = ADDED_SENSOR
+    if zone.get("zone_id") != ADDED_ZONE_ID:
+        raise Failure(f"{where}: the added zone is not {ADDED_ZONE_ID}")
+    if not isinstance(zone.get("sensor"), dict) or "calibration_ref" not in zone["sensor"]:
+        raise Failure(f"{where}: the added zone's sensor has no calibration_ref")
+    skeleton["sensor"]["calibration_ref"] = zone["sensor"]["calibration_ref"]
+    if zone["sensor"]["calibration_ref"] == base["sensor"]["calibration_ref"]:
+        raise Failure(f"{where}: the added sensor claims the zone in force's calibration")
+    a, s = copy.deepcopy(zone), skeleton
+    a.pop("proof", None)
+    s.pop("proof")
+    if _bytes(a) != _bytes(s):
+        raise Failure(
+            f"{where}: the added zone differs from the zone in force otherwise than in "
+            "zone_id, gpio_pin, sensor_id and calibration_ref"
+        )
+    proof, bp = zone["proof"], base["proof"]
+    if proof.get("method") == UNDEMONSTRATED:
+        if set(proof) != {"method", "performed_at_ms", "reason", "observations"}:
+            raise Failure(f"{where}: the added zone's undemonstrated leg is not bare")
+        return "undemonstrated"
+    if _bytes(proof.get("observations")) != _bytes(bp["observations"]) or proof.get(
+        "method"
+    ) != bp["method"]:
+        raise Failure(f"{where}: the added zone's circuit leg is not the zone in force's at another time")
+    if "control_path" not in proof:
+        if set(proof) != {"method", "performed_at_ms", "observations"}:
+            raise Failure(f"{where}: the added zone's proof carries another field")
+        return "no_control"
+    cp, bcp = proof["control_path"], bp["control_path"]
+    if _bytes({k: v for k, v in cp.items() if k != "performed_at_ms"}) != _bytes(
+        {k: v for k, v in bcp.items() if k != "performed_at_ms"}
+    ) or set(proof) != set(bp):
+        raise Failure(f"{where}: the added zone's control leg is not the zone in force's at another time")
+    return "proven"
+
+
+INVENTORY_FORMS = ("none", "sensor", "actuator", "both")
+
+
+def declared(sinv: dict, base: dict, form: str) -> dict:
+    """v2's declared inventory with the added hardware `form` names declared."""
+    added_actuator = {"kind": "local_gpio",
+                      "identity": {**base["actuator"]["identity"], "gpio_pin": ADDED_PIN}}
+    inv = copy.deepcopy(sinv)
+    if form in ("sensor", "both"):
+        inv["sensor_ids"] = inv["sensor_ids"] + [ADDED_SENSOR]
+    if form in ("actuator", "both"):
+        inv["actuators"] = inv["actuators"] + [added_actuator]
+    return inv
+
+
+def derive(case: dict, src: dict, where: str) -> dict:
+    """The departures from the v2 case, in PLAN's terms; refuse any other."""
+    b, sb = case["binding"], src["binding"]
+    c, sc = case["verifier_context"], src["verifier_context"]
+    if not isinstance(b, dict) or set(b) != set(sb):
+        raise Failure(f"{where}: binding fields are not v2's")
+    zones = b["zones"]
+    if not isinstance(zones, list) or len(zones) not in (1, 2):
+        raise Failure(f"{where}: carries {len(zones)} zones, not v2's one or one more")
+    base = sb["zones"][0]
+    for k in sb:
+        if k in ("zones", "reason", "inventory_generation"):
+            continue
+        if _bytes(b[k]) != _bytes(sb[k]):
+            raise Failure(f"{where}: binding.{k} differs from v2's")
+    if len(zones) == 1 and b["reason"] != sb["reason"]:
+        raise Failure(f"{where}: changes reason without adding a zone")
+    if len(zones) == 2 and (not isinstance(b["reason"], str) or b["reason"] == sb["reason"]):
+        raise Failure(f"{where}: adds a zone under v2's reason, which says nothing changed")
+    held_zone = zones[0]
+    if _bytes(_without_times(held_zone)) != _bytes(_without_times(base)):
+        raise Failure(f"{where}: the zone in force differs from v2's in more than its leg times")
+    retained = sc["accepted_zone_state"][base["zone_id"]]
+    hp = held_zone["proof"]
+    if hp["control_path"]["performed_at_ms"] != base["proof"]["control_path"]["performed_at_ms"]:
+        raise Failure(f"{where}: the zone in force's control leg time is not v2's")
+    if hp["performed_at_ms"] == base["proof"]["performed_at_ms"]:
+        held = "v2"
+    elif hp["performed_at_ms"] < retained["proof_at_ms"]:
+        held = "circuit_earlier"
+    else:
+        raise Failure(f"{where}: the zone in force's circuit leg moves to a time the section names no case for")
+    form, dated = None, "after"
+    if len(zones) == 2:
+        form = added_zone_form(zones[1], base, where)
+        times = [r["performed_at_ms"] for _l, r, _f in legs(zones[1])]
+        every = [w.get(f) for w in sc["accepted_zone_state"].values()
+                 for f in ("proof_at_ms", "control_proof_at_ms") if w.get(f) is not None]
+        if times and all(t < min(every) for t in times):
+            dated = "before"
+        elif all(t > max(every) for t in times):
+            dated = "after"
+        else:
+            raise Failure(f"{where}: the added zone's legs straddle the retained times")
+    # The context: v2's, but for the inventory and the posture.
+    if set(c) != set(sc):
+        raise Failure(f"{where}: verifier_context fields are not v2's")
+    for k in sc:
+        if k not in ("declared_inventory", "deployment_posture") and _bytes(c[k]) != _bytes(sc[k]):
+            raise Failure(f"{where}: verifier_context.{k} differs from v2's")
+    inv, sinv = c["declared_inventory"], sc["declared_inventory"]
+    if set(inv) != set(sinv):
+        raise Failure(f"{where}: declared_inventory fields are not v2's")
+    inventory = next((form for form in INVENTORY_FORMS
+                      if _bytes(inv) == _bytes(declared(sinv, base, form))), None)
+    if inventory is None:
+        raise Failure(f"{where}: declared_inventory adds other than GPIO 27, {ADDED_SENSOR} or both")
+    # A generation names one inventory's contents: v2's inventory is the
+    # generation v2's binding names, and any other is the next one.
+    want = sb["inventory_generation"] + (0 if inventory == "none" else 1)
+    if b["inventory_generation"] != want:
+        raise Failure(
+            f"{where}: names inventory_generation {b['inventory_generation']!r} for "
+            f"{'v2' if inventory == 'none' else 'another'} inventory, not {want}; a "
+            "generation is never reused for different inventory contents"
+        )
+    return dict(binding=form, inventory=inventory, posture=c["deployment_posture"],
+                held=held, dated=dated)
+
+
+def repair(case: dict, src: dict, how: str) -> dict:
+    fixed = copy.deepcopy(case)
+    if how == "held":
+        fixed["binding"]["zones"][0]["proof"]["performed_at_ms"] = src["binding"]["zones"][0][
+            "proof"]["performed_at_ms"]
+    elif how == "inventory":
+        # A zone added: declare all of its hardware, at the next generation.
+        # None added: v2's inventory, at v2's generation.
+        sinv, base = src["verifier_context"]["declared_inventory"], src["binding"]["zones"][0]
+        adds = len(fixed["binding"]["zones"]) == 2
+        fixed["verifier_context"]["declared_inventory"] = declared(
+            sinv, base, "both" if adds else "none")
+        fixed["binding"]["inventory_generation"] = src["binding"]["inventory_generation"] + adds
+    elif how == "posture":
+        fixed["verifier_context"]["deployment_posture"] = "development"
+    else:
+        raise Failure(f"no repair {how!r}")
+    return fixed
+
+
+# --- the corpus ---------------------------------------------------------------
+
+
+def check(corpus: dict, v2: dict, model: dict) -> dict:
+    if not isinstance(corpus, dict) or set(corpus) != TOP_KEYS:
+        raise Failure(f"top-level keys are not exactly {sorted(TOP_KEYS)}")
+    if corpus["contract"] != "commissioned-safety-binding/v3" or corpus["version"] != "v3":
+        raise Failure("contract/version is not commissioned-safety-binding/v3")
+    if corpus["acceptance_order"] != model["after_authority"]:
+        raise Failure(
+            f"acceptance_order {corpus['acceptance_order']} is not v3's stages after "
+            f"authority {model['after_authority']}"
+        )
+    src = next((x for x in v2["cases"] if x.get("name") == SOURCE), None)
+    if src is None:
+        raise Failure(f"binding-vectors-v2.json has no accepted case {SOURCE}")
+    if len(src["binding"]["zones"]) != 1 or src.get("expected_state") != "in_force":
+        raise Failure(f"v2's {SOURCE} is not one zone in force, as v3.md says")
+    # The model decides the v2 case as v2 does.
+    if evaluate(src["binding"], src["verifier_context"], model, f"v2 {SOURCE}")[0] != (
+        "accepted", "in_force"):
+        raise Failure(f"this checker's model does not accept v2's {SOURCE} in force")
+
+    global MISREADING
+    seen: dict[str, dict] = {}
+    by_name: dict[str, dict] = {}
+    counts = {"in_force": 0, "provisional": 0, "refused": 0}
+    for coll, keys, accepting in (("cases", ACCEPT_KEYS, True), ("reject_cases", REJECT_KEYS, False)):
+        if not isinstance(corpus[coll], list):
+            raise Failure(f"{coll} is not a list")
+        for case in corpus[coll]:
+            name = case.get("name") if isinstance(case, dict) else None
+            where = f"{coll}/{name}"
+            if not isinstance(case, dict) or set(case) != keys:
+                extra = set(case) - keys if isinstance(case, dict) else set()
+                missing = keys - set(case) if isinstance(case, dict) else keys
+                raise Failure(
+                    f"{where}: keys are not exactly {sorted(keys)} (extra {sorted(extra)}, "
+                    f"missing {sorted(missing)}); expected_state is on every accept case "
+                    "and on no reject case"
+                )
+            if name in by_name:
+                raise Failure(f"{where}: repeats a case name")
+            by_name[name] = case
+            if name not in PLAN:
+                raise Failure(f"{where}: is not an item of the section's list")
+            plan = PLAN[name]
+            if case["derived_from"] != SOURCE:
+                raise Failure(f"{where}: derived_from is not {SOURCE}")
+            if accepting != (plan["verdict"][0] == "accepted"):
+                raise Failure(f"{where}: is in the wrong collection for its verdict {plan['verdict']}")
+            got = derive(case, src, where)
+            for k, v in got.items():
+                if plan[k] != v:
+                    raise Failure(f"{where}: its {k} is {v!r}, not the section's {plan[k]!r}")
+            recorded = (
+                ("accepted", case["expected_state"]) if accepting
+                else ("refused", case["stage"], case["reason"])
+            )
+            if recorded != plan["verdict"]:
+                raise Failure(f"{where}: records {recorded}, the section's item is {plan['verdict']}")
+            if not accepting:
+                if case["signature_valid"] is not True:
+                    raise Failure(f"{where}: signature_valid is not true")
+                if model["stage_of"].get(case["reason"]) != case["stage"]:
+                    raise Failure(f"{where}: v3.md decides {case['reason']} at another stage than {case['stage']}")
+            verdict, found = evaluate(case["binding"], case["verifier_context"], model, where)
+            if verdict != recorded:
+                raise Failure(f"{where}: the stages decide {verdict}, the corpus records {recorded}")
+            if not accepting:
+                if len(found) != 1:
+                    raise Failure(f"{where}: has {len(found)} defects, not one: {found}")
+                fixed = repair(case, src, plan["repair"])
+                fv, ff = evaluate(fixed["binding"], fixed["verifier_context"], model, where)
+                if fv[0] != "accepted" or ff:
+                    raise Failure(f"{where}: with its defect removed it is still {fv}")
+                seen[name] = fixed
+                counts["refused"] += 1
+            else:
+                seen[name] = case
+                counts[case["expected_state"]] += 1
+            outer = MISREADING
+            for misreading in plan["separates"]:
+                MISREADING = misreading
+                try:
+                    if evaluate(case["binding"], case["verifier_context"], model, where)[0] == recorded:
+                        raise Failure(f"{where}: misreading {misreading} decides it as the rules do")
+                finally:
+                    MISREADING = outer
+    missing = sorted(set(PLAN) - set(by_name))
+    if missing:
+        raise Failure(f"the corpus lacks the section's items {missing}")
+    for name, plan in PLAN.items():
+        twin = plan.get("twin")
+        if twin is None:
+            continue
+        a, t = seen[name], by_name[twin]
+        if _bytes((a["binding"], a["verifier_context"])) != _bytes((t["binding"], t["verifier_context"])):
+            raise Failure(f"reject_cases/{name}: with its defect removed it is not {twin}")
+    return {**counts, "stages": len(model["after_authority"])}
+
+
+def run(corpus: dict, v2: dict, text: str, raw: bytes | None = None) -> dict:
+    """Check the corpus; with `raw`, its bytes are held to the digest v3.md states.
+    A corpus mutant is a decoded object, so it is judged without its bytes."""
+    model = contract_model(text)
+    if raw is not None:
+        got = hashlib.sha256(raw).hexdigest()
+        if got != model["digest"]:
+            raise Failure(f"the corpus's SHA-256 {got} is not the {model['digest']} v3.md states")
+    return check(corpus, v2, model)
+
+
+# --- mutations ----------------------------------------------------------------
+
+
+def mutations(corpus: dict, v2: dict, text: str, raw: bytes) -> int:
+    def find(c: dict, name: str) -> dict:
+        return next(x for x in c["cases"] + c["reject_cases"] if x["name"] == name)
+
+    def corpus_mutant(edit: Callable[[dict], None]) -> Callable[[], None]:
+        def go() -> None:
+            m = copy.deepcopy(corpus)
+            edit(m)
+            run(m, v2, text)
+
+        return go
+
+    def text_mutant(old: str, new: str) -> Callable[[], None]:
+        def go() -> None:
+            pattern = r"\s+".join(re.escape(w) for w in old.split(" "))
+            if re.search(pattern, text) is None:
+                raise AssertionError(f"mutant target missing from v3.md: {old!r}")
+            run(corpus, v2, re.sub(pattern, lambda _m: new, text, count=1), raw)
+
+        return go
+
+    def verifier_mutant(misreading: str, by: str) -> Callable[[], None]:
+        # A verifier that misreads the rule must be refused, and by the case
+        # that exists to refuse it: a refusal from elsewhere survives.
+        def go() -> None:
+            global MISREADING
+            MISREADING = misreading
+            try:
+                run(corpus, v2, text)
+            except Failure as refused:
+                if by not in str(refused):
+                    print(f"         refused by another case: {refused}")
+                    return
+                raise
+            finally:
+                MISREADING = None
+
+        return go
+
+    def drop(name: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            for coll in ("cases", "reject_cases"):
+                c[coll] = [x for x in c[coll] if x["name"] != name]
+
+        return go
+
+    def setf(name: str, /, **fields: object) -> Callable[[dict], None]:
+        return lambda c: find(c, name).update(fields)
+
+    def pop(name: str, key: str) -> Callable[[dict], None]:
+        return lambda c: find(c, name).pop(key)
+
+    def zone(c: dict, name: str, zi: int) -> dict:
+        return find(c, name)["binding"]["zones"][zi]
+
+    def ctx(c: dict, name: str) -> dict:
+        return find(c, name)["verifier_context"]
+
+    PROVEN = "added_zone_proven_reaches_in_force"
+    DATED = "added_zone_legs_dated_before_the_retained_proof_accepted"
+    NOCTL = "added_zone_without_control_leg_is_provisional"
+    DEV = "added_zone_undemonstrated_in_development_is_provisional"
+    STALE = "zone_in_force_leg_earlier_than_retained_beside_an_added_zone"
+    UNB = "added_hardware_declared_and_left_unbound"
+    UNK = "added_zone_on_hardware_not_declared"
+    UNKS = "added_zone_sensor_not_declared"
+    UNKA = "added_zone_actuator_not_declared"
+    PROD = "added_zone_undemonstrated_in_production"
+
+    def legs_after(c: dict) -> None:
+        z = zone(c, DATED, 1)["proof"]
+        z["performed_at_ms"], z["control_path"]["performed_at_ms"] = 1800001500000, 1800001800000
+
+    def leg_between(c: dict) -> None:
+        zone(c, DATED, 1)["proof"]["performed_at_ms"] = 1800000300000
+
+    def share_sensor(c: dict) -> None:
+        zone(c, PROVEN, 1)["sensor"]["sensor_id"] = "load-current-main"
+
+    def share_pin(c: dict) -> None:
+        zone(c, PROVEN, 1)["actuator"]["identity"]["gpio_pin"] = 26
+
+    def control_undemonstrated(c: dict) -> None:
+        z = zone(c, NOCTL, 1)["proof"]
+        z["control_path"] = {"method": "undemonstrated", "performed_at_ms": 1800001800000,
+                             "reason": "x", "observations": []}
+
+    def second_defect(c: dict) -> None:
+        zone(c, STALE, 0)["proof"]["control_path"]["performed_at_ms"] = 1800000500000
+
+    def unk_also_unbound(c: dict) -> None:
+        ctx(c, UNK)["declared_inventory"]["actuators"].append(
+            {"kind": "local_gpio", "identity": {"gpio_pin": 28, "active_high": False}})
+
+    def retained_moved(c: dict) -> None:
+        ctx(c, PROVEN)["accepted_zone_state"]["main-distribution"]["proof_at_ms"] = 1800000000001
+
+    def capacity_changed(c: dict) -> None:
+        zone(c, PROVEN, 0)["rated_capacity"]["value"] = 12.0
+
+    def added_mapping_flipped(c: dict) -> None:
+        m = zone(c, PROVEN, 1)["actuator"]["commissioned_mapping"]
+        m["open_protected_circuit"], m["close_protected_circuit"] = "energised", "de_energised"
+        m["de_energised_terminal_state"] = "closed"
+
+    def added_observation_contradicts(c: dict) -> None:
+        zone(c, PROVEN, 1)["proof"]["observations"][0]["coil_state"] = "energised"
+
+    def inventory_sensor_only(c: dict) -> None:
+        ctx(c, PROVEN)["declared_inventory"]["actuators"].pop()
+
+    def move_to_rejects(name: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            x = find(c, name)
+            c["cases"].remove(x)
+            x.pop("expected_state")
+            x.update(reason="stale_proof", stage="proof_consistency", signature_valid=True)
+            c["reject_cases"].append(x)
+
+        return go
+
+    def move_to_cases(name: str, state_: str) -> Callable[[dict], None]:
+        def go(c: dict) -> None:
+            x = find(c, name)
+            c["reject_cases"].remove(x)
+            for k in ("reason", "stage", "signature_valid"):
+                x.pop(k)
+            x["expected_state"] = state_
+            c["cases"].append(x)
+
+        return go
+
+    cases: list[tuple[str, Callable[[], None]]] = []
+    for name in PLAN:
+        cases.append((f"drop {name}", corpus_mutant(drop(name))))
+    cases += [
+        ("in-force case recorded provisional", corpus_mutant(setf(PROVEN, expected_state="provisional"))),
+        ("dated case recorded provisional", corpus_mutant(setf(DATED, expected_state="provisional"))),
+        ("no-control case recorded in force", corpus_mutant(setf(NOCTL, expected_state="in_force"))),
+        ("development case recorded in force", corpus_mutant(setf(DEV, expected_state="in_force"))),
+        ("expected_state removed from an accept case", corpus_mutant(pop(PROVEN, "expected_state"))),
+        ("expected_state added to a reject case", corpus_mutant(setf(STALE, expected_state="provisional"))),
+        ("dated case moved to the refusals", corpus_mutant(move_to_rejects(DATED))),
+        ("production case moved to the accepts", corpus_mutant(move_to_cases(PROD, "provisional"))),
+        ("unbound case moved to the accepts", corpus_mutant(move_to_cases(UNB, "in_force"))),
+        ("stale case's reason", corpus_mutant(setf(STALE, reason="proof_contradiction"))),
+        ("stale case's stage", corpus_mutant(setf(STALE, stage="bounds"))),
+        ("unbound case's reason", corpus_mutant(setf(UNB, reason="unknown_hardware"))),
+        ("unknown case's reason", corpus_mutant(setf(UNK, reason="unbound_actuator"))),
+        ("unknown case decided at disambiguation", corpus_mutant(setf(UNK, stage="disambiguation"))),
+        ("production case decided at inventory", corpus_mutant(setf(PROD, stage="inventory"))),
+        ("signature_valid false", corpus_mutant(setf(PROD, signature_valid=False))),
+        ("derived_from another v2 case", corpus_mutant(setf(PROVEN, derived_from="zone_renamed_on_the_same_hardware_keeps_its_proof"))),
+        ("dated case's legs after the retained times", corpus_mutant(legs_after)),
+        ("dated case's circuit leg between the retained times", corpus_mutant(leg_between)),
+        ("added zone shares the retained sensor_id", corpus_mutant(share_sensor)),
+        ("added zone shares the retained pin", corpus_mutant(share_pin)),
+        ("added zone named as the zone in force", corpus_mutant(lambda c: zone(c, PROVEN, 1).update(zone_id="main-distribution"))),
+        ("added control leg undemonstrated, not absent", corpus_mutant(control_undemonstrated)),
+        ("stale case with a second defect", corpus_mutant(second_defect)),
+        ("unknown case also leaves hardware unbound", corpus_mutant(unk_also_unbound)),
+        ("retained state moved", corpus_mutant(retained_moved)),
+        ("zone in force's capacity changed", corpus_mutant(capacity_changed)),
+        ("added zone's mapping flipped with its observations unchanged", corpus_mutant(added_mapping_flipped)),
+        ("added zone's observation contradicts its mapping", corpus_mutant(added_observation_contradicts)),
+        ("inventory adds the sensor and not the actuator", corpus_mutant(inventory_sensor_only)),
+        ("posture changed on a case that names none", corpus_mutant(lambda c: ctx(c, PROVEN).update(deployment_posture="staging"))),
+        ("development case under production", corpus_mutant(lambda c: ctx(c, DEV).update(deployment_posture="production"))),
+        ("production case under development", corpus_mutant(lambda c: ctx(c, PROD).update(deployment_posture="development"))),
+        ("unbound case under development", corpus_mutant(lambda c: ctx(c, UNB).update(deployment_posture="development"))),
+        ("in-force case names generation 7 for generation 8's inventory", corpus_mutant(lambda c: find(c, PROVEN)["binding"].update(inventory_generation=7))),
+        ("unbound case names generation 7 for generation 8's inventory", corpus_mutant(lambda c: find(c, UNB)["binding"].update(inventory_generation=7))),
+        ("sensor-undeclared case names generation 7", corpus_mutant(lambda c: find(c, UNKS)["binding"].update(inventory_generation=7))),
+        ("unknown case names generation 8 for v2's inventory", corpus_mutant(lambda c: find(c, UNK)["binding"].update(inventory_generation=8))),
+        ("in-force case names generation 9", corpus_mutant(lambda c: find(c, PROVEN)["binding"].update(inventory_generation=9))),
+        ("sensor-undeclared case declares both", corpus_mutant(lambda c: ctx(c, UNKS)["declared_inventory"]["sensor_ids"].append(ADDED_SENSOR))),
+        ("actuator-undeclared case declares neither", corpus_mutant(lambda c: ctx(c, UNKA)["declared_inventory"]["sensor_ids"].pop())),
+        ("actuator-undeclared case's reason", corpus_mutant(setf(UNKA, reason="unbound_actuator"))),
+        ("corpus bytes changed", lambda: run(corpus, v2, text, raw + b"\n")),
+        ("reason restated without an added zone", corpus_mutant(lambda c: find(c, UNB)["binding"].update(reason="pump circuit added"))),
+        ("binding_seq changed", corpus_mutant(lambda c: find(c, PROVEN)["binding"].update(binding_seq=3))),
+        ("acceptance_order reordered", corpus_mutant(lambda c: c.update(acceptance_order=list(reversed(c["acceptance_order"]))))),
+        ("an unlisted case added", corpus_mutant(lambda c: c["cases"].append({**copy.deepcopy(find(c, PROVEN)), "name": "extra"}))),
+        ("a case repeated", corpus_mutant(lambda c: c["cases"].append(copy.deepcopy(find(c, PROVEN))))),
+    ]
+    for misreading, by in (
+        ("every_zone_held_to_retained", DATED),
+        ("state_over_matched_zones", NOCTL),
+        ("undemonstrated_refused_in_every_posture", DEV),
+        ("added_zone_excuses_retained", STALE),
+        ("unbound_not_refused", UNB),
+        ("added_zone_exempt_from_inventory", UNK),
+        ("sensor_not_looked_up", UNKS),
+        ("actuator_not_looked_up", UNKA),
+        ("added_zone_exempt_from_activation", PROD),
+    ):
+        cases.append((f"verifier misreading {misreading}", verifier_mutant(misreading, by)))
+    cases += [
+        ("pin: an added zone held to the retained proof", text_mutant(
+            "It is held to no retained time:", "It is held to the retained proof of the binding in force:")),
+        ("pin: the zones it leaves unchanged excluded", text_mutant(
+            "the zones it leaves unchanged included.", "the zones it leaves unchanged excluded.")),
+        ("pin: the added zone alone provisional", text_mutant(
+            "until it has both legs the revision is provisional,", "until it has both legs the added zone is provisional,")),
+        ("pin: unchanged zones excused", text_mutant(
+            "Those zones are held to their own retained proofs, as above.", "Those zones are held to no retained time.")),
+        ("pin: added zone defined by name alone", text_mutant(
+            "shares no `zone_id`, actuator identity or `sensor_id` with any retained zone is an added zone",
+            "shares no `zone_id` with any retained zone is an added zone")),
+        ("pin: matching by name alone", text_mutant(
+            "held to every retained zone it shares a `zone_id`, an actuator identity or a `sensor_id` with**",
+            "held to the retained zone it shares a `zone_id` with**")),
+        ("pin: an unchanged leg may be earlier", text_mutant(
+            "or only renames itself, MUST NOT carry a claimed leg dated before",
+            "or only renames itself, MAY carry a claimed leg dated before")),
+        ("pin: a changed leg may equal the retained", text_mutant(
+            "MUST be performed after the retained proof of that leg.",
+            "MUST be performed no earlier than the retained proof of that leg.")),
+        ("pin: one zone short leaves only that zone provisional", text_mutant(
+            "One zone short of that leaves the whole binding provisional.",
+            "One zone short of that leaves only that zone provisional.")),
+        ("pin: in force with either leg", text_mutant(
+            "passing every stage with **both legs proven for every zone**",
+            "passing every stage with **either leg proven for every zone**")),
+        ("pin: absent control leg means proven", text_mutant(
+            "optional in the grammar and absent means unproven.**", "optional in the grammar and absent means proven.**")),
+        ("pin: undemonstrated refused in development", text_mutant(
+            "In development posture the runtime starts with a consolidated WARNING and the zone's actuating profiles inactive.",
+            "In development posture this is a refusal too.")),
+        ("pin: undemonstrated refused only in production", text_mutant(
+            "In staging and production this is a hardened startup failure,", "In production alone this is a hardened startup failure,")),
+        ("pin: unbound hardware deactivated silently", text_mutant(
+            "This is a refusal in hardened posture, not a silent deactivation.",
+            "This is a silent deactivation, not a refusal.")),
+        ("pin: unbound hardware accepted under development", text_mutant(
+            "`unbound_actuator` under production posture;",
+            "`unbound_actuator` under production posture, and accepted under development posture;")),
+        ("pin: a generation reused", text_mutant(
+            "- a generation is **never reused for different inventory contents**.",
+            "- a generation may be reused for different inventory contents.")),
+        ("pin: section's generation 8 named 7", text_mutant(
+            "generation 8, the case's own, and the case's binding names 8.",
+            "generation 7's too, and the case's binding names 7.")),
+        ("pin: section's actuator-undeclared item accepted", text_mutant(
+            "and with its sensor declared and its actuator not, each refused as `unknown_hardware`;",
+            "and with its sensor declared and its actuator not, accepted;")),
+        ("pin: unbound hardware refused in every posture", text_mutant(
+            "This is a refusal in hardened posture, not a silent deactivation.",
+            "This is a refusal in every posture, not a silent deactivation.")),
+        ("text digest changed", text_mutant(
+            "`938a296d37b40fbe09f6a4c1bbed01ac3d20de2439cbf076d6f481bab2f79a82`",
+            "`" + "0" * 64 + "`")),
+        ("text digest removed", text_mutant(
+            "with SHA-256 `938a296d37b40fbe09f6a4c1bbed01ac3d20de2439cbf076d6f481bab2f79a82`, proves",
+            "proves")),
+        ("pin: undeclared hardware admitted", text_mutant(
+            "- A `sensor_id` or actuator identity not present in the device's declared inventory is refused,",
+            "- A `sensor_id` or actuator identity not present in the device's declared inventory is admitted,")),
+        ("pin: section's in-force item made provisional", text_mutant(
+            "- the added zone with both legs proven, in force;", "- the added zone with both legs proven, provisional;")),
+        ("pin: section's dated item refused", text_mutant(
+            "zone in force, in force, which a consumer that holds every zone to the retained proof refuses as `stale_proof`;",
+            "zone in force, refused as `stale_proof`;")),
+        ("pin: section's control-absent item in force", text_mutant(
+            "- the added zone with its control leg absent, provisional,", "- the added zone with its control leg absent, in force,")),
+        ("pin: section's stale item accepted", text_mutant(
+            "earlier than its retained proof, refused as `stale_proof`;", "earlier than its retained proof, accepted;")),
+        ("pin: section's unbound item accepted", text_mutant(
+            "the added hardware declared and no zone binding it, refused as `unbound_actuator` under production posture;",
+            "the added hardware declared and no zone binding it, accepted under production posture;")),
+        ("pin: section's unknown item accepted", text_mutant(
+            "declares neither its sensor nor its actuator, refused as `unknown_hardware`;",
+            "declares neither its sensor nor its actuator, accepted;")),
+        ("pin: section's production item provisional", text_mutant(
+            "posture, refused as `undemonstrated_binding`. Each", "posture, provisional. Each")),
+        ("pin: single defect", text_mutant(
+            "Each of these reject cases has exactly one defect. `scripts/generate-commissioned-binding-added-zone-vectors-v3`",
+            "Each of these reject cases has one or more defects. `scripts/generate-commissioned-binding-added-zone-vectors-v3`")),
+        ("pin: error row for unbound_actuator moves stage", text_mutant(
+            "| `unbound_actuator` | inventory |", "| `unbound_actuator` | disambiguation |")),
+        ("stage table: inventory loses unbound_actuator", text_mutant(
+            "| `inventory` | `unknown_hardware`, `unbound_actuator` |", "| `inventory` | `unknown_hardware` |")),
+        ("stage table: proof_consistency loses stale_proof", text_mutant(
+            "| `proof_consistency` | `proof_contradiction`, `stale_proof` |", "| `proof_consistency` | `proof_contradiction` |")),
+        ("stage table: inventory and activation_posture swapped", text_mutant(
+            "| 12 | `inventory` | `unknown_hardware`, `unbound_actuator` |\n| 13 | `activation_posture` | `undemonstrated_binding` |",
+            "| 12 | `activation_posture` | `undemonstrated_binding` |\n| 13 | `inventory` | `unknown_hardware`, `unbound_actuator` |")),
+        ("stage table: a stage after authority renamed", text_mutant("| 10 | `bounds` |", "| 10 | `limits` |")),
+    ]
+    survived = 0
+    for label, mutant in cases:
+        try:
+            mutant()
+        except (Failure, KeyError, StopIteration, ValueError, IndexError, TypeError) as refused:
+            print(f"refused  {label}: {type(refused).__name__}: {refused}")
+        else:
+            print(f"SURVIVED {label}")
+            survived += 1
+    print(f"{len(cases)} mutants")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    for path in (V3, CORPUS, V2_CORPUS):
+        if not path.exists():
+            print(
+                f"commissioned-safety-binding/v3 added-zone corpus: {path.relative_to(ROOT)} does not exist"
+            )
+            return 1
+    text = V3.read_text()
+    raw = CORPUS.read_bytes()
+    corpus = json.loads(raw)
+    v2 = json.loads(V2_CORPUS.read_text())
+    try:
+        summary = run(corpus, v2, text, raw)
+    except Failure as failure:
+        print(f"commissioned-safety-binding/v3 added-zone corpus: {failure}")
+        return 1
+    print(
+        f"commissioned-safety-binding/v3 added-zone corpus: its SHA-256 is v3.md's; "
+        f"{summary['in_force']} cases in force, "
+        f"{summary['provisional']} provisional and {summary['refused']} refusals, each recomputed "
+        f"through the {summary['stages']} stages after authority and held to v2's {SOURCE}; "
+        "each refusal has one defect, and the retained-proof misreading refuses "
+        "added_zone_legs_dated_before_the_retained_proof_accepted"
+    )
+    if argv == ["--mutations"]:
+        survived = mutations(corpus, v2, text, raw)
+        if survived:
+            print(f"{survived} mutant(s) survived")
+            return 1
+        print("every mutant refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
