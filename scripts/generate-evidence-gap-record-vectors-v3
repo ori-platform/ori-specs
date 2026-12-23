@@ -1,0 +1,562 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Regenerate `evidence/vectors/gap-record-v3.json` from the published seeds.
+
+The corpus carries signed chain rows, which cannot be hand-authored, so this
+computes them. It is deliberately *not* the thing that validates them:
+`check-evidence-gap-record-vectors-v3` decides every case afresh from the
+contract and shares no code with this file, so a defect here is caught there
+rather than certified.
+
+Run from the repository root, then run the checker:
+
+    python3 scripts/generate-evidence-gap-record-vectors-v3
+    python3 scripts/check-evidence-gap-record-vectors-v3
+
+`--check` regenerates in memory and fails if the file on disk differs.
+
+The signing material, the row builders and the payloads of the ordinary rows
+are `generate-evidence-vectors`'s, so this corpus signs under the same
+published seed as chain-row-v3.json. Each rejection case carries exactly one
+defect, and every row it holds is re-signed, so it passes rules 1 to 37 and
+reaches the gap-record rule it names.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import pathlib
+import sys
+import uuid
+from typing import Any, Callable
+
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+SOURCE = ROOT / "evidence" / "vectors" / "chain-row-v3.json"
+TARGET = ROOT / "evidence" / "vectors" / "gap-record-v3.json"
+
+
+def _chain_row_generator() -> Any:
+    path = pathlib.Path(__file__).resolve().parent / "generate-evidence-vectors"
+    loader = importlib.machinery.SourceFileLoader("generate_evidence_vectors", str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+G = _chain_row_generator()
+
+T0 = 1751512600000
+STEP = 100_000
+
+# The device chain, seq 1 to 13. Rows 1 to 4 are compacted by the gap record at
+# seq 7; rows 5 to 8, the first gap record among them, by the gap record at
+# seq 10; rows 9 to 12, the second among them, by the gap record at seq 13,
+# which is itself the row at its to_seq + 1. Each gap record is appended at the
+# chain head, so it follows the rows from its to_seq + 1 onward.
+ORDINARY: dict[int, dict[str, Any]] = {
+    1: G.A_NOTICE,
+    2: G.C_APPROVED,
+    3: G.act("B", "set_inverter_mode", "reported_not_performed", authority="tier_b_skill"),
+    4: G.DECLINED[0],
+    5: G.D_PROFILE,
+    6: G.act("A", "log_to_dashboard", "reported_performed"),
+    8: G.act("unknown", "trip_relay", "refused", reason="unknown_tier"),
+    9: G.COUNTED_A,
+    11: G.A_NOTICE,
+    12: G.B_DECLINED,
+}
+TIERS = ("A", "B", "C", "D", "unknown", "other")
+GAPS: dict[int, tuple[int, int]] = {7: (1, 4), 10: (5, 8), 13: (9, 12)}
+HEAD = 13
+
+
+def canonical_text(obj: Any) -> str:
+    return G.canonical(obj).decode("utf-8")
+
+
+def tier_of(payload: Any) -> str:
+    if isinstance(payload, dict) and payload.get("kind") == "runtime_action":
+        return payload["tier"]
+    return "other"
+
+
+class Chain:
+    """Builds the device chain and re-signs replacement rows against it."""
+
+    def __init__(self, document: dict) -> None:
+        self.key = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(document["device_seed_hex"]))
+        self.genesis = document["genesis_prev_event_hash"]
+        self.device = document["rows"][0]["envelope"]["device_id"]
+        self.rows: dict[int, dict] = {}
+        self.payloads: dict[int, Any] = {}
+        previous = self.genesis
+        for seq in range(1, HEAD + 1):
+            if seq in GAPS:
+                payload = self.gap_payload(*GAPS[seq])
+            else:
+                payload = ORDINARY[seq]
+                if tier_of(payload) != "other":
+                    payload = {**payload, "action_log_id": seq}
+            self.payloads[seq] = payload
+            row = self.row(seq, previous, payload)
+            self.rows[seq] = row
+            previous = row["event_hash"]
+
+    def gap_payload(self, from_seq: int, to_seq: int) -> dict[str, Any]:
+        counts = dict.fromkeys(TIERS, 0)
+        for seq in range(from_seq, to_seq + 1):
+            counts[tier_of(self.payloads[seq])] += 1
+        return {
+            "kind": "evidence_compacted",
+            "from_seq": from_seq,
+            "to_seq": to_seq,
+            "cut_event_hash": self.rows[to_seq]["event_hash"],
+            "rows_by_tier": counts,
+        }
+
+    def event_type(self, payload: Any) -> str:
+        if not isinstance(payload, dict):
+            return "EVIDENCE_COMPACTED"
+        kind = payload.get("kind")
+        if kind == "runtime_action":
+            return G.action_type(payload)
+        if kind == "tier_c_declined":
+            return "TIER_C_DECLINED"
+        if kind == "refusals_counted":
+            return "REFUSALS_COUNTED"
+        return "EVIDENCE_COMPACTED"
+
+    def event_id(self, seq: int, payload: Any, event_type: str) -> str:
+        kind = payload.get("kind") if isinstance(payload, dict) else None
+        if kind == "runtime_action":
+            name = f"{self.device}:action_log:{payload['action_log_id']}"
+        elif kind == "tier_c_declined":
+            name = f"{self.device}:tier_c_declined:{payload['proposal_id']}"
+        elif kind == "refusals_counted":
+            name = f"{self.device}:refusals_counted:{payload['interval_start_ms']}"
+        else:
+            # A gap record, or a defective one: the compacted name of the first
+            # sequence it names where that is a sequence, its chain row's
+            # otherwise. The identity is not one of rules 38 to 42.
+            from_seq = payload.get("from_seq") if isinstance(payload, dict) else None
+            if not (type(from_seq) is int and from_seq >= 0):
+                from_seq = GAPS.get(seq, (1, 0))[0]
+            name = f"{self.device}:evidence_compacted:{from_seq}"
+        return str(uuid.uuid5(G.EVENT_ID_NAMESPACE, name))
+
+    def row(self, seq: int, prev: str, payload: Any, *, event_type: str | None = None,
+            emitted_at_ms: int | None = None) -> dict:
+        if event_type is None:
+            event_type = self.event_type(payload)
+        if emitted_at_ms is None:
+            emitted_at_ms = (payload["interval_end_ms"]
+                             if isinstance(payload, dict) and payload.get("kind") == "refusals_counted"
+                             else T0 + seq * STEP)
+        envelope = {
+            "device_id": self.device,
+            "emitted_at_ms": emitted_at_ms,
+            "event_id": self.event_id(seq, payload, event_type),
+            "event_type": event_type,
+            "payload": payload,
+            "prev_event_hash": prev,
+            "schema_version": "ori.evidence.v2",
+            "sequence_num": seq,
+        }
+        sealed = G.seal(envelope, self.key)
+        return {
+            "envelope": envelope,
+            "canonical_json": sealed["canonical_json"],
+            "canonical_hex": sealed["canonical_hex"],
+            "event_hash": sealed["event_hash"],
+            "signature": sealed["signature"],
+            "row_columns": {
+                "seq": seq,
+                "event_id": envelope["event_id"],
+                "event_type": event_type,
+                "device_id": self.device,
+                "emitted_at_ms": emitted_at_ms,
+                "payload_json": canonical_text(payload),
+                "prev_event_hash": prev,
+            },
+        }
+
+    def gap_variant(self, seq: int, payload: Any, **kw: Any) -> dict:
+        """The gap record at *seq* with *payload*, re-signed onto the chain's row before it."""
+        return self.row(seq, self.rows[seq - 1]["event_hash"], payload, **kw)
+
+
+def mutate(base: dict, change: Callable[[dict], None]) -> dict:
+    payload = json.loads(json.dumps(base))
+    change(payload)
+    return payload
+
+
+def build(document: dict) -> dict:
+    chain = Chain(document)
+    g1 = chain.payloads[7]
+    g2 = chain.payloads[10]
+    cut1 = g1["cut_event_hash"]
+    cases: list[dict] = []
+
+    def held_ref(*seqs: int) -> list[dict]:
+        return [{"seq": s} for s in seqs]
+
+    # ── rules 38 to 41: the gap record at seq 7, defective, at the device store ──
+    # The store holds rows 5 and 6 and the defective record. Row 5 is the oldest
+    # held, so rules 1 and 2 are not evaluated on it; row 6 and the record chain
+    # onto the row before them. No newer row is held, because the defective
+    # record's event_hash is not the one row 8 names.
+    def payload_case(rule: int, name: str, note: str, payload: Any, **kw: Any) -> None:
+        cases.append({
+            "name": name,
+            "rule": rule,
+            "expected": "reject",
+            "verifier": "device_store",
+            "held": [*held_ref(5, 6), chain.gap_variant(7, payload, **kw)],
+            "subject_seq": 7,
+            "note": note,
+        })
+
+    def set_(path: tuple[str, ...], value: Any) -> Callable[[dict], None]:
+        def change(p: dict) -> None:
+            target = p
+            for part in path[:-1]:
+                target = target[part]
+            target[path[-1]] = value
+        return change
+
+    def drop(path: tuple[str, ...]) -> Callable[[dict], None]:
+        def change(p: dict) -> None:
+            target = p
+            for part in path[:-1]:
+                target = target[part]
+            del target[path[-1]]
+        return change
+
+    def both(*changes: Callable[[dict], None]) -> Callable[[dict], None]:
+        def change(p: dict) -> None:
+            for c in changes:
+                c(p)
+        return change
+
+    payload_case(
+        38, "an EVIDENCE_COMPACTED row whose payload kind is not evidence_compacted",
+        "event_type is EVIDENCE_COMPACTED and the payload's kind is evidence_compaction; "
+        "every other field is the valid record's.",
+        mutate(g1, set_(("kind",), "evidence_compaction")))
+    payload_case(
+        38, "an evidence_compacted payload under MAINTENANCE_PERFORMED",
+        "The payload is the valid gap record's, unchanged; event_type is MAINTENANCE_PERFORMED.",
+        g1, event_type="MAINTENANCE_PERFORMED")
+    payload_case(
+        38, "an EVIDENCE_COMPACTED row whose payload has no kind",
+        "event_type is EVIDENCE_COMPACTED and the payload is the valid gap record's without "
+        "kind; it is judged by rule 38 only, not by rules 39 or 40.",
+        mutate(g1, drop(("kind",))))
+    payload_case(
+        38, "an EVIDENCE_COMPACTED row whose payload is not an object",
+        "event_type is EVIDENCE_COMPACTED and the payload is an array holding the valid gap "
+        "record; it is judged by rule 38 only, not by rules 39 or 40.",
+        [json.loads(json.dumps(g1))], event_type="EVIDENCE_COMPACTED")
+
+    for field in ("from_seq", "to_seq", "cut_event_hash", "rows_by_tier"):
+        payload_case(
+            39, f"the payload without {field}",
+            f"{field} is absent; every other field is present, typed, in range and permitted.",
+            mutate(g1, drop((field,))))
+    for tier in TIERS:
+        # The absent member's count moves to another member, so the sum still holds.
+        other = "other" if tier != "other" else "A"
+        payload_case(
+            39, f"rows_by_tier without {tier}",
+            f"rows_by_tier is an object without {tier}; its count is carried under {other}, "
+            "so the members present still sum to to_seq - from_seq + 1.",
+            mutate(g1, both(
+                set_(("rows_by_tier", other), g1["rows_by_tier"][other] + g1["rows_by_tier"][tier]),
+                drop(("rows_by_tier", tier)))))
+
+    payload_case(
+        40, "from_seq is 0",
+        "from_seq is 0, below its range of 1 through 2^53-1; other is raised by one so the "
+        "sum is to_seq - from_seq + 1.",
+        mutate(g1, both(set_(("from_seq",), 0),
+                        set_(("rows_by_tier", "other"), g1["rows_by_tier"]["other"] + 1))))
+    payload_case(
+        40, "to_seq below from_seq",
+        "from_seq is 3 and to_seq 2; every count is 0, so the sum is to_seq - from_seq + 1, "
+        "and cut_event_hash is the event_hash of the row at seq 2.",
+        mutate(g1, both(set_(("from_seq",), 3), set_(("to_seq",), 2),
+                        set_(("cut_event_hash",), chain.rows[2]["event_hash"]),
+                        set_(("rows_by_tier",), dict.fromkeys(TIERS, 0)))))
+    payload_case(
+        40, "to_seq equal to the row's own sequence_num",
+        "to_seq is 7, the record's own sequence_num, above its range of from_seq through "
+        "sequence_num minus one; other is raised by three so the sum is to_seq - from_seq + 1.",
+        mutate(g1, both(set_(("to_seq",), 7),
+                        set_(("rows_by_tier", "other"), g1["rows_by_tier"]["other"] + 3))))
+    payload_case(
+        40, "cut_event_hash in uppercase",
+        "cut_event_hash is the event_hash of the row at to_seq, in uppercase hex.",
+        mutate(g1, set_(("cut_event_hash",), cut1.upper())))
+    payload_case(
+        40, "cut_event_hash with a prefix",
+        "cut_event_hash is the event_hash of the row at to_seq, prefixed sha256:.",
+        mutate(g1, set_(("cut_event_hash",), "sha256:" + cut1)))
+    payload_case(
+        40, "cut_event_hash of 63 characters",
+        "cut_event_hash is the event_hash of the row at to_seq without its last character.",
+        mutate(g1, set_(("cut_event_hash",), cut1[:-1])))
+    payload_case(
+        40, "cut_event_hash of 65 characters",
+        "cut_event_hash is the event_hash of the row at to_seq with a further 0.",
+        mutate(g1, set_(("cut_event_hash",), cut1 + "0")))
+    for field, value, kind in (
+        ("from_seq", 1.0, "a float"), ("from_seq", True, "a boolean"), ("from_seq", "1", "a string"),
+        ("to_seq", 4.0, "a float"), ("to_seq", "4", "a string"),
+    ):
+        payload_case(
+            40, f"{field} is {kind}",
+            f"{field} is {json.dumps(value)}, {kind} of the valid value; every other field is "
+            "the valid record's.",
+            mutate(g1, set_((field,), value)))
+    payload_case(
+        40, "to_seq is a boolean",
+        "from_seq is 1 and to_seq is true, so a reader that takes true for 1 sees a range "
+        "of one row; rows_by_tier counts that one row under A.",
+        mutate(g1, both(set_(("to_seq",), True),
+                        set_(("rows_by_tier",), {**dict.fromkeys(TIERS, 0), "A": 1}))))
+    for value, kind in ((1.0, "a float"), (True, "a boolean"), ("1", "a string")):
+        payload_case(
+            40, f"a rows_by_tier count is {kind}",
+            f"rows_by_tier.A is {json.dumps(value)}, {kind} of the valid count.",
+            mutate(g1, set_(("rows_by_tier", "A"), value)))
+    payload_case(
+        40, "a rows_by_tier count is negative",
+        "rows_by_tier.A is -1, below its range of 0 through 2^53-1; other is raised by two so "
+        "the sum is to_seq - from_seq + 1.",
+        mutate(g1, both(set_(("rows_by_tier", "A"), -1),
+                        set_(("rows_by_tier", "other"), g1["rows_by_tier"]["other"] + 2))))
+    payload_case(
+        40, "rows_by_tier is not an object",
+        "rows_by_tier is an array of the six valid counts, so its members cannot be read.",
+        mutate(g1, set_(("rows_by_tier",), [g1["rows_by_tier"][t] for t in TIERS])))
+    payload_case(
+        40, "rows_by_tier sums to one above the range",
+        "Every count is an integer in range; A is raised by one, so the sum is "
+        "to_seq - from_seq + 2.",
+        mutate(g1, set_(("rows_by_tier", "A"), g1["rows_by_tier"]["A"] + 1)))
+    payload_case(
+        40, "rows_by_tier sums to one below the range",
+        "Every count is an integer in range; A is lowered by one, so the sum is "
+        "to_seq - from_seq.",
+        mutate(g1, set_(("rows_by_tier", "A"), g1["rows_by_tier"]["A"] - 1)))
+
+    payload_case(
+        41, "the payload carrying a field it does not permit",
+        "Every required field is present and valid; reason is not permitted.",
+        mutate(g1, set_(("reason",), "hard_bound")))
+    payload_case(
+        41, "rows_by_tier carrying a member it does not permit",
+        "Every member is present and valid, and the sum holds; E is not one of the six.",
+        mutate(g1, set_(("rows_by_tier", "E"), 0)))
+
+    # ── rule 42 ───────────────────────────────────────────────────────────────
+    # Clause 2: the row at to_seq + 1 names another prev_event_hash. Rows 5 to 7
+    # are re-signed from it onward, so each chains onto the one before; the gap
+    # record keeps the valid payload, whose cut_event_hash is row 4's.
+    r5 = chain.row(5, chain.rows[3]["event_hash"], chain.payloads[5])
+    r6 = chain.row(6, r5["event_hash"], chain.payloads[6])
+    r7 = chain.row(7, r6["event_hash"], g1)
+    prev_note = ("The row at seq 5, to_seq + 1, is signed consistently with prev_event_hash the "
+                 "event_hash of the row at seq 3, not cut_event_hash; it is the oldest held row, "
+                 "so rules 1 and 2 are not evaluated on it. Rows 6 and 7 are re-signed onto it.")
+    for verifier, label, held, order in (
+        ("device_store", "device store", [r5, r6, r7], "the rows the store holds"),
+        ("delivered", "delivered, rows first", [r5, r6, r7],
+         "the rows from to_seq + 1 arrive before the gap record"),
+        ("delivered", "delivered, gap record first", [r7, r5, r6],
+         "the gap record arrives before the row at to_seq + 1"),
+    ):
+        cases.append({
+            "name": f"the row at to_seq + 1 does not chain onto cut_event_hash ({label})",
+            "rule": 42, "expected": "reject", "verifier": verifier, "held": held,
+            "subject_seq": 7, "note": f"{prev_note} Order: {order}.",
+        })
+    # Clause 1: the row at to_seq has another event_hash. The delivered verifier
+    # holds it and the gap record, not the row at to_seq + 1.
+    r4 = chain.row(4, chain.rows[3]["envelope"]["prev_event_hash"], chain.payloads[4],
+                   emitted_at_ms=T0 + 4 * STEP + 1)
+    at_note = ("The row at seq 4, to_seq, is signed consistently but its emitted_at_ms is one "
+               "later than the chain's row, so its event_hash is not cut_event_hash. The row at "
+               "to_seq + 1 is not held, and neither is the row before each held row.")
+    for label, held, order in (
+        ("row first", [r4, {"seq": 7}], "the row at to_seq arrives before the gap record"),
+        ("gap record first", [{"seq": 7}, r4], "the gap record arrives before the row at to_seq"),
+    ):
+        cases.append({
+            "name": f"the row at to_seq is not the cut ({label})",
+            "rule": 42, "expected": "reject", "verifier": "delivered", "held": held,
+            "subject_seq": 7, "note": f"{at_note} Order: {order}.",
+        })
+    # Clause 3: a device store holding the gap record and a row of its range.
+    cases.append({
+        "name": "a device store holding the gap record and the row at to_seq",
+        "rule": 42, "expected": "reject", "verifier": "device_store",
+        "held": held_ref(4, 5, 6, 7), "subject_seq": 7,
+        "note": "The store holds rows 4 to 7, every one the chain's. Row 4 is in the range 1 to 4 "
+                "and is the oldest held, so rules 1 and 2 are not evaluated on it; its event_hash "
+                "is cut_event_hash and row 5 chains onto it.",
+    })
+
+    # ── accepted cases ────────────────────────────────────────────────────────
+    def counts(seq: int) -> dict[str, int]:
+        return dict(chain.payloads[seq]["rows_by_tier"])
+
+    def accept(name: str, verifier: str, held: list[dict], subject: int, prefix: int | None,
+               ranges: list[tuple[int, int]], rule_42: str, note: str) -> None:
+        cases.append({
+            "name": name, "rule": None, "expected": "accept", "verifier": verifier,
+            "held": held, "subject_seq": subject,
+            "conclusion": {
+                "prefix_not_held_below": prefix,
+                "incomplete_ranges": [{"from_seq": f, "to_seq": t, "rows_by_tier": counts(subject)}
+                                      for f, t in ranges],
+                "rule_42": rule_42,
+            },
+            "note": note,
+        })
+
+    nothing = ("No row of the range is verified, receipted, tampering or truncation, and the "
+               "verifier does not conclude what the rows held or that they were removed as the "
+               "contract permits.")
+    accept("a device store holding to_seq + 1 through the gap record", "device_store",
+           held_ref(5, 6, 7), 7, 5, [(1, 4)], "held",
+           "The rows below 5 are not held. The row at to_seq + 1 chains onto cut_event_hash, so "
+           "the chain continues past the cut; evidence is incomplete over 1 to 4, with the "
+           f"counts. {nothing}")
+    accept("a device store whose oldest held row is above to_seq + 1", "device_store",
+           held_ref(6, 7), 7, 6, [(1, 4)], "not_evaluated",
+           "The rows below 6 are not held: row 5, between the range and the oldest held row, is "
+           "a prefix not held, and neither row rule 42 compares is held. Evidence is incomplete "
+           f"over 1 to 4, with the counts. {nothing}")
+    accept("a delivered verifier holding every row", "delivered",
+           held_ref(*range(1, HEAD + 1)), 7, None, [], "held",
+           "Every row of the range is held and is verified as any held row is; the row at to_seq "
+           "is the cut and the row at to_seq + 1 chains onto it. Holding the gap record with rows "
+           "of its range breaks no rule at a delivered verifier.")
+    accept("a delivered verifier holding the gap record before to_seq + 1 arrives", "delivered",
+           held_ref(7), 7, 7, [(1, 4)], "not_evaluated",
+           "Only the gap record is held. Its previous row is missing, not a rule 1 or rule 2 "
+           "failure, and rule 42 waits until the row it compares is held. Evidence is incomplete "
+           f"over 1 to 4, with the counts. {nothing}")
+    accept("a delivered verifier holding the gap record, then to_seq + 1", "delivered",
+           held_ref(7, 5, 6), 7, 5, [(1, 4)], "held",
+           "The gap record arrives first and the rows from to_seq + 1 after it; once both are held "
+           "the row at to_seq + 1 chains onto cut_event_hash. Evidence is incomplete over 1 to 4, "
+           f"with the counts. {nothing}")
+    accept("a delivered verifier holding to_seq + 1, then the gap record", "delivered",
+           held_ref(5, 6, 7), 7, 5, [(1, 4)], "held",
+           "The rows from to_seq + 1 arrive first, as a gap record appended at the head implies; "
+           "the row at to_seq + 1 is not refused for lack of its previous row or of the gap "
+           "record, and once the gap record arrives it chains onto cut_event_hash. Evidence is "
+           f"incomplete over 1 to 4, with the counts. {nothing}")
+    for held, order in ((held_ref(4, 5, 6, 7), "rows first"), (held_ref(7, 4, 5, 6), "gap record first")):
+        accept(f"a delivered verifier holding the gap record and the row at to_seq ({order})",
+               "delivered", held, 7, 4, [(1, 3)], "held",
+               "The same holding a device store is refused for under rule 42 is valid at a "
+               "delivered verifier. The row at to_seq is the cut and the row at to_seq + 1 chains "
+               "onto it; the row at seq 4 is verified as any held row is, and evidence is "
+               f"incomplete over 1 to 3, with the gap record's counts for 1 to 4. {nothing}")
+    accept("a second gap record whose range includes the first", "device_store",
+           held_ref(9, 10, 11, 12), 10, 9, [(5, 8)], "held",
+           "The gap record at seq 10 names 5 to 8, which includes the gap record at seq 7, "
+           f"counted under other: {json.dumps(g2['rows_by_tier'], sort_keys=True)}. The rows "
+           "below 9 are not held, and the row at to_seq + 1 chains onto cut_event_hash. "
+           f"Evidence is incomplete over 5 to 8, with the counts. {nothing}")
+    accept("a delivered verifier holding every row, under the second gap record", "delivered",
+           held_ref(*range(1, HEAD + 1)), 10, None, [], "held",
+           "Every row of 5 to 8, the gap record at seq 7 among them, is held and verified as any "
+           "held row is; the row at to_seq is the cut and the row at to_seq + 1 chains onto it.")
+
+    for verifier in ("device_store", "delivered"):
+        accept(f"a gap record that is itself the row at to_seq + 1 ({verifier.replace('_', ' ')})",
+               verifier, held_ref(13), 13, 13, [(9, 12)], "held",
+               "The gap record at seq 13 names 9 to 12, so its to_seq is its own sequence_num "
+               "minus one and it is itself the row at to_seq + 1: its own prev_event_hash is "
+               "cut_event_hash, and the chain continues past the cut. The rows below 13 are not "
+               f"held; evidence is incomplete over 9 to 12, with the counts. {nothing}")
+
+    # ── rule 1 at a device store: a held row other than the oldest without its previous row ──
+    cases.append({
+        "name": "a device store holding a row whose previous row it does not hold",
+        "rule": 1, "expected": "reject", "verifier": "device_store",
+        "held": held_ref(5, 6, 7, 9), "subject_seq": 7,
+        "note": "The store holds rows 5, 6, 7 and 9, every one the chain's. Row 5 is the oldest "
+                "held, so rules 1 and 2 are not evaluated on it; row 9 is not the oldest and its "
+                "previous row, 8, is not held, which breaks rule 1, because no removal the "
+                "contract permits leaves one. The gap record at seq 7 breaks none of rules 38 "
+                "to 42: row 5 chains onto cut_event_hash.",
+    })
+
+    return {
+        "artifact": "gap_record",
+        "schema_version": document["schema_version"],
+        "warning": document["warning"],
+        "signing": document["signing"],
+        "device_seed_hex": document["device_seed_hex"],
+        "device_public_key_hex": document["device_public_key_hex"],
+        "other_seed_hex": document["other_seed_hex"],
+        "genesis_prev_event_hash": document["genesis_prev_event_hash"],
+        "conformance_note": (
+            "chain is one device chain, seq 1 to 13, every row valid; the rows at seq 7, 10 and"
+            " 13 are gap records. Each case is presented to one verifier, device_store or "
+            "delivered, holding the rows of held in arrival order: {\"seq\": k} is chain's row k,"
+            " and a full row replaces it. A rejection case must be refused for the rule it "
+            "names and no other. rule is one of 38 to 42 where every held row passes rules 1 to"
+            " 37 and the gap record at subject_seq breaks exactly that rule; rule is 1 for the "
+            "one held-chain case, a device store holding a row other than its oldest whose "
+            "previous row it does not hold, where the gap record at subject_seq breaks none of "
+            "38 to 42. An accepted case breaks none of rules 1 to 42, and a verifier must reach"
+            " its conclusion: prefix_not_held_below is the oldest held seq when rows below it "
+            "are not held, else null; incomplete_ranges lists the runs of the gap record's "
+            "range the verifier does not hold, with the counts the record gives for its whole "
+            "range; rule_42 is held where the verifier holds the gap record and a row rule 42 "
+            "compares, and not_evaluated where it holds neither compared row."),
+        "chain": [chain.rows[seq] for seq in range(1, HEAD + 1)],
+        "cases": cases,
+    }
+
+
+def main() -> int:
+    document = json.loads(SOURCE.read_text(encoding="utf-8"))
+    corpus = build(document)
+    assert all(row["event_hash"] == hashlib.sha256(row["canonical_json"].encode()).hexdigest()
+               for row in corpus["chain"])
+    text = json.dumps(corpus, indent=2, ensure_ascii=False) + "\n"
+    if sys.argv[1:] == ["--check"]:
+        if not TARGET.exists() or TARGET.read_text(encoding="utf-8") != text:
+            print("generate-evidence-gap-record-vectors-v3: gap-record-v3.json does not reproduce",
+                  file=sys.stderr)
+            return 1
+        print("generate-evidence-gap-record-vectors-v3: gap-record-v3.json reproduces")
+        return 0
+    if sys.argv[1:]:
+        print("usage: generate-evidence-gap-record-vectors-v3 [--check]", file=sys.stderr)
+        return 2
+    TARGET.write_text(text, encoding="utf-8")
+    rejects = sum(c["expected"] == "reject" for c in corpus["cases"])
+    print(f"generate-evidence-gap-record-vectors-v3: wrote {len(corpus['chain'])} chain rows, "
+          f"{rejects} rejection cases and {len(corpus['cases']) - rejects} accepted cases")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
