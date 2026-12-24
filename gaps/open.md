@@ -47,8 +47,7 @@ New implementation gaps should be added here, naming the owning repository.
   ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): `ori-runtime` `v2.5.2`
   holds the registry, takes recovery, local seed, enrolment and revocation
   through [operator-socket/v3](../operator-socket/v3.md), and checks an
-  approver's reply against it at Tier C admission. Its phone sender
-  normalization is more permissive than this draft. `ori-gateway` performs the
+  approver's reply against it at Tier C admission. `ori-gateway` performs the
   per-request runtime disclosure query on main, in no release. The signed-reply
   path for local-console use is not implemented.
 - **No transfer operation for a changed identity**
@@ -321,10 +320,10 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   in-force safety zone until one does. No firmware-backed actuator is wired to a
   zone today.
 - **Tier C safe-default classification guard** (`ori-runtime`): `ori-runtime`
-  `v2.5.2` pins a physicality table apart from its action registry, refuses a
-  Tier C safe default that either does not admit, an unregistered action
-  included, and tests that every registry entry is classified and agrees with
-  the table. Whether this meets every condition
+  `v2.5.2` pins a physicality table apart from its action registry, refuses, as
+  the safe default of a physical Tier C proposal, an action that either does not
+  admit, an unregistered action included, and tests that every registry entry is
+  classified and agrees with the table. Whether this meets every condition
   [tier-c-approval/v1.md](../tier-c-approval/v1.md#safe-defaults) sets for the
   guard has not been assessed.
 - **Tier C decision export** ([gateway-api/v1.md](../gateway-api/v1.md)): the
@@ -491,6 +490,12 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   `runtime_unavailable`; a request naming `operation` twice is refused
   `invalid_arguments`. The runtime's bridge and socket implement both from
   `v2.5.0`; `ori-cli` implements neither.
+- **events/v1 `approved` semantics** (`ori-runtime`;
+  [events/v1.md](../events/v1.md)): `approved=true` means the operator supplied
+  an affirmative token; it does not mean admitted or dispatched. From `v2.5.0`
+  the runtime records it for an admitted approval that did not dispatch. It
+  still records `approved=false` for an affirmative reply refused at admission.
+  No erratum redefines the frozen field.
 - **Local operator socket** (`ori-runtime`, `ori-cli`;
   [cli-commands/v1.md](../cli-commands/v1.md)): `evidence commission` and
   `evidence reconcile-tier-c` are submitted to the running runtime over its
@@ -558,11 +563,11 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   and its command corpus and both liveness corpora refuse each cross-purpose
   signature. Both implementations enforce it on their main branches: the
   runtime signs in the domains only for a declaring device, from `v2.5.2`
-  among its releases, and the edge firmware verifies only in them and declares
-  them in every manifest. Declaring the domains also declares that the device
-  accepts runtime liveness at `v` `2`, and an edge firmware host test ties the
-  declaration to that acceptance. Tracked in `ori-runtime` and
-  the device firmware.
+  among its releases, and the edge firmware, which has no release, verifies only
+  in them and declares them in every manifest. Declaring the domains also
+  declares that the device accepts runtime liveness at `v` `2`, and an edge
+  firmware host test ties the declaration to that acceptance. Tracked in
+  `ori-runtime` and the device firmware.
 
 ## local-interlock/v1 implementation targets
 
@@ -634,8 +639,10 @@ detached metadata, and the signed digest read. No consumer implements it yet.
 - **The configuration set is held on main only**
   ([runtime-config-orchestration/v1.md](../runtime-config-orchestration/v1.md)):
   `ori-runtime` main keeps an accepted configuration set record with its latch
-  and inventory generation (`ori/config_set/`); no release does, and no status
-  record lists an adoption.
+  and inventory generation (`ori/config_set/`); no release does. Main does
+  not yet verify commercial and entitlement documents separately
+  ([ori-runtime#332](https://github.com/ori-platform/ori-runtime/issues/332)).
+  No status record lists an adoption.
 
 - **`tier-c-approval/v1` reads its lifetime through a setting v2 no longer has**
   ([tier-c-approval/v1.md](../tier-c-approval/v1.md)): the frozen text gives
