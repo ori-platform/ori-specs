@@ -264,8 +264,8 @@ refusing every fixture, which is the correct state rather than a stalled one.
 
 - **Nothing about the platform's failure modes.** Process loss, kernel failure
   and controller reset are properties of the actuator platform, established
-  once per platform under a contract that does not yet exist
-  ([ori-specs#158](https://github.com/ori-platform/ori-specs/issues/158)). A
+  once per platform under
+  [actuator-platform-qualification/v1](../actuator-platform-qualification/v1.md). A
   session that ran cleanly says nothing about what the output does when the
   runtime dies mid-window, and the fixture contract's interrupted-session rules
   exist precisely because it does not know.
