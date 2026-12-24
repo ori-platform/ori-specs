@@ -635,6 +635,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-telemetry | v4 | `draft` | `amendable` | — |
 | safety-profile | v1 | `draft` | `frozen` | shipment, runtime `5d14895`, 2026-09-07; audit complete |
 | safety-profile | v2 | `draft` | `amendable` | — |
+| safety-profile-hil | v1 | `draft` | `amendable` | — |
 | safety-qualification-fixture | v1 | `draft` | `amendable` | — |
 | schema-descriptor | v1 | `draft` | `frozen` | shipment, runtime `c90f94d`, 2026-08-29; audit complete |
 | schema-descriptor | v2 | `draft` | `amendable` | — |

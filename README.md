@@ -110,6 +110,7 @@ whole contract.
 | Runtime telemetry HTTP export (next) | [runtime-telemetry/v4.md](runtime-telemetry/v4.md) | `draft` | none recorded | `amendable` |
 | Safety profile | [safety-profile/v1.md](safety-profile/v1.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.8, `unassessed` | `frozen` (2026-09-07), audit `complete` |
 | Safety profile (next) | [safety-profile/v2.md](safety-profile/v2.md) | `draft` | none recorded | `amendable` |
+| Safety profile HIL procedure | [safety-profile-hil/v1.md](safety-profile-hil/v1.md) | `draft` | none recorded | `amendable` |
 | Safety qualification fixture | [safety-qualification-fixture/v1.md](safety-qualification-fixture/v1.md) | `draft` | none recorded | `amendable` |
 | Schema descriptor core | [schema-descriptor/v1.md](schema-descriptor/v1.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.6, `unassessed` | `frozen` (2026-08-29), audit `complete` |
 | Schema descriptor core (next) | [schema-descriptor/v2.md](schema-descriptor/v2.md) | `draft` | none recorded | `amendable` |

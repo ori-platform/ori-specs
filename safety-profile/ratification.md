@@ -317,6 +317,7 @@ preserves the observation and the alert. It does not need arguments 1 through
 | [safety-profile/v2.md](v2.md) | What a profile is, its evaluation, activation, and trip state |
 | [safety-qualification-fixture/v1.md](../safety-qualification-fixture/v1.md) | How a candidate is exercised on hardware before ratification |
 | [safety-qualification-fixture/procedure.md](../safety-qualification-fixture/procedure.md) | How a session is run safely, and what it records |
+| [safety-profile-hil/v1](../safety-profile-hil/v1.md) | The case matrix and the independently observed result of each case, in qualification and after ratification |
 | [commissioned-safety-binding/v1.md](../commissioned-safety-binding/v1.md) | The zone, its capacity, its mapping, and their proof |
 
 ## Open Questions
