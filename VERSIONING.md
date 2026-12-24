@@ -647,7 +647,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | schema-descriptor | v1 | `draft` | `frozen` | shipment, runtime `c90f94d`, 2026-08-29; audit complete |
 | schema-descriptor | v2 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit complete |
 | sensor-configuration | v1 | `draft` | `frozen` | shipment, runtime `c90f94d`, 2026-08-29; audit complete |
-| sensor-configuration | v2 | `draft` | `frozen` | shipment, runtime `adb550e`, 2026-12-07; audit complete |
+| sensor-configuration | v2 | `draft` | `frozen` | claiming-merge, runtime `b927b53`, 2026-11-30; audit pending |
 | signature-suite | v1 | `draft` | `amendable` | — |
 | signing | v1 | `draft` | `frozen` | shipment, runtime `1411814`, 2026-06-12; audit complete |
 | signing | v2 | `draft` | `amendable` | — |
