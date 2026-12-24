@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Write safety-profile/vectors/trip-latch-v2.json from safety-profile/v2 *Trip State*.
+
+    python3 scripts/generate-safety-profile-trip-latch-vectors-v2          # write the corpus
+    python3 scripts/generate-safety-profile-trip-latch-vectors-v2 --check  # prove it reproduces
+
+Each case states its inputs and its events; the model below computes every expectation, and none is typed by hand.
+scripts/check-safety-profile-trip-latch-vectors-v2 holds the corpus to the contract text with its own model and
+shares no code with this file.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+OUT = ROOT / "safety-profile" / "vectors" / "trip-latch-v2.json"
+
+V1, V2 = "fixture.overcurrent.v1", "fixture.overcurrent.v2"
+DEVICE = "ori-site-01"
+
+# The two consistent mappings: opening de-energises, so losing the coil opens; and the reverse.
+OPENS_AT_REST = {"open_protected_circuit": "de_energised", "close_protected_circuit": "energised",
+                 "de_energised_terminal_state": "open"}
+CLOSES_AT_REST = {"open_protected_circuit": "energised", "close_protected_circuit": "de_energised",
+                  "de_energised_terminal_state": "closed"}
+
+
+def zone(pin: int, sensor: str = "clamp-a", active_high: bool = False, mapping: dict = OPENS_AT_REST) -> dict:
+    return {"actuator": {"kind": "local_gpio", "identity": {"gpio_pin": pin, "active_high": active_high},
+                         "commissioned_mapping": dict(mapping)},
+            "sensor_id": sensor}
+
+
+def binding(seq: int, zones: dict, readable: bool = True, device_id: str = DEVICE) -> dict:
+    return {"binding_seq": seq, "device_id": device_id, "readable": readable, "zones": zones}
+
+
+def pair(zone_id: str, seq: int | None, profile: str = V1, status: str = "command_issued",
+         qualification: bool = False, trip: dict | None = None, adoption: dict | None = None) -> dict:
+    """`seq` is a well-formed trip record's; `trip` gives the record itself, and `adoption` the last adoption's."""
+    return {"zone_id": zone_id, "profile_id": profile, "trip_record": {"binding_seq": seq} if trip is None else trip,
+            "adoption_record": adoption, "command_status": status, "under_qualification": qualification}
+
+
+def named(p: dict) -> int | None:
+    """The binding the pair's record names, or None. An adoption record alone decides once there is one."""
+    record = p["trip_record"] if p["adoption_record"] is None else p["adoption_record"]
+    seq = record.get("binding_seq")
+    return seq if type(seq) is int and 1 <= seq < 2 ** 53 else None
+
+
+class Site:
+    """The reference model: one device's tripped pairs across its starts."""
+
+    def __init__(self, bindings: list[dict], pairs: list[dict]) -> None:
+        self.bindings = bindings
+        self.tripped = [dict(copy.deepcopy(p), retired=False, reading=None) for p in pairs]
+        self.start: dict = {}
+        self.seen: set[str] = set()  # zones with a credible reading since the last start
+
+    # What is retained at this start: every binding up to the one in force.
+    def retained(self) -> list[dict]:
+        return [b for b in self.bindings if b["binding_seq"] <= self.start["in_force"]]
+
+    def zones(self) -> dict:
+        return next(b for b in self.bindings if b["binding_seq"] == self.start["in_force"])["zones"]
+
+    def active(self, p: dict) -> bool:
+        return not self.start["withheld"] and [p["zone_id"], p["profile_id"]] in self.start["active"]
+
+    def held_record(self, p: dict) -> dict | None:
+        """The zone as the binding the pair's record names records it, or None where the record does not show it."""
+        for b in self.retained():
+            if b["binding_seq"] == named(p) and b["readable"]:
+                return b["zones"].get(p["zone_id"])
+        return None
+
+    def grounds(self, p: dict) -> set[str]:
+        out = set()
+        if self.start["withheld"]:
+            out.add("withheld")
+        if self.held_record(p) is None:
+            out.add("not_shown")
+        if named(p) != self.start["in_force"]:
+            out.add("other_binding")
+        if not p["under_qualification"] and not self.active(p):
+            out.add("inactive")
+        if p["retired"]:
+            out.add("retired")
+        return out
+
+    def held_on(self, actuator: dict, but_not: str) -> bool:
+        """A tripped pair of another zone is held on this actuator."""
+        for p in self.tripped:
+            if p["zone_id"] == but_not:
+                continue
+            record = self.held_record(p)
+            if record is None or line(record["actuator"]) == line(actuator):
+                return True
+        return False
+
+    def on(self, zone_id: str) -> list[dict]:
+        return [p for p in self.tripped if p["zone_id"] == zone_id]
+
+    def apply(self, e: dict) -> dict:
+        out = getattr(self, "do_" + e["event"])(e)
+        out["expect_tripped"] = sorted([p["zone_id"], p["profile_id"]] for p in self.tripped)
+        out["expect_orphans"] = sorted(
+            ({"zone_id": p["zone_id"], "profile_id": p["profile_id"], "held_binding_seq": named(p)}
+             for p in self.tripped if self.grounds(p)), key=lambda o: (o["zone_id"], o["profile_id"]))
+        return out
+
+    def do_start(self, e: dict) -> dict:
+        self.start, self.seen = e, set()
+        commands = {}
+        for p in self.tripped:
+            p["reading"] = None
+        for zone_id, z in self.zones().items():
+            closes = z["actuator"]["commissioned_mapping"]["de_energised_terminal_state"] == "closed"
+            commands[zone_id] = "none" if closes or e["withheld"] or self.on(zone_id) else "de_energised"
+        return {"expect_startup": commands}
+
+    def do_reading(self, e: dict) -> dict:
+        zone_id = e["zone_id"]
+        command = None
+        self.seen.add(zone_id)
+        for profile, verdict in e["verdicts"].items():
+            held = next((p for p in self.on(zone_id) if p["profile_id"] == profile), None)
+            if held is not None:
+                if not self.grounds(held):
+                    held["reading"] = verdict
+            elif verdict == "trip":
+                self.tripped.append(dict(pair(zone_id, self.start["in_force"], profile), retired=False,
+                                         reading="trip"))
+                command = "open_protected_circuit"
+        return {"expect_command": command}
+
+    def do_retry_tick(self, e: dict) -> dict:
+        attempts = []
+        for p in self.tripped:
+            if p["command_status"] == "command_issued" or not self.grounds(p) <= {"inactive"}:
+                continue
+            p["command_status"] = "command_issued" if e["driver_result"] == "accepted" else "driver_refused"
+            attempts.append({"zone_id": p["zone_id"], "profile_id": p["profile_id"],
+                             "binding_seq": named(p), "outcome": "open_protected_circuit"})
+        return {"expect_attempts": sorted(attempts, key=lambda a: (a["zone_id"], a["profile_id"]))}
+
+    def do_arm_attempt(self, e: dict) -> dict:
+        zone_id = e["zone_id"]
+        if self.on(zone_id) or self.held_on(self.zones()[zone_id]["actuator"], zone_id):
+            return {"expect_refusal": "tripped"}
+        if zone_id not in self.seen:
+            return {"expect_refusal": "no_credible_reading"}
+        return {"expect_command": "close_protected_circuit"}
+
+    def do_reset_attempt(self, e: dict) -> dict:
+        zone_id = e["zone_id"]
+        pairs = self.on(zone_id)
+        refusal = None
+        if any(p["under_qualification"] and not self.active(p) for p in pairs):
+            refusal = "no_evaluation_authority"
+        elif not pairs:
+            refusal = "not_tripped"
+        elif any(self.grounds(p) for p in pairs) or self.held_on(self.zones()[zone_id]["actuator"], zone_id):
+            refusal = "orphaned"
+        elif any(p["reading"] is None for p in pairs):
+            refusal = "no_credible_reading"
+        elif any(p["reading"] == "trip" for p in pairs):
+            refusal = "condition_active"
+        if refusal:
+            return {"expect_refusal": refusal}
+        self.tripped = [p for p in self.tripped if p["zone_id"] != zone_id]
+        return {"expect_command": "close_protected_circuit"}
+
+    def do_orphan_retirement(self, e: dict) -> dict:
+        p = next(p for p in self.on(e["zone_id"]) if p["profile_id"] == e["profile_id"])
+        if not self.grounds(p):
+            return {"expect_refusal": "not_orphaned"}
+        p["retired"] = True
+        return {"expect_retired": True}
+
+    def do_adoption_attempt(self, e: dict) -> dict:
+        p = next(p for p in self.on(e["zone_id"]) if p["profile_id"] == e["profile_id"])
+        record = self.held_record(p)
+        here = self.zones().get(p["zone_id"])
+        adopted = (bool(self.grounds(p)) and not p["retired"] and record is not None and here is not None
+                   and self.active(p) and record["actuator"] == here["actuator"])
+        if adopted:
+            p["adoption_record"], p["reading"] = {"binding_seq": self.start["in_force"]}, None
+        return {"expect_adopted": adopted}
+
+    def do_proof_operation(self, e: dict) -> dict:
+        for p in self.tripped:
+            record = self.held_record(p)
+            if (record is None or p["zone_id"] == e["zone_id"] or record["sensor_id"] == e["zone"]["sensor_id"]
+                    or line(record["actuator"]) == line(e["zone"]["actuator"])):
+                return {"expect_refusal": "tripped"}
+        return {"expect_refusal": None}
+
+
+def line(actuator: dict) -> tuple:
+    ident = actuator["identity"]
+    return (actuator["kind"], ident["gpio_pin"])
+
+
+CASES: list[dict] = []
+
+
+def case(name: str, note: str, bindings: list[dict], pairs: list[dict], events: list[dict]) -> None:
+    site = Site(bindings, pairs)
+    CASES.append({"name": name, "note": note, "bindings": bindings, "pairs": pairs,
+                  "events": [dict(e, **site.apply(copy.deepcopy(e))) for e in events]})
+
+
+def start(in_force: int, *active: tuple[str, str], withheld: bool = False) -> dict:
+    return {"event": "start", "in_force": in_force, "withheld": withheld, "active": [list(a) for a in active]}
+
+
+def reading(zone_id: str, **verdicts: str) -> dict:
+    return {"event": "reading", "zone_id": zone_id,
+            "verdicts": {{"v1": V1, "v2": V2}[k]: v for k, v in verdicts.items()}}
+
+
+def at(kind: str, zone_id: str) -> dict:
+    return {"event": kind, "zone_id": zone_id}
+
+
+def on_pair(kind: str, zone_id: str, profile: str = V1) -> dict:
+    return {"event": kind, "zone_id": zone_id, "profile_id": profile}
+
+
+def retry(result: str = "accepted") -> dict:
+    return {"event": "retry_tick", "driver_result": result}
+
+
+def prove(zone_id: str, z: dict) -> dict:
+    return {"event": "proof_operation", "zone_id": zone_id, "zone": z}
+
+
+A, B = "main-distribution", "renamed"
+AP, BP = (A, V1), (B, V1)
+
+for suffix, new, what in (
+        ("same_actuator", zone(26), "changes nothing else"),
+        ("polarity_changed", zone(26, active_high=True), "inverts active_high on the same pin"),
+        ("sensor_changed", zone(26, sensor="clamp-b"), "names another sensor on the same pin")):
+    case(f"renamed_zone_{suffix}", f"Zone A tripped under binding 3. Binding 5 renames it and {what}. The pair is held "
+         "on the pin, so nothing closes the renamed zone's circuit: not a clear reading, not arming, not a reset. The "
+         "startup command opens it, so it is given.",
+         [binding(3, {A: zone(26)}), binding(5, {B: new})], [pair(A, 3)],
+         [start(5, BP), reading(B, v1="no_trip"), at("arm_attempt", B), at("reset_attempt", B), start(5, BP),
+          reading(B, v1="no_trip")])
+case("renamed_zone_mapping_changed_from_open", "Zone A opened at rest when it tripped. Binding 5 renames it with the "
+     "other mapping, so de_energised now closes the circuit. No profile activates there, and the pin is the same, so "
+     "no startup command is given, not after a reading either, and arming is refused.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(26, mapping=CLOSES_AT_REST)})], [pair(A, 3)],
+     [start(5), reading(B), at("arm_attempt", B), at("reset_attempt", B), start(5)])
+case("renamed_zone_mapping_changed_from_closed", "Zone A was closed at rest when an earlier release tripped it. Binding "
+     "5 renames it with the mapping that opens at rest, so a profile activates. The pin is the same: the startup "
+     "command opens the circuit and is given, and arming is refused.",
+     [binding(3, {A: zone(26, mapping=CLOSES_AT_REST)}), binding(5, {B: zone(26)})], [pair(A, 3)],
+     [start(5, BP), reading(B, v1="no_trip"), at("arm_attempt", B)])
+case("renamed_zone_no_active_profile", "The renamed zone has no active profile, so no pair of it can be tripped. It is "
+     "still not armed.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(26)})], [pair(A, 3)], [start(5), at("arm_attempt", B)])
+case("closed_at_rest_no_startup_command", "The circuit is closed while the coil is de-energised, so no profile "
+     "activates on the zone. Nothing is tripped, and its coil is still commanded neither at a start nor after a "
+     "reading.",
+     [binding(3, {A: zone(26, mapping=CLOSES_AT_REST), "pump": zone(27, sensor="clamp-b")})], [],
+     [start(3, ("pump", V1)), reading(A), start(3, ("pump", V1))])
+case("closed_at_rest_trip_keeps_its_open_retry", "An earlier release tripped a pair on a zone whose circuit is closed at "
+     "rest, and the driver refused the open. The profile no longer activates there. The pair stays tripped, its open is "
+     "retried until the driver accepts, and its reset is refused with orphaned.",
+     [binding(3, {A: zone(26, mapping=CLOSES_AT_REST)})], [pair(A, 3, status="driver_refused")],
+     [start(3), retry("refused"), reading(A), at("reset_attempt", A), start(3), retry(), retry(),
+      at("arm_attempt", A)])
+case("other_pin_not_held", "Binding 5 drops zone A and binds another pin. Zone A's trip is held on pin 26 alone, so the "
+     "other zone closes as usual.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(27, sensor="clamp-b")})], [pair(A, 3)],
+     [start(5, BP), at("arm_attempt", B), reading(B, v1="no_trip"), at("arm_attempt", B)])
+case("pin_reused_by_another_zone", "Zone A tripped on pin 26. Binding 5 moves zone A to pin 27 and gives pin 26 to "
+     "another zone, which is held; so is zone A, by its own tripped pair.",
+     [binding(3, {A: zone(26)}), binding(5, {A: zone(27), B: zone(26, sensor="clamp-b")})], [pair(A, 3)],
+     [start(5, AP, BP), reading(B, v1="no_trip"), at("arm_attempt", B), at("arm_attempt", A)])
+case("renamed_zone_trips_and_cannot_reset", "The renamed zone's own pair trips and opens. Its reset would close the "
+     "circuit the first pair holds, so it is refused with orphaned, whatever the reading.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(26)})], [pair(A, 3)],
+     [start(5, BP), reading(B, v1="trip"), reading(B, v1="no_trip"), at("reset_attempt", B)])
+case("retired_orphan_still_holds_its_actuator", "The first pair is retired. It stays tripped, so the renamed zone is "
+     "still not closed.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(26)})], [pair(A, 3)],
+     [start(5, BP), on_pair("orphan_retirement", A), reading(B, v1="no_trip"), at("arm_attempt", B), start(5, BP)])
+case("name_restored_adopted_and_reset", "Binding 6 gives the zone back its name with the path unchanged. The pair is "
+     "adopted, and an ordinary reset closes the circuit once a clear reading follows the adoption.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(26)}), binding(6, {A: zone(26)})], [pair(A, 3)],
+     [start(5, BP), on_pair("adoption_attempt", A), start(6, AP), reading(A, v1="no_trip"),
+      at("reset_attempt", A),
+      on_pair("adoption_attempt", A), at("reset_attempt", A), reading(A, v1="no_trip"), at("reset_attempt", A),
+      start(6, AP)])
+case("held_binding_not_retained_holds_every_actuator", "The trip names binding 2, which is not retained. Nothing shows "
+     "its pin, so no zone of the device is closed.",
+     [binding(3, {A: zone(26)}), binding(5, {A: zone(26), B: zone(27, sensor="clamp-b")})], [pair(A, 2)],
+     [start(5, AP, BP), reading(B, v1="no_trip"), at("arm_attempt", B), on_pair("adoption_attempt", A),
+      prove("new-zone", zone(17, sensor="clamp-c"))])
+case("held_binding_unreadable_holds_every_actuator", "The trip names binding 3, whose retained record cannot be read. "
+     "Another binding records the zone, but it is not the one the trip names.",
+     [binding(3, {A: zone(26)}, readable=False), binding(5, {A: zone(27), B: zone(26, sensor="clamp-b")})],
+     [pair(A, 3)], [start(5, AP, BP), reading(B, v1="no_trip"), at("arm_attempt", B),
+                    prove("new-zone", zone(17, sensor="clamp-c"))])
+
+case("held_binding_without_the_zone_holds_every_actuator", "The trip names the binding in force, which does not record "
+     "its zone. There is no actuator to open, and none is shown to be free of the trip.",
+     [binding(3, {B: zone(26)})], [pair(A, 3, status="command_pending")],
+     [start(3, BP), retry(), reading(B, v1="no_trip"), at("arm_attempt", B)])
+
+PUMP = ("pump", V1)
+pump = zone(27, sensor="clamp-b")
+fresh = zone(17, sensor="clamp-c")
+
+# Every way a record can fail to give a number, and the binding in force a loose reading of it would name.
+NAMELESS = (("absent", {}, 3), ("null", {"binding_seq": None}, 3), ("string", {"binding_seq": "3"}, 3),
+            ("boolean", {"binding_seq": True}, 1), ("array", {"binding_seq": [3]}, 3),
+            ("zero", {"binding_seq": 0}, 3), ("negative", {"binding_seq": -3}, 3),
+            ("above_the_range", {"binding_seq": 2 ** 53}, 3),
+            ("fraction", {"binding_seq": 3.5}, 3), ("whole_number_with_a_fraction_part", {"binding_seq": 3.0}, 3))
+
+
+def unproved(seq: int) -> list[dict]:
+    """Every operation that could move a pair, or close a circuit, while its record shows no binding."""
+    return [start(seq, AP, PUMP), retry(), reading(A, v1="no_trip"), at("reset_attempt", A),
+            on_pair("adoption_attempt", A), reading("pump", v1="no_trip"), at("arm_attempt", "pump"),
+            prove("new-zone", fresh), start(seq, PUMP), retry(), at("reset_attempt", A),
+            on_pair("orphan_retirement", A), start(seq, AP, PUMP), retry(), on_pair("adoption_attempt", A),
+            reading("pump", v1="no_trip"), at("arm_attempt", "pump"), prove("new-zone", fresh)]
+
+
+for kind, record, in_force in NAMELESS:
+    case(f"trip_binding_seq_{kind}", f"The trip record's binding_seq is {kind.replace('_', ' ')}, so it names no "
+         f"binding. Binding {in_force} is the only one retained and records the zone, and does not stand in for it: "
+         "the pair is orphaned, is never retried, reset or adopted, and holds every actuator of the device.",
+         [binding(in_force, {A: zone(26), "pump": pump})],
+         [pair(A, None, status="driver_refused", trip=record)], unproved(in_force))
+for kind, record, _ in NAMELESS:
+    if type(record.get("binding_seq")) in (str, float, list):
+        record = json.loads(json.dumps(record).replace("3", "5"))
+    case(f"adoption_binding_seq_{kind}", "The trip record names binding 3, which is retained and records the zone. The "
+         f"later adoption record's binding_seq is {kind.replace('_', ' ')}. The pair does not fall back to binding 3: "
+         "it names no binding, and is held as if it had none.",
+         [binding(3, {A: zone(26), "pump": pump}), binding(5, {A: zone(26), "pump": pump})],
+         [pair(A, 3, status="driver_refused", adoption=record)], unproved(5))
+for suffix, middle, what in (
+        ("not_retained", [], "is not retained"),
+        ("unreadable", [binding(5, {A: zone(26), "pump": pump}, readable=False)], "cannot be read"),
+        ("without_the_zone", [binding(5, {"pump": pump})], "does not record the zone")):
+    case(f"adopted_binding_{suffix}", f"The adoption record names binding 5, which {what}. The trip record names "
+         "binding 3, which shows the zone, and the pair does not fall back to it.",
+         [binding(3, {A: zone(26), "pump": pump}), *middle, binding(6, {A: zone(26), "pump": pump})],
+         [pair(A, 3, status="driver_refused", adoption={"binding_seq": 5})], unproved(6))
+case("adopted_binding_governs", "The adoption record names the binding in force, so the pair is held under it and not "
+     "under the trip's. Its open is retried and it is reset as usual.",
+     [binding(3, {A: zone(26)}), binding(5, {A: zone(26), "pump": pump})],
+     [pair(A, 3, status="driver_refused", adoption={"binding_seq": 5})],
+     [start(5, AP, PUMP), retry(), reading("pump", v1="no_trip"), on_pair("orphan_retirement", A),
+      reading(A, v1="no_trip"), at("reset_attempt", A)])
+for suffix, record in (("absent", {}), ("malformed", {"binding_seq": "3"}), ("not_retained", {"binding_seq": 3})):
+    for where, reused in (("another_relay", zone(22)), ("the_same_relay", zone(26))):
+        case(f"later_zone_reuses_the_name_on_{where}_{suffix}", "At the first start no retained binding records the "
+             "tripped pair's zone, and its record does not show its binding. Binding 6 then gives a new zone the same "
+             "zone_id. The records now agree, and that shows nothing of the relay the trip opened: the pair still "
+             "holds every actuator.",
+             [binding(5, {"pump": pump}), binding(6, {A: reused, "pump": pump})],
+             [pair(A, None, status="driver_refused", trip=record)],
+             [start(5, PUMP), retry(), reading("pump", v1="no_trip"), at("arm_attempt", "pump"), *unproved(6)])
+case("nameless_trip_many_bindings_agree", "The trip record names no binding. Three retained bindings record the zone "
+     "alike, and their agreement does not stand in for it.",
+     [binding(s, {A: zone(26), "pump": pump}) for s in (3, 5, 6)],
+     [pair(A, None, status="driver_refused", trip={})], unproved(6))
+case("nameless_trip_renamed_zone", "The trip record names no binding, and binding 5 renames the zone. Binding 3 puts "
+     "it on pin 26, and the pair holds the other pin all the same.",
+     [binding(3, {A: zone(26)}), binding(5, {B: zone(26), "pump": pump})], [pair(A, None, trip={})],
+     [start(5, BP, PUMP), reading(B, v1="no_trip"), reading("pump", v1="no_trip"), at("arm_attempt", B),
+      at("arm_attempt", "pump")])
+case("nameless_trip_withheld_binding", "The trip record names no binding, and the only retained binding is withheld as "
+     "behind the inventory, then no longer. Nothing is attempted at either start.",
+     [binding(3, {A: zone(26)})], [pair(A, None, status="driver_refused", trip={})],
+     [start(3, withheld=True), retry(), start(3), retry()])
+case("nameless_trip_stops_the_reset_of_another_zone", "Another zone trips and opens while the pair holds every "
+     "actuator. Its reset would close a circuit the pair may hold, so it is refused with orphaned.",
+     [binding(3, {A: zone(26), "pump": pump})], [pair(A, None, trip={})],
+     [start(3, AP, PUMP), reading("pump", v1="trip"), reading("pump", v1="no_trip"), at("reset_attempt", "pump")])
+case("named_binding_other_device_id", "The trip names binding 3, which names an earlier device_id. It is read all the "
+     "same: the renamed zone on its pin is held, and the other pin is not.",
+     [binding(3, {A: zone(26)}, device_id="raspberrypi"), binding(5, {B: zone(26), "pump": pump})], [pair(A, 3)],
+     [start(5, BP, PUMP), reading(B, v1="no_trip"), at("arm_attempt", B), reading("pump", v1="no_trip"),
+      at("arm_attempt", "pump")])
+
+case("inactive_profile_keeps_its_open_retry", "The release no longer activates the pair's profile; the binding has not "
+     "changed. The pair is orphaned, and its open is retried until the driver accepts. Its reset is refused with "
+     "orphaned.",
+     [binding(3, {A: zone(26)})], [pair(A, 3, status="driver_refused")],
+     [start(3), retry("refused"), at("reset_attempt", A), on_pair("adoption_attempt", A), retry(), retry()])
+case("inactive_profile_retired_is_not_retried", "The same pair is retired before the driver accepts. Nothing is "
+     "attempted after it, and it stays orphaned when a later release activates the profile again.",
+     [binding(3, {A: zone(26)})], [pair(A, 3, status="driver_refused")],
+     [start(3), on_pair("orphan_retirement", A), retry(), start(3, AP), retry(), reading(A, v1="no_trip"),
+      at("reset_attempt", A)])
+case("inactive_profile_activates_again", "A later release activates the profile again under the same binding. The pair "
+     "is no longer orphaned, without an adoption, and an ordinary reset needs a reading taken after that.",
+     [binding(3, {A: zone(26)})], [pair(A, 3)],
+     [start(3), start(3, AP), on_pair("orphan_retirement", A), at("reset_attempt", A), reading(A, v1="no_trip"),
+      at("reset_attempt", A)])
+case("inactive_profile_beside_an_active_one", "The release replaces the profile with another on the same zone. The new "
+     "pair trips; the zone's reset is refused while the first is orphaned.",
+     [binding(3, {A: zone(26)})], [pair(A, 3)],
+     [start(3, (A, V2)), reading(A, v2="trip"), reading(A, v2="no_trip"), at("reset_attempt", A)])
+case("inactive_profile_binding_replaced", "The profile is not active and the binding in force is another one. The second "
+     "ground stops the retry.",
+     [binding(3, {A: zone(26)}), binding(5, {A: zone(26)})], [pair(A, 3, status="driver_refused")],
+     [start(5), retry(), on_pair("adoption_attempt", A)])
+case("withheld_binding_stops_every_retry", "The binding in force is withheld as behind the inventory, so nothing is "
+     "active and nothing is attempted through it.",
+     [binding(3, {A: zone(26)})], [pair(A, 3, status="driver_refused")],
+     [start(3, withheld=True), retry(), at("reset_attempt", A)])
+for suffix, history, what in (
+        ("not_retained", [], "is not retained"),
+        ("without_the_zone", [binding(3, {"pump": pump})], "does not record the zone")):
+    case(f"named_binding_{suffix}_others_agree", f"The trip names binding 3, which {what}. Bindings 5 and 6 agree on "
+         "the zone's actuator, and their agreement does not stand in for binding 3: the pair is orphaned, nothing is "
+         "attempted, and no zone of the device is closed.",
+         [*history, binding(5, {A: zone(26), "pump": pump}), binding(6, {A: zone(26), "pump": pump})],
+         [pair(A, 3, status="driver_refused")], unproved(6))
+case("named_binding_unreadable_others_agree", "The trip names binding 3, which cannot be read. Bindings 5 and 6 agree, "
+     "and the pair is orphaned and holds every actuator all the same.",
+     [binding(3, {A: zone(26)}, readable=False), binding(5, {A: zone(26), "pump": pump}),
+      binding(6, {A: zone(26), "pump": pump})], [pair(A, 3, status="driver_refused")],
+     unproved(6))
+case("named_binding_holds_its_own_pin_alone", "The trip names binding 3, which records the zone on pin 26. Binding 5 "
+     "records it on pin 27, which binding 6 gives to another zone. The record names its binding, so pin 27 is not "
+     "held.",
+     [binding(3, {A: zone(26)}), binding(5, {A: zone(27)}), binding(6, {"pump": pump})], [pair(A, 3)],
+     [start(6, PUMP), reading("pump", v1="no_trip"), at("arm_attempt", "pump")])
+case("closed_qualification_window_is_not_an_orphan", "The pair tripped under a qualification authority whose window has "
+     "closed. It is not orphaned: its open is retried and its reset is refused with no_evaluation_authority.",
+     [binding(3, {A: zone(26)})], [pair(A, 3, status="driver_refused", qualification=True)],
+     [start(3), on_pair("orphan_retirement", A), at("reset_attempt", A), retry()])
+case("closed_qualification_window_nameless_trip", "The pair tripped under a qualification authority whose window has "
+     "closed, and its trip record names no binding. It is orphaned because the record does not show its binding, so "
+     "nothing is attempted and it can be retired.",
+     [binding(3, {A: zone(26)})], [pair(A, None, status="driver_refused", qualification=True, trip={})],
+     [start(3), retry(), at("reset_attempt", A), on_pair("orphan_retirement", A)])
+case("closed_qualification_window_binding_without_the_zone", "The pair tripped under a qualification authority, and its "
+     "trip names the binding in force, which does not record its zone. It is orphaned because its binding cannot be "
+     "shown, so nothing is attempted and it can be retired.",
+     [binding(3, {"pump": pump})], [pair(A, 3, status="driver_refused", qualification=True)],
+     [start(3, PUMP), retry(), at("reset_attempt", A), reading("pump", v1="no_trip"), at("arm_attempt", "pump"),
+      on_pair("orphan_retirement", A)])
+case("one_reset_clears_both_pairs", "Two pairs on one zone are tripped. The reset waits for both to be clear, closes "
+     "once, and clears both: the next start finds neither tripped.",
+     [binding(3, {A: zone(26)})], [pair(A, 3), pair(A, 3, V2)],
+     [start(3, AP, (A, V2)), reading(A, v1="no_trip", v2="trip"), at("reset_attempt", A),
+      reading(A, v1="no_trip", v2="no_trip"), at("reset_attempt", A), start(3, AP, (A, V2))])
+
+case("proof_operation_known_binding", "In the commissioning window a pair tripped under binding 3 is latched. The proof "
+     "operation refuses a revision's zone that shares its zone_id, its pin under either polarity, or its sensor, and "
+     "is not refused on this rule for a zone that shares none.",
+     [binding(3, {A: zone(26)})], [pair(A, 3)],
+     [start(3, withheld=True), prove(A, fresh), prove(B, zone(26, sensor="clamp-c")),
+      prove(B, zone(26, sensor="clamp-c", active_high=True)), prove(B, zone(17)), prove(B, fresh)])
+case("proof_operation_retired_orphan", "Retirement does not let the hardware be proved.",
+     [binding(3, {A: zone(26)})], [pair(A, 3)],
+     [start(3, withheld=True), on_pair("orphan_retirement", A), prove(B, zone(26, sensor="clamp-c"))])
+case("proof_operation_other_device_id", "The trip names binding 2, which names an earlier device_id. The revision's "
+     "zone is compared with the zone as binding 2 records it, and not as binding 3 does.",
+     [binding(2, {A: zone(27, sensor="clamp-b")}, device_id="raspberrypi"), binding(3, {A: zone(26)})], [pair(A, 2)],
+     [start(3, withheld=True), prove("pump", zone(27, sensor="clamp-c")), prove("pump", zone(17, sensor="clamp-b")),
+      prove("pump", zone(26, sensor="clamp-a"))])
+case("proof_operation_named_binding_missing_others_agree", "The trip names binding 3, which is not retained. Bindings 5 "
+     "and 6 agree, and every zone is refused all the same.",
+     [binding(5, {A: zone(26)}), binding(6, {A: zone(26)})], [pair(A, 3)],
+     [start(6, withheld=True), prove("pump", fresh)])
+case("proof_operation_nameless_trip", "The trip record names no binding. The retained binding records the zone, and "
+     "every zone is refused all the same, one that shares nothing with it included.",
+     [binding(3, {A: zone(26)})], [pair(A, None, trip={})], [start(3, withheld=True), prove("pump", fresh)])
+
+
+def corpus() -> dict:
+    return {
+        "contract": "safety-profile/v2",
+        "section": "Trip State",
+        "comment": (
+            "Each case is one device. `bindings` are the bindings it has accepted; at a start, those up to and "
+            "including `in_force` are retained. `readable` is false where a retained record cannot be read. `pairs` "
+            "are the pairs whose trip is already durable. `trip_record` is what the trip record gives for `binding_seq`, "
+            "and `adoption_record` what the last adoption record gives, or null where the pair has adopted no binding; "
+            "in either, an absent member is absent from the record and any other value is as the record has it, so "
+            "a reader keeps `3.0` apart from `3`. `under_qualification` marks a trip under a "
+            "qualification authority. A `start` puts `in_force` in force, withheld as behind the inventory where "
+            "`withheld` is true; `active` lists the zone and profile pairs that activate, and is an input. "
+            "`expect_startup` gives each zone's startup command: `de_energised`, or `none`. No profile "
+            "activates on a zone whose `de_energised_terminal_state` is `closed`, so none is listed there. A `reading` gives the verdict of each active pair on "
+            "the zone; a trip's open is accepted by the driver. The safety path is confirmed in every case, so an "
+            "arming refusal is `tripped` or `no_credible_reading`. `proof_operation` presents a provisional "
+            "revision's zone and judges only the refusal of a latched zone, where null means that rule does not "
+            "refuse. `expect_orphans` is what runtime-health/v5 `safety_orphans` holds after the event."),
+        "cases": CASES,
+    }
+
+
+def render() -> str:
+    return json.dumps(corpus(), indent=2, ensure_ascii=False) + "\n"
+
+
+def main(argv: list[str]) -> int:
+    text = render()
+    if argv[1:] == ["--check"]:
+        if not OUT.exists() or OUT.read_text(encoding="utf-8") != text:
+            print(f"{OUT.relative_to(ROOT)} does not reproduce from its generator", file=sys.stderr)
+            return 1
+        print(f"{OUT.relative_to(ROOT)} reproduces ({len(CASES)} cases)")
+        return 0
+    if argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+    OUT.write_text(text, encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)} ({len(CASES)} cases)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

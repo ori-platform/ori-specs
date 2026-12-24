@@ -1,0 +1,631 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Hold safety-profile/vectors/trip-latch-v2.json to safety-profile/v2 *Trip State*.
+
+    python3 scripts/check-safety-profile-trip-latch-vectors-v2              # check the corpus
+    python3 scripts/check-safety-profile-trip-latch-vectors-v2 --mutations  # and prove it refuses each mutant
+
+The corpus carries the latch on an actuator, the two further orphan grounds and the commissioning proof operation's
+refusal of a latched zone. This checker recomputes every expectation with its own model, which shares no code with
+scripts/generate-safety-profile-trip-latch-vectors-v2. The reset refusal order is read from the contract text and
+drives the model. The sentences that make the rest of the model binding are pinned in safety-profile/v2.md and
+commissioned-safety-binding/v3.md. Each pin guards only its own sentence.
+
+`--mutations` applies broken models, broken corpora and broken contract texts in memory, and fails if one is
+accepted. The corpus does not show that a crash during a reset clears all of its pairs or none, that no path outside
+the registry closes a circuit, how a `firmware_channel` actuator is compared, or a `not_clear` refusal. This checker
+and the generator are both Python: their agreement is not a verifier in another language, and ratifies nothing.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PROFILE_TEXT = ROOT / "safety-profile" / "v2.md"
+BINDING_TEXT = ROOT / "commissioned-safety-binding" / "v3.md"
+CORPUS = ROOT / "safety-profile" / "vectors" / "trip-latch-v2.json"
+
+PROFILE_PINS = (
+    ("While a tripped pair is held on an actuator, nothing closes the circuit that actuator switches except a reset "
+     "that moves that pair."),
+    ("That covers a startup command, acquiring the line, arming, a reset of another zone, an approved action and "
+     "every other path."),
+    "A retired orphan is still `tripped`, so it still holds its actuator.",
+    ("if the zone's `de_energised_terminal_state` is `closed`, its line is left unacquired and no startup command is "
+     "given, as for every such zone."),
+    ("| 11 | `zone.actuator.commissioned_mapping.de_energised_terminal_state == open` | `circuit_closed_at_rest` |"),
+    "so no profile activates on that zone, for a `local_gpio` and a `firmware_channel` actuator alike.",
+    ("It never cancels a trip already latched. A pair tripped on such a zone stays `tripped`, and is a pair whose "
+     "profile no longer activates: under *Orphans and adoption* it keeps its open retry where that is its only "
+     "ground."),
+    ("A zone whose `de_energised_terminal_state` is `closed` MUST NOT have its coil commanded at startup:"),
+    "none licenses a startup command: its line is left unacquired.",
+    ("consumer that implements this removes it only once it refuses such a zone at activation with "
+     "`circuit_closed_at_rest`, and its tests show through its startup path"),
+    "arming the zone is refused with `tripped`;",
+    ("a reset of the zone is refused with `not_tripped` where no pair on the zone is tripped, and otherwise with "
+     "`orphaned`,"),
+    ("a command that opens the circuit is given as usual: the startup command of a zone whose "
+     "`de_energised_terminal_state` is `open`, and a trip."),
+    ("**The actuator a pair is held on** is the one the binding it is held under (*Orphans and adoption* below) "
+     "records for its zone. It is compared by identity alone,"),
+    ("`active_high` and the commissioned mapping are never compared here, so a changed polarity on the same line "
+     "still matches."),
+    ("The retained bindings are every binding that has been in force on the device, the one in force included, read "
+     "whatever `device_id` each names; a provisional binding is not one of them."),
+    ("**The binding a pair is held under is the one its record names**, by the `binding_seq` of its last adoption "
+     "record or, where it has adopted none, of its trip record or the intent it loads from."),
+    "Only an integer from `1` to 2^53 − 1 names a binding.",
+    ("A `binding_seq` that is absent, or is malformed, names none: `null`, a boolean or any other type, a "
+     "number outside that range, or one written with a fraction or an exponent."),
+    ("An adoption record that names none, or names a binding that the rule below does not find, never falls back to an "
+     "earlier adoption or to the trip."),
+    ("A damaged record that does not identify its pair is not read as any pair's: the durable state cannot be read, "
+     "and the startup refusal below applies."),
+    ("**A pair whose record does not show its binding is orphaned, and is held on every actuator of the device.** A "
+     "record shows its binding only where it names one that is retained, can be read and records the pair's zone."),
+    ("A record that names none, and one that names a binding that is not retained, cannot be read or does not record "
+     "the zone, do not."),
+    ("Such a pair is not retried, reset or adopted, and the proof operation refuses every zone while it is `tripped`, "
+     "retired or not."),
+    ("Nothing stands in for what the record does not show: not the agreement of other retained bindings, however many; "
+     "not the binding in force; and not a later binding that gives a zone the pair's `zone_id`, on whatever actuator."),
+    "Only the provenance the record names, restored and verified, ends this,",
+    "A pair whose record shows its binding can still be orphaned on another ground below.",
+    ("An entry whose `binding_seq` names no binding, under *The binding a pair is held under* above, loads its pair "
+     "orphaned under that rule, whatever other record of the pair remains, so nothing is retried for it."),
+    "**A pair whose record does not show its binding is orphaned**, under the rule above.",
+    ("It is not adopted, because no record of the binding it is held under shows the path unchanged."),
+    ("A tripped pair is orphaned while its profile does not activate, under [Activation](#activation), on the zone as "
+     "the binding in force records it."),
+    ("where it is the pair's only ground, the retry obligation above continues, through the binding in force and with "
+     "`open_protected_circuit` only, until the driver accepts or the pair is retired. The pair's record then names the "
+     "binding in force, which records its zone and is not withheld."),
+    ("where the pair is orphaned on any other ground too, or is retired, it makes no attempt, as any other orphan;"),
+    ("this ground ends when the profile activates again. A pair it alone orphaned is then no longer orphaned: no "
+     "adoption is needed, and ordinary reset governs, with a reading taken after that. A pair orphaned on another "
+     "ground, or retired, stays orphaned;"),
+    ("a pair that tripped under a qualification authority ([Status](#status)) is not orphaned on this ground. Where no "
+     "other ground orphans it, it keeps its retry. Its reset is refused with `no_evaluation_authority` once the window "
+     "closes, as above."),
+    ("A reset that moves several pairs clears all of them or none: after a crash at any point, a restart never finds "
+     "some of them cleared and others `tripped`. This is a property of the stored records, not of the circuit:"),
+    "is refused with `no_evaluation_authority`, before the ordinary refusals,",
+    "**A binding can conform while a profile is unavailable on it.**",
+    ("A consumer never reports a profile as active because the binding conforms, or because something outside the "
+     "runtime protects the circuit."),
+    "The pair stays latched and orphaned, so its reset is still refused with `orphaned`.",
+    "| `release_relay` | `close_protected_circuit` | **No** | Local arm and local reset only |",
+)
+BINDING_PINS = (
+    ("it refuses a revision's zone that shares a `zone_id`, an actuator identity or a `sensor_id`, compared as "
+     "[Change Lifecycle](#change-lifecycle) compares them, with the zone of a pair that is `tripped`, orphaned or "
+     "not, as the binding the pair is held under records that zone,"),
+    ("The operation refuses every zone while a `tripped` pair's record does not show its binding: it names none, "
+     "or the binding it names is not retained, cannot be read or does not record the pair's zone. No other retained binding "
+     "stands in for it."),
+    ("as the binding the pair is held under records it, and refuses every zone where the pair's record does not show "
+     "that binding."),
+    "Two zones MUST NOT name the same actuator identity.",
+)
+
+# What a record can give for `binding_seq`: the first alone names a binding.
+READINGS = ("named", "absent", "null", "boolean", "string", "other type", "zero", "negative", "above range",
+            "fraction", "integer written with a fraction")
+
+SHAPES = {
+    "start": ({"in_force", "withheld", "active"}, {"expect_startup"}),
+    "reading": ({"zone_id", "verdicts"}, {"expect_command"}),
+    "retry_tick": ({"driver_result"}, {"expect_attempts"}),
+    "arm_attempt": ({"zone_id"}, {"expect_command", "expect_refusal"}),
+    "reset_attempt": ({"zone_id"}, {"expect_command", "expect_refusal"}),
+    "orphan_retirement": ({"zone_id", "profile_id"}, {"expect_retired", "expect_refusal"}),
+    "adoption_attempt": ({"zone_id", "profile_id"}, {"expect_adopted"}),
+    "proof_operation": ({"zone_id", "zone"}, {"expect_refusal"}),
+}
+# Every situation the corpus must show, noted by the model as it meets it.
+SITUATIONS = {
+    "startup:de_energised", "startup:none", "startup:held closed line", "startup:free closed line",
+    "startup:held open line", "startup:tripped closed line", "reading of a zone closed at rest",
+    "retry:closed at rest",
+    "arm:tripped", "arm:tripped by another zone's pair", "arm:no_credible_reading", "arm:closed",
+    "reset:not_tripped", "reset:orphaned", "reset:orphaned by another zone's pair", "reset:no_credible_reading",
+    "reset:condition_active", "reset:no_evaluation_authority", "reset:closed", "reset:closed for two pairs",
+    "retire:retired", "retire:not_orphaned", "adopt:True", "adopt:False",
+    *(f"{record} record: {reading}" for record in ("trip", "adoption") for reading in READINGS),
+    "shown by the trip record", "shown by the adoption record", "not retained", "not readable", "zone not recorded",
+    "not shown while every retained record of the zone agrees", "adoption not shown while the trip's binding is",
+    "ground:withheld", "ground:not shown alone", "ground:not shown", "ground:other", "ground:inactive", "ground:retired",
+    "not shown and inactive", "not shown and retired", "not shown after a binding took the zone_id",
+    "retry:ordinary", "retry:inactive profile", "retry:stopped",
+    "proof:zone_id", "proof:actuator", "proof:sensor", "proof:every zone", "proof:not refused",
+}
+BROKEN: set[str] = set()
+
+
+class Refused(Exception):
+    pass
+
+
+def need(condition: object, message: str) -> None:
+    if not condition:
+        raise Refused(message)
+
+
+def squeeze(text: str) -> str:
+    return " ".join(text.split())
+
+
+def reading_of(record: dict) -> str:
+    """Which of READINGS a record's `binding_seq` is."""
+    if "binding_seq" not in record:
+        return "absent"
+    value = record["binding_seq"]
+    kinds = {type(None): "null", bool: "boolean", str: "string"}
+    if type(value) in kinds:
+        return kinds[type(value)]
+    if type(value) is float:
+        return "integer written with a fraction" if value.is_integer() else "fraction"
+    if type(value) is not int:
+        return "other type"
+    if value > 9007199254740991:
+        return "above range"
+    return "named" if value > 0 else "negative" if value < 0 else "zero"
+
+
+def number_in(record: dict, in_force: int) -> int | None:
+    """The binding a record names; a broken model reads a number out of a value that is not one."""
+    reading, value = reading_of(record), record.get("binding_seq")
+    if f"{reading} read as a binding" in BROKEN:
+        if reading in ("absent", "null", "zero"):
+            return in_force
+        return abs(int(value[0] if reading == "other type" else value))
+    return value if reading == "named" else None
+
+
+def reset_order(profile_text: str, binding_text: str) -> list[str]:
+    for name, text, pins in (("safety-profile/v2.md", profile_text, PROFILE_PINS),
+                             ("commissioned-safety-binding/v3.md", binding_text, BINDING_PINS)):
+        for pin in pins:
+            need(pin in text, f"{name} no longer says: {pin!r}")
+    found = re.search(r"It is refused, in this order, with (.+?)\. A reading is applicable", profile_text)
+    need(found, "safety-profile/v2.md no longer states the reset refusal order")
+    return ["no_evaluation_authority"] + re.findall(
+        r"`(not_tripped|orphaned|no_credible_reading|condition_active|not_clear)`", found.group(1))
+
+
+def same_line(a: dict, b: dict) -> bool:
+    if "polarity compared" in BROKEN and a["identity"]["active_high"] != b["identity"]["active_high"]:
+        return False
+    if "mapping compared" in BROKEN and a["commissioned_mapping"] != b["commissioned_mapping"]:
+        return False
+    return a["kind"] == b["kind"] and a["identity"]["gpio_pin"] == b["identity"]["gpio_pin"]
+
+
+def opens_at_rest(z: dict) -> bool:
+    """Activation check 11: a profile activates on no other zone."""
+    return z["actuator"]["commissioned_mapping"]["de_energised_terminal_state"] == "open"
+
+
+def well_formed(case: dict) -> None:
+    name = case["name"]
+    need(set(case) == {"name", "note", "bindings", "pairs", "events"}, f"{name}: unexpected members")
+    sequences = [b["binding_seq"] for b in case["bindings"]]
+    need(sequences == sorted(set(sequences)) and sequences[0] >= 1, f"{name}: binding_seq values do not increase")
+    for b in case["bindings"]:
+        need(set(b) == {"binding_seq", "device_id", "readable", "zones"}, f"{name}: a binding's members")
+        pins, sensors = [], []
+        for z in b["zones"].values():
+            act = z["actuator"]
+            need(set(z) == {"actuator", "sensor_id"} and act["kind"] == "local_gpio"
+                 and set(act["identity"]) == {"gpio_pin", "active_high"}, f"{name}: a zone's members")
+            m = act["commissioned_mapping"]
+            rest = [o for o in ("open", "close") if m[f"{o}_protected_circuit"] == "de_energised"]
+            need(len(rest) == 1 and {m["open_protected_circuit"], m["close_protected_circuit"]}
+                 == {"energised", "de_energised"}
+                 and m["de_energised_terminal_state"] == {"open": "open", "close": "closed"}[rest[0]],
+                 f"{name}: an inconsistent mapping")
+            pins.append(act["identity"]["gpio_pin"])
+            sensors.append(z["sensor_id"])
+        need(len(set(pins)) == len(pins) and len(set(sensors)) == len(sensors),
+             f"{name}: binding {b['binding_seq']} names one actuator or sensor twice")
+    for p in case["pairs"]:
+        need(set(p) == {"zone_id", "profile_id", "trip_record", "adoption_record", "command_status",
+                        "under_qualification"}
+             and all(isinstance(r, dict) and set(r) <= {"binding_seq"}
+                     for r in (p["trip_record"], p["adoption_record"] or {}))
+             and p["command_status"] in ("command_pending", "driver_refused", "command_issued"),
+             f"{name}: a pair's members")
+    need(case["events"] and case["events"][0]["event"] == "start", f"{name}: the first event is not a start")
+    last = 0
+    for e in case["events"]:
+        need(e["event"] in SHAPES, f"{name}: unknown event {e['event']!r}")
+        inputs, outputs = SHAPES[e["event"]]
+        need(inputs <= set(e) and set(e) <= inputs | outputs | {"event", "expect_tripped", "expect_orphans"},
+             f"{name}: a {e['event']} event's members")
+        if e["event"] == "start":
+            zones = {b["binding_seq"]: b for b in case["bindings"]}.get(e["in_force"])
+            need(zones and zones["readable"], f"{name}: the binding in force is not retained and readable")
+            need(e["in_force"] >= last, f"{name}: an earlier binding is put in force again")
+            need(all(z in zones["zones"] and opens_at_rest(zones["zones"][z]) for z, _ in e["active"])
+                 and not (e["withheld"] and e["active"]),
+                 f"{name}: a pair is active on a zone that cannot activate it")
+            last = e["in_force"]
+
+
+def play(order: list[str], case: dict, seen: set[str]) -> None:
+    """Recompute each event of one case and compare it with the corpus."""
+    latch: dict[tuple[str, str], dict] = {
+        (p["zone_id"], p["profile_id"]): {
+            "trip": p["trip_record"], "adopted": p["adoption_record"],
+            "open_owed": p["command_status"] != "command_issued",
+            "qualified": p["under_qualification"], "retired": False, "last": None} for p in case["pairs"]}
+    need(len(latch) == len(case["pairs"]), f"{case['name']}: a pair is given twice")
+    now: dict = {}
+    nowhere: set[tuple[str, str]] = set()  # pairs whose zone no binding retained at some start recorded
+    for p in case["pairs"]:
+        seen.add(f"trip record: {reading_of(p['trip_record'])}")
+        if p["adoption_record"] is not None:
+            seen.add(f"adoption record: {reading_of(p['adoption_record'])}")
+    evaluated: set[str] = set()
+
+    def history() -> dict[int, dict]:
+        rows = {b["binding_seq"]: b for b in case["bindings"] if b["binding_seq"] <= now["in_force"]}
+        if "other device_id skipped" in BROKEN:
+            here = rows[now["in_force"]]["device_id"]
+            rows = {k: b for k, b in rows.items() if b["device_id"] == here}
+        return rows
+
+    def in_force(zone_id: str) -> dict | None:
+        return history()[now["in_force"]]["zones"].get(zone_id)
+
+    def seq(key: tuple[str, str]) -> int | None:
+        """The binding the pair's record names. An adoption record, once there is one, is the only one read."""
+        p = latch[key]
+        found = number_in(p["trip"] if p["adopted"] is None else p["adopted"], now["in_force"])
+        if found is None and "nameless adoption falls back to the trip" in BROKEN:
+            found = number_in(p["trip"], now["in_force"])
+        return found
+
+    def record_of(number: int | None, zone_id: str) -> tuple[dict | None, str]:
+        """The zone as a retained binding records it, or why nothing does."""
+        b = history().get(number)
+        if b is None:
+            return None, "not retained"
+        if not b["readable"] and "unreadable binding read" not in BROKEN:
+            return None, "not readable"
+        return b["zones"].get(zone_id), "zone not recorded"
+
+    def shown(key: tuple[str, str]) -> dict | None:
+        """The zone as the binding the pair is held under records it, or None where the record does not show it."""
+        zone_id, p, number = key[0], latch[key], seq(key)
+        found, reason = record_of(number, zone_id)
+        if found:
+            seen.add("shown by the trip record" if p["adopted"] is None else "shown by the adoption record")
+            return found
+        if number is not None:
+            seen.add(reason)
+        recorded = [b["zones"][zone_id] for b in history().values() if zone_id in b["zones"]]
+        if not recorded:
+            nowhere.add(key)
+        elif all(z == recorded[0] for z in recorded):
+            seen.add("not shown while every retained record of the zone agrees")
+            if key in nowhere:
+                seen.add("not shown after a binding took the zone_id")
+            if "agreement stands in for the record" in BROKEN:
+                return recorded[0]
+        if p["adopted"] is not None and record_of(number_in(p["trip"], now["in_force"]), zone_id)[0]:
+            seen.add("adoption not shown while the trip's binding is")
+            if "adoption not shown falls back to the trip" in BROKEN:
+                return record_of(number_in(p["trip"], now["in_force"]), zone_id)[0]
+        if "binding in force stands in for the record" in BROKEN:
+            return in_force(zone_id)
+        if "newest record stands in for the record" in BROKEN and recorded:
+            return recorded[-1]
+        return None
+
+    def holds(key: tuple[str, str], actuator: dict) -> bool:
+        if "retired pair releases its actuator" in BROKEN and latch[key]["retired"]:
+            return False
+        record = shown(key)
+        return "unshown pair holds nothing" not in BROKEN if record is None else same_line(record["actuator"], actuator)
+
+    def held_elsewhere(zone_id: str) -> bool:
+        if "latch by zone name" in BROKEN:
+            return False
+        here = in_force(zone_id)
+        return any(k[0] != zone_id and holds(k, here["actuator"]) for k in latch)
+
+    def reported(key: tuple[str, str]) -> int | None:
+        """The held_binding_seq health carries."""
+        number = seq(key)
+        if "health invents a binding" in BROKEN and number is None:
+            return now["in_force"]
+        if "health drops a number it cannot show" in BROKEN and shown(key) is None:
+            return None
+        return number
+
+    def named(zone_id: str) -> list[tuple[str, str]]:
+        return sorted(k for k in latch if k[0] == zone_id)
+
+    def activates(key: tuple[str, str]) -> bool:
+        return list(key) in now["active"]
+
+    def why(key: tuple[str, str]) -> set[str]:
+        p, found = latch[key], set()
+        if now["withheld"] and "withheld not a ground" not in BROKEN:
+            found.add("withheld")
+        if shown(key) is None and "unshown pair is no orphan" not in BROKEN:
+            found.add("not shown")
+        if seq(key) not in (None, now["in_force"]):
+            found.add("other")
+        if not activates(key) and "inactive profile not a ground" not in BROKEN and (
+                not p["qualified"] or "closed window a ground" in BROKEN):
+            found.add("inactive")
+        if p["retired"] and "retired pair resumes" not in BROKEN:
+            found.add("retired")
+        return found
+
+    for number, event in enumerate(case["events"]):
+        kind, got = event["event"], {}
+        if kind == "start":
+            now = event
+            evaluated = set()
+            for p in latch.values():
+                p["last"] = None
+            got["expect_startup"] = {}
+            for zone_id, z in history()[now["in_force"]]["zones"].items():
+                elsewhere, command = held_elsewhere(zone_id), "none"
+                if opens_at_rest(z):
+                    if not now["withheld"] and not named(zone_id):
+                        command = "none" if elsewhere and "held zone never opened" in BROKEN else "de_energised"
+                        if elsewhere:
+                            seen.add("startup:held open line")
+                else:
+                    held = "tripped" if named(zone_id) else "held" if elsewhere else "free"
+                    seen.add(f"startup:{held} closed line")
+                    if f"startup closes a {held} line closed at rest" in BROKEN:
+                        command = "de_energised"
+                got["expect_startup"][zone_id] = command
+                seen.add(f"startup:{command}")
+        elif kind == "reading":
+            zone_id, tripped_now = event["zone_id"], False
+            need(set(event["verdicts"]) == {p for z, p in now["active"] if z == zone_id}
+                 and set(event["verdicts"].values()) <= {"trip", "no_trip"},
+                 f"{case['name']} event {number}: a reading gives one verdict per active pair of its zone")
+            evaluated.add(zone_id)
+            for profile, verdict in event["verdicts"].items():
+                key = (zone_id, profile)
+                if key in latch:
+                    if not why(key) or "orphan's reading counts" in BROKEN:
+                        latch[key]["last"] = verdict
+                elif verdict == "trip":
+                    latch[key] = {"trip": {"binding_seq": now["in_force"]}, "adopted": None, "open_owed": False, 
+                                  "qualified": False, "retired": False, "last": verdict}
+                    tripped_now = True
+            command = "open_protected_circuit" if tripped_now else None
+            if not opens_at_rest(in_force(zone_id)):
+                seen.add("reading of a zone closed at rest")
+                if "a reading closes a zone closed at rest" in BROKEN and not named(zone_id):
+                    command = "de_energised"
+            got["expect_command"] = command
+        elif kind == "retry_tick":
+            got["expect_attempts"] = []
+            for key in sorted(latch):
+                p, reasons = latch[key], why(key)
+                if not p["open_owed"]:
+                    continue
+                kept = reasons == {"inactive"}
+                if "no orphan is retried" in BROKEN:
+                    kept = False
+                if "every inactive pair is retried" in BROKEN:
+                    kept = "inactive" in reasons and "retired" not in reasons
+                if "inactive pair retried with no binding shown" in BROKEN:
+                    kept = "inactive" in reasons and reasons <= {"inactive", "not shown"}
+                if "inactive pair retried while withheld" in BROKEN:
+                    kept = "inactive" in reasons and reasons <= {"inactive", "withheld"}
+                if "retired pair retried" in BROKEN:
+                    kept = "inactive" in reasons and reasons <= {"inactive", "retired"}
+                if reasons and not kept:
+                    seen.add("retry:stopped")
+                    continue
+                seen.add("retry:inactive profile" if reasons else "retry:ordinary")
+                here = in_force(key[0])
+                if here and not opens_at_rest(here):
+                    seen.add("retry:closed at rest")
+                p["open_owed"] = event["driver_result"] != "accepted"
+                got["expect_attempts"].append({"zone_id": key[0], "profile_id": key[1], "binding_seq": now["in_force"],
+                                               "outcome": "open_protected_circuit"})
+        elif kind == "arm_attempt":
+            zone_id = event["zone_id"]
+            elsewhere = held_elsewhere(zone_id) and "arming ignores the held actuator" not in BROKEN
+            if named(zone_id) or elsewhere:
+                got["expect_refusal"] = "tripped"
+                seen.add("arm:tripped" if named(zone_id) else "arm:tripped by another zone's pair")
+            elif zone_id not in evaluated:
+                got["expect_refusal"] = "no_credible_reading"
+                seen.add("arm:no_credible_reading")
+            else:
+                got["expect_command"] = "close_protected_circuit"
+                seen.add("arm:closed")
+        elif kind == "reset_attempt":
+            zone_id = event["zone_id"]
+            keys = named(zone_id)
+            own = any(why(k) for k in keys)
+            elsewhere = held_elsewhere(zone_id) and "reset ignores the held actuator" not in BROKEN
+            tests = {
+                "no_evaluation_authority": any(latch[k]["qualified"] and not activates(k) for k in keys),
+                "not_tripped": not keys,
+                "orphaned": own or elsewhere,
+                "no_credible_reading": any(latch[k]["last"] is None for k in keys),
+                "condition_active": any(latch[k]["last"] == "trip" for k in keys),
+                "not_clear": False,  # no fixture here declares a clear band
+            }
+            refusal = next((r for r in order if tests[r]), None)
+            if refusal:
+                got["expect_refusal"] = refusal
+                seen.add("reset:orphaned by another zone's pair" if refusal == "orphaned" and not own
+                         else f"reset:{refusal}")
+            else:
+                got["expect_command"] = "close_protected_circuit"
+                seen.add("reset:closed for two pairs" if len(keys) == 2 else "reset:closed")
+                for k in keys[:1] if "reset clears one pair" in BROKEN else keys:
+                    del latch[k]
+        elif kind == "orphan_retirement":
+            key = (event["zone_id"], event["profile_id"])
+            need(key in latch, f"{case['name']} event {number}: no such pair")
+            if why(key):
+                latch[key]["retired"] = got["expect_retired"] = True
+                seen.add("retire:retired")
+            else:
+                got["expect_refusal"] = "not_orphaned"
+                seen.add("retire:not_orphaned")
+        elif kind == "adoption_attempt":
+            key = (event["zone_id"], event["profile_id"])
+            need(key in latch, f"{case['name']} event {number}: no such pair")
+            p, here = latch[key], in_force(key[0])
+            record = shown(key)
+            unchanged = record["actuator"] == here["actuator"] if record and here else (
+                "unshown orphan adopted" in BROKEN and here is not None)
+            adopted = bool(why(key) and not p["retired"] and unchanged and activates(key) and not now["withheld"])
+            if adopted:
+                p["adopted"] = {"binding_seq": now["in_force"]}
+                p["last"] = p["last"] if "orphan's reading counts" in BROKEN else None
+            got["expect_adopted"] = adopted
+            seen.add(f"adopt:{adopted}")
+        elif kind == "proof_operation":
+            reasons = set()
+            for key in latch:
+                record = shown(key)
+                if key[0] == event["zone_id"]:
+                    reasons.add("zone_id")
+                if record is None and not BROKEN & {"unshown pair holds nothing", "proof ignores an unshown pair"}:
+                    reasons.add("every zone")
+                if record and same_line(record["actuator"], event["zone"]["actuator"]):
+                    reasons.add("actuator")
+                if record and record["sensor_id"] == event["zone"]["sensor_id"] and "sensor not compared" not in BROKEN:
+                    reasons.add("sensor")
+                if "retired pair releases its actuator" in BROKEN and latch[key]["retired"]:
+                    reasons.clear()
+            got["expect_refusal"] = "tripped" if reasons else None
+            if len(reasons) < 2:
+                seen.add(f"proof:{next(iter(reasons), 'not refused')}")
+        got["expect_tripped"] = [list(k) for k in sorted(latch)]
+        got["expect_orphans"] = [{"zone_id": k[0], "profile_id": k[1], "held_binding_seq": reported(k)}
+                                 for k in sorted(latch) if why(k)]
+        for k in latch:
+            seen.update(f"ground:{r}" for r in why(k))
+            if "not shown" in why(k):
+                seen.update(f"not shown and {r}" for r in ("inactive", "retired") if r in why(k))
+                if why(k) == {"not shown"}:
+                    seen.add("ground:not shown alone")
+        told = {k: v for k, v in event.items() if k.startswith("expect_")}
+        told_text, got_text = json.dumps(told, sort_keys=True), json.dumps(got, sort_keys=True)
+        need(told_text == got_text, f"{case['name']} event {number} ({kind}): the corpus says {told_text}; the "
+             f"contract gives {got_text}")
+
+
+def check(profile_text: str, binding_text: str, corpus: dict) -> str:
+    order = reset_order(profile_text, binding_text)
+    need(corpus.get("contract") == "safety-profile/v2" and corpus.get("section") == "Trip State",
+         "the corpus names another contract or section")
+    names = [c["name"] for c in corpus["cases"]]
+    need(len(set(names)) == len(names), "two cases share a name")
+    seen: set[str] = set()
+    for case in corpus["cases"]:
+        well_formed(case)
+        play(order, case, seen)
+    need(not SITUATIONS - seen, f"the corpus does not show {sorted(SITUATIONS - seen)}")
+    return f"{len(names)} cases"
+
+
+MODELS = (
+    "polarity compared", "mapping compared", "other device_id skipped",
+    *(f"{reading} read as a binding" for reading in READINGS[1:]),
+    "nameless adoption falls back to the trip", "adoption not shown falls back to the trip",
+    "agreement stands in for the record", "newest record stands in for the record",
+    "binding in force stands in for the record", "unreadable binding read", "unshown pair is no orphan",
+    "unshown pair holds nothing", "unshown orphan adopted", "proof ignores an unshown pair",
+    "health invents a binding", "health drops a number it cannot show",
+    "retired pair releases its actuator", "latch by zone name", "withheld not a ground",
+    "inactive profile not a ground", "closed window a ground", "retired pair resumes",
+    "held zone never opened", *(f"startup closes a {held} line closed at rest" for held in ("tripped", "held", "free")),
+    "a reading closes a zone closed at rest",
+    "orphan's reading counts", "no orphan is retried", "every inactive pair is retried",
+    "inactive pair retried with no binding shown", "inactive pair retried while withheld", "retired pair retried",
+    "arming ignores the held actuator", "reset ignores the held actuator", "reset clears one pair",
+    "sensor not compared",
+)
+
+
+def flipped(value: object) -> object:
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, dict):
+        return {k: ("de_energised" if v == "none" else "none") for k, v in value.items()}
+    if isinstance(value, list):
+        return value[1:] if value else [{"zone_id": "x"}]
+    return "tripped" if value is None else None
+
+
+def mutations(profile_text: str, binding_text: str, corpus: dict) -> int:
+    accepted, count = [], 0
+
+    def refused(name: str, *args: object) -> None:
+        nonlocal count
+        count += 1
+        try:
+            check(*args)  # type: ignore[arg-type]
+        except Refused:
+            return
+        accepted.append(name)
+
+    for model in MODELS:
+        BROKEN.add(model)
+        refused(f"model: {model}", profile_text, binding_text, corpus)
+        BROKEN.clear()
+    for c, case in enumerate(corpus["cases"]):
+        for e, event in enumerate(case["events"]):
+            for member in [k for k in event if k.startswith("expect_")]:
+                broken = copy.deepcopy(corpus)
+                broken["cases"][c]["events"][e][member] = flipped(event[member])
+                refused(f"corpus: {case['name']} event {e} {member}", profile_text, binding_text, broken)
+    for pin in PROFILE_PINS:
+        refused(f"text: {pin[:60]}", profile_text.replace(pin, ""), binding_text, corpus)
+    for pin in BINDING_PINS:
+        refused(f"text: {pin[:60]}", profile_text, binding_text.replace(pin, ""), corpus)
+    swapped = profile_text.replace("with `not_tripped` when no pair on the zone is tripped, `orphaned` when",
+                                   "with `orphaned` when no pair on the zone is tripped, `not_tripped` when")
+    need(swapped != profile_text, "the reset order mutant no longer applies")
+    refused("text: reset order swapped", swapped, binding_text, corpus)
+    if accepted:
+        raise Refused("accepted mutants: " + "; ".join(accepted))
+    return count
+
+
+def main(argv: list[str]) -> int:
+    if argv[1:] not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        profile_text = squeeze(PROFILE_TEXT.read_text(encoding="utf-8"))
+        binding_text = squeeze(BINDING_TEXT.read_text(encoding="utf-8"))
+        corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+        summary = check(profile_text, binding_text, corpus)
+        if argv[1:]:
+            summary += f"; {mutations(profile_text, binding_text, corpus)} mutants refused"
+    except Refused as failure:
+        print(f"safety-profile/v2 trip latch corpus: {failure}", file=sys.stderr)
+        return 1
+    print(f"safety-profile/v2 trip latch corpus: {summary}, held to Trip State")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
