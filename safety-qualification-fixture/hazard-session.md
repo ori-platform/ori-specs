@@ -150,7 +150,7 @@ Repeated across capacities and load classes, that is
   manufacturer, not by this procedure. A dossier MUST NOT read a successful
   controlled run as evidence of fault interruption.
 - **Anything about the platform's failure modes**, which are
-  [ori-specs#158](https://github.com/ori-platform/ori-specs/issues/158)'s.
+  [actuator-platform-qualification/v1](../actuator-platform-qualification/v1.md)'s.
 - **A protection claim for the deployment.** Every reporting rule of the
   fixture contract holds throughout: supervised qualification, protection
   unavailable.

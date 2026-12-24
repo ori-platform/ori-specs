@@ -543,10 +543,12 @@ Validated against `status/`; the records carry adoption and proof in full.
 
 | Contract | Version | Maturity | Compatibility | Frozen by |
 | --- | --- | --- | --- | --- |
+| actuator-platform-qualification | v1 | `draft` | `amendable` | — |
 | alert-delivery | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit complete |
 | alert-delivery | v2 | `draft` | `amendable` | — |
 | alert-delivery | v3 | `draft` | `amendable` | — |
 | alert-delivery-transport | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit pending |
+| alert-delivery-transport | v2 | `draft` | `amendable` | — |
 | app-notice | v1 | `draft` | `amendable` | — |
 | capability-grant | v1 | `draft` | `amendable` | — |
 | capability-grant | v2 | `draft` | `amendable` | — |
@@ -560,8 +562,8 @@ Validated against `status/`; the records carry adoption and proof in full.
 | device-configuration | v1 | `draft` | `amendable` | — |
 | device-policy | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | device-policy | v2 | `draft` | `frozen` | shipment, runtime `ee242ed`, 2026-07-24; audit complete |
-| device-policy | v3 | `draft` | `amendable` | — |
-| device-policy | v4 | `draft` | `amendable` | — |
+| device-policy | v3 | `draft` | `frozen` | claiming-merge, runtime `d5692bd`, 2026-11-30; audit complete |
+| device-policy | v4 | `draft` | `frozen` | claiming-merge, runtime `7eebcd0`, 2026-12-19; audit complete |
 | device-provisioning | v1 | `draft` | `frozen` | claiming-merge, runtime `2ed10df`, 2026-07-21; audit complete |
 | device-provisioning | v2 | `draft` | `amendable` | — |
 | ed25519-key-admission | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
@@ -600,9 +602,11 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-evidence-carriage | v1 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit complete |
 | gateway-evidence-carriage | v2 | `draft` | `amendable` | — |
 | gateway-operator-socket | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit pending |
+| gateway-operator-socket | v2 | `draft` | `amendable` | — |
 | gateway-mqtt-canonical-json | v1 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | lan-app-api | v1 | `draft` | `amendable` | — |
 | lan-app-api | v2 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
+| local-interlock | v1 | `draft` | `amendable` | — |
 | node-state | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit complete |
 | offline-tokens | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | offline-tokens | v2 | `draft` | `frozen` | claiming-merge, runtime `31ef157`, 2026-09-26; audit complete |
@@ -626,6 +630,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-mobile | v1 | `draft` | `frozen` | shipment, runtime `aa970be`, 2026-07-10; audit complete |
 | runtime-mobile | v2 | `draft` | `frozen` | claiming-merge, runtime `1f7fe6c`, 2026-09-16; audit complete |
 | runtime-posture | v1 | `draft` | `frozen` | shipment, gateway `e75a964`, 2026-12-05; audit complete |
+| runtime-posture | v2 | `draft` | `amendable` | — |
 | runtime-release-bundle | v1 | `draft` | `frozen` | shipment, runtime `cad2279`, 2026-08-13; audit complete |
 | runtime-release-bundle | v2 | `draft` | `amendable` | — |
 | runtime-release-bundle | v3 | `draft` | `amendable` | — |
@@ -635,6 +640,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | runtime-telemetry | v4 | `draft` | `amendable` | — |
 | safety-profile | v1 | `draft` | `frozen` | shipment, runtime `5d14895`, 2026-09-07; audit complete |
 | safety-profile | v2 | `draft` | `amendable` | — |
+| safety-profile-hil | v1 | `draft` | `amendable` | — |
 | safety-qualification-fixture | v1 | `draft` | `amendable` | — |
 | schema-descriptor | v1 | `draft` | `frozen` | shipment, runtime `c90f94d`, 2026-08-29; audit complete |
 | schema-descriptor | v2 | `draft` | `amendable` | — |

@@ -1,0 +1,681 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check the runtime-posture/v2 corpus against the contract texts.
+
+Shares no code with scripts/generate-runtime-posture-vectors-v2. Bounds,
+patterns, vocabularies, signing domains and the order of the reader's checks
+are parsed from runtime-posture/v2.md and v1.md, and every other rule the model
+applies rests on a pinned sentence, so an edit to either fails here until it is
+judged again. Signatures are verified with this script's own strict cofactorless
+Ed25519. Each record's faults are all found, not only the first: a refused
+record breaks its declared rule and, among the form rules, no other.
+
+Usage: check-runtime-posture-vectors-v2 [--mutations]
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import copy
+import functools
+import hashlib
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Callable, Iterator
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CORPUS = ROOT / "runtime-posture" / "vectors" / "posture-v2.json"
+FILES = {"v2": "runtime-posture/v2.md", "v1": "runtime-posture/v1.md", "health": "runtime-health/v4.md",
+         "trust": "alert-delivery/v2.md", "nodes": "node-state/v1.md", "binding": "commissioned-safety-binding/v3.md"}
+
+
+class Failure(Exception):
+    pass
+
+
+PINS = [
+    ("v2", "the record is a report, and nothing in it grants, widens or restores authority anywhere."),
+    ("v2", "The record is one JSON object with exactly v1's members and `zones`:"),
+    ("v2", "its entries are in strictly ascending order of `zone_id`, then of `state`, each in byte order, so no zone appears twice in one state;"),
+    ("v2", "`actuation` is `unavailable` wherever `state` is `provisional`;"),
+    ("v2", "it has an entry whose `state` is `in_force` exactly when `commissioned_binding` is not `null`."),
+    ("v2", "`null` when its `kind` is `local_gpio`."),
+    ("v2", "one NUL byte, then the canonical bytes of the record without its `signature` member. A record whose `v` is `1` keeps v1's."),
+    ("v2", "the integer `2` by [The record](#the-record), and anything else by v1's form, so a `v` of neither version is `malformed`."),
+    ("v2", "**Check 9** verifies under the signing input of the record's own version."),
+    ("v2", "**Check 11** orders records of both versions as one sequence, against one held record, by the same pair."),
+    ("v2", "The first check that fails is the answer, and a record refused at any check is never presented as the runtime's and changes nothing."),
+    ("v2", "or are not one JSON object under the [Payload Member Rule]"),
+    ("v2", "The reader holds the record's key enrolled for the device, revoked or not, and the owner its enrolment names is not the site or tenant the forwarding request's credential is registered to: `not_owned`."),
+    ("v2", "`key_identity` names no key enrolled for `device_id` by an enrolment whose purpose covers this contract's records: `key_not_enrolled`. A key so enrolled and since revoked: `key_revoked`."),
+    ("v2", "The key is not the device's current key, as node-state/v1.md *Verifying* check 7 defines it: `key_retired`."),
+    ("v2", "it holds none, the one it holds is under another key, or the record's (`boot_generation`, `posture_seq`) is strictly greater than the held one's, compared as v1 compares it. The record becomes the projection. **`unchanged`**: otherwise."),
+    ("v2", "when its key is still the device's current key and is not revoked, and its age, the reader's wall clock less its `issued_at_ms`, taken as `0` when negative, is at most"),
+    ("v2", "| `not_reported` | The reader holds no projection, or holds one of v1, or one whose `zones` is `null`. |"),
+    ("v2", "| `no_zone_named` | `zones` is an array, and no entry names the subject: no entry whose `node` is that node, or, for the runtime host, none whose `node` is `null`. |"),
+    ("v2", "| `reported` | Otherwise: every entry that names the subject, whole. |"),
+    ("v2", "A reader MUST NOT present `not_reported` or `no_zone_named` as a statement that a node can or cannot actuate."),
+    ("v2", "never presented as protection or authority: Tier D never reads it, and no Tier C admission, command, approval or commissioning act consults it."),
+    ("v2", "A reader that has not verified a record under this section MUST NOT present its `zones`: its zone reading is `not_reported`."),
+    ("v2", "alert-delivery/v2.md *Key trust* alone says which records an enrolment covers."),
+    ("v1", "`null` when no binding is in force."),
+    ("v1", "Each is at least `1` and at most 2^53 − 1 (9007199254740991)."),
+    ("v1", "Canonical bytes never respell a number, so a record whose integer is written `1e0` or `1.0` has canonical bytes and is `malformed`, not `not_canonical`."),
+    ("v1", "**`replayed`**: an equal pair with identical bytes. Nothing changes."),
+    ("v1", "**`conflict`**: an equal pair with different bytes."),
+    ("v1", "**`lower_tuple`**: a smaller pair."),
+    ("health", "| `commissioning.zones[].state` | `in_force`, `provisional` |"),
+    ("health", "| `safety_zones[].backend_drivability` | `drivable`, `not_drivable`, `unestablished` |"),
+    ("health", "It is `unestablished` otherwise, including whenever the backend cannot be asked without driving an output"),
+    ("v2", "for a zone in force, `drivable` is `available`, `not_drivable` is `unavailable` and `unestablished` is itself."),
+    ("v2", "A reader presents it as not established: never as available, and never as a fault."),
+    ("v2", "One recorded before is never read as covering them: that takes a new act, and, since a key is enrolled once ever, a new key."),
+    ("v2", "At check 8 every enrolment of the device counts, since a replacement retires a key for every kind of record."),
+    ("v2", "At checks 5 and 6 below, a key whose enrolment does not cover these records is not held enrolled."),
+    ("trust", "A key is enrolled once, and a revoked key is never enrolled again."),
+    ("nodes", "the key of the enrolment with the highest revision under alert-delivery/v2.md *Key trust* among the device's enrolments to the owner the key is enrolled to: `key_retired`. An enrolment to another owner retires no key."),
+    ("binding", "`proof.control_path.method` is `commanded_and_observed` on a `local_gpio` actuator."),
+]
+
+
+def flat(s: str) -> str:
+    return " ".join(s.split())
+
+
+def find(pattern: str, s: str) -> str:
+    hit = re.search(pattern, s)
+    if hit is None:
+        raise Failure(f"text: {pattern!r} not found")
+    return hit.group(1)
+
+
+def build(texts: dict[str, str]) -> dict:
+    t = {k: flat(v) for k, v in texts.items()}
+    for doc, sentence in PINS:
+        if flat(sentence) not in t[doc]:
+            raise Failure(f"text: {FILES[doc]} no longer says: {sentence}")
+    v2, v1 = t["v2"], t["v1"]
+    record_table = texts["v1"].split("## The record")[1].split("**Integers.**")[0]
+
+    def row(doc: str, member: str) -> str:
+        return find(r"(?m)^\| `" + member + r"` \| (.*) \|$", record_table if doc == "v1" else texts[doc])
+
+    def pattern(cell: str) -> str:
+        return find(r"`\^(.*?)\$`", cell).replace("\\|", "|")
+
+    m = {
+        "members": set(re.findall(r"(?m)^\| `([a-z_]+)` \|", record_table)),
+        "zone_members": set(re.findall(r"(?m)^\| `([a-z_]+)` \|", texts["v2"].split("A **zone object**")[1]
+                                       .split("The array also")[0])),
+        "device": pattern(row("v1", "device_id")), "release": pattern(row("v1", "release")),
+        "profiles": set(re.findall(r"`([a-z]+)`", row("v1", "deployment_profile").split(":")[0])),
+        "class": pattern(row("v1", "alert_classes")),
+        "max_classes": int(find(r"at most (\d+) strings", row("v1", "alert_classes"))),
+        "zone_id": pattern(row("v2", "zone_id")), "node": pattern(row("v2", "node")),
+        "states": re.findall(r"`([a-z_]+)`", row("v2", "state")),
+        "actuations": re.findall(r"`([a-z_]+)`", row("v2", "actuation")),
+        "max_zones": int(find(r"at most (\d+) zone objects", row("v2", "zones"))),
+        "domains": {"1": find(r"The signing input is the ASCII bytes `([a-z_.0-9]+)`", v1),
+                    "2": find(r"for a record of this version: it is the ASCII bytes `([a-z_.0-9]+)`", v2)},
+        "longest": int(find(r"every member at its bound is (\d+) bytes", v2)),
+        "max_bytes": int(find(r"The bytes are more than (\d+)", v2)),
+        "gw_skew": int(find(r"This \*\*skew bound\*\* is (\d+) ms", v1)),
+        "regression": int(find(r"more than (\d+) ms, the \*\*regression bound\*\*", v1)),
+        "rx_ahead": int(find(r"`issued_at_ms` is more than (\d+) ms after the reader's wall clock", v2)),
+        "fresh": int(find(r"taken as `0` when negative, is at most (\d+) ms", v2)),
+    }
+    checks = texts["v2"].split("changes nothing.\n\n1. ")[1].split("**The gateway's checks")[0]
+    m["order"] = re.findall(r"`(malformed|not_canonical|device_mismatch|not_owned|key_not_enrolled|key_revoked"
+                            r"|signature_invalid|key_retired|future_timestamp|projected|unchanged)`", checks)
+    if len(m["members"]) != 11 or len(m["zone_members"]) != 4 or m["states"] != ["in_force", "provisional"]:
+        raise Failure("text: the record tables do not parse")
+    return m
+
+
+# --- Ed25519 (RFC 8032, strict and cofactorless) ----------------------------
+
+Q = 2**255 - 19
+ORDER = 2**252 + 27742317777372353535851937790883648493
+DD = -121665 * pow(121666, -1, Q) % Q
+ROOT_M1 = pow(2, (Q - 1) // 4, Q)
+
+
+def add(p: tuple[int, int], q: tuple[int, int]) -> tuple[int, int]:
+    (a, b), (c, d) = p, q
+    k = DD * a * b * c * d % Q
+    return ((a * d + b * c) * pow(1 + k, -1, Q) % Q, (b * d + a * c) * pow(1 - k, -1, Q) % Q)
+
+
+def times(n: int, p: tuple[int, int]) -> tuple[int, int]:
+    out = (0, 1)
+    for bit in bin(n)[2:]:
+        out = add(out, out)
+        if bit == "1":
+            out = add(out, p)
+    return out
+
+
+def compress(p: tuple[int, int]) -> bytes:
+    return (p[1] | (p[0] & 1) << 255).to_bytes(32, "little")
+
+
+def expand(raw: bytes) -> tuple[int, int] | None:
+    n = int.from_bytes(raw, "little")
+    y, odd = n % 2**255, n >> 255
+    if y >= Q:
+        return None
+    xx = (y * y - 1) * pow(DD * y * y + 1, -1, Q) % Q
+    x = pow(xx, (Q + 3) // 8, Q)
+    if x * x % Q != xx:
+        x = x * ROOT_M1 % Q
+    if x * x % Q != xx or (x == 0 and odd):
+        return None
+    return (Q - x if x % 2 != odd else x, y)
+
+
+BASE = expand((4 * pow(5, -1, Q) % Q).to_bytes(32, "little"))
+
+
+@functools.cache
+def public(label: str) -> bytes:
+    h = hashlib.sha512(hashlib.sha256(label.encode()).digest()).digest()
+    a = int.from_bytes(h[:32], "little") & ((1 << 254) - 8) | (1 << 254)
+    return compress(times(a, BASE))
+
+
+@functools.cache
+def verify(pub: bytes, msg: bytes, sig: bytes) -> bool:
+    a, r, s = expand(pub), expand(sig[:32]), int.from_bytes(sig[32:], "little")
+    if a is None or r is None or s >= ORDER or times(8, a) == (0, 1) or times(ORDER, a) != (0, 1):
+        return False
+    k = int.from_bytes(hashlib.sha512(sig[:32] + pub + msg).digest(), "little") % ORDER
+    return times(s, BASE) == add(r, times(k, a))
+
+
+# --- reading bytes ----------------------------------------------------------
+
+class Num:
+    def __init__(self, token: str) -> None:
+        self.token = token
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, Num) and other.token == self.token
+
+    __hash__ = None  # type: ignore[assignment]
+
+
+class Twice(ValueError):
+    pass
+
+
+def no_twins(pairs: list) -> dict:
+    if len({k for k, _ in pairs}) != len(pairs):
+        raise Twice
+    return dict(pairs)
+
+
+def quoted(s: str) -> str:
+    """gateway-mqtt-canonical-json/v1's string form, for the ASCII these records hold."""
+    return '"' + "".join("\\" + c if c in '"\\' else c for c in s) + '"'
+
+
+def canonical(v: object) -> str:
+    if isinstance(v, Num):
+        return v.token
+    if v is None or isinstance(v, bool):
+        return json.dumps(v)
+    if isinstance(v, str):
+        return quoted(v)
+    if isinstance(v, list):
+        return "[" + ",".join(map(canonical, v)) + "]"
+    if isinstance(v, dict):
+        return "{" + ",".join(f"{quoted(k)}:{canonical(v[k])}" for k in sorted(v)) + "}"
+    raise Failure(f"no canonical form for {v!r}")
+
+
+def whole(v: object) -> int | None:
+    if isinstance(v, Num) and re.fullmatch("[1-9][0-9]*", v.token) and int(v.token) < 2**53:
+        return int(v.token)
+    return None
+
+
+def fits(v: object, pattern: str) -> bool:
+    return isinstance(v, str) and re.fullmatch(pattern, v) is not None
+
+
+def sig_bytes(v: object) -> bytes | None:
+    try:
+        raw = base64.b64decode(v, validate=True) if isinstance(v, str) else b""
+    except (binascii.Error, ValueError):
+        return None
+    return raw if len(raw) == 64 and base64.b64encode(raw).decode() == v else None
+
+
+def zone_faults(zones: object, binding: object, m: dict, off: str) -> Iterator[str]:
+    if zones is None:
+        return
+    if not isinstance(zones, list):
+        yield "zones type"
+        return
+    if len(zones) > m["max_zones"] and off != "no_zone_limit":
+        yield "zones count"
+    for z in zones:
+        if not isinstance(z, dict):
+            yield "zone type"
+            return
+        if set(z) != m["zone_members"] and not (off == "extra_zone_member" and set(z) > m["zone_members"]):
+            yield "zone members"
+            return
+        if not fits(z["zone_id"], m["zone_id"]) and off != "any_zone_id":
+            yield "zone_id form"
+        if z["state"] not in m["states"] and off != "any_state":
+            yield "state value"
+        if z["actuation"] not in m["actuations"] and off != "any_actuation":
+            yield "actuation value"
+        elif z["actuation"] != "unavailable" and z["state"] == "provisional" and off != "provisional_open" \
+                and not (off == "provisional_unestablished" and z["actuation"] == "unestablished"):
+            yield "actuation while provisional"
+        if z["node"] is not None and not fits(z["node"], m["node"]) and off != "any_node":
+            yield "node form"
+    if all(isinstance(z["zone_id"], str) and isinstance(z["state"], str) for z in zones):
+        keys = [(z["zone_id"].encode(), z["state"].encode()) for z in zones]
+        if off == "zone_id_unique":
+            if len({k[0] for k in keys}) != len(keys):
+                yield "zones order"
+        elif off != "any_order" and (sorted(keys) != keys or len(set(keys)) != len(keys)):
+            yield "zones order"
+    in_force = [z for z in zones if z["state"] == "in_force"]
+    if binding is None and in_force and off != "in_force_without_binding":
+        yield "in force without binding"
+    if binding is not None and not in_force and off != "binding_without_in_force" \
+            and all(z["state"] in m["states"] for z in zones):
+        yield "binding without in force"
+
+
+def form_faults(o: dict, m: dict, off: str) -> list[str]:
+    two = o.get("v") == Num("2")
+    want = m["members"] | ({"zones"} if two else set())
+    if off == "zones_in_v1" and not two:
+        want |= set(o) & {"zones"}
+    if off == "zones_optional":
+        want -= {"zones"} - set(o)
+    out = []
+    if not two and o.get("v") != Num("1") and off != "any_v":
+        return ["v"]
+    if off == "any_v":
+        want |= set(o) & {"zones"}
+    if set(o) != want:
+        return ["members"]
+    out += [k for k in ("boot_generation", "posture_seq", "issued_at_ms") if whole(o[k]) is None]
+    out += [] if fits(o["device_id"], m["device"]) else ["device_id"]
+    out += [] if o["release"] is None or fits(o["release"], m["release"]) and len(o["release"]) <= 64 else ["release"]
+    out += [] if o["deployment_profile"] in m["profiles"] else ["deployment_profile"]
+    for k in ("commissioned_binding", "key_identity"):
+        if not (fits(o[k], "sha256:[0-9a-f]{64}") or (k == "commissioned_binding" and o[k] is None)):
+            out.append(k)
+    c = o["alert_classes"]
+    if not isinstance(c, list) or len(c) > m["max_classes"] or not all(fits(x, m["class"]) for x in c) \
+            or sorted(set(c)) != c:
+        out.append("alert_classes")
+    if sig_bytes(o["signature"]) is None:
+        out.append("signature form")
+    if two and "zones" in o:
+        out += list(zone_faults(o["zones"], o["commissioned_binding"], m, off))
+    return out
+
+
+def read(data: str, m: dict, off: str = "") -> tuple[str | None, dict, list[str]]:
+    try:
+        o = json.loads(data, parse_int=Num, parse_float=Num, parse_constant=lambda _: 1 / 0,
+                       object_pairs_hook=no_twins)
+    except (ValueError, ZeroDivisionError):
+        return "malformed", {}, ["not one JSON object"]
+    if not isinstance(o, dict):
+        return "malformed", {}, ["not one JSON object"]
+    if canonical(o) != data and off != "not_canonical":
+        return "not_canonical", {}, ["not canonical"]
+    bad = form_faults(o, m, off)
+    if off and not bad and form_faults(o, m, ""):
+        return "admitted", {}, []  # an altered reader let in what is no record
+    return ("malformed", {}, bad) if bad else (None, o, [])
+
+
+def signed(o: dict, pub: bytes, m: dict, off: str) -> bool:
+    if off == "no_signature":
+        return True
+    body = canonical({k: v for k, v in o.items() if k != "signature"}).encode()
+    versions = m["domains"].values() if off == "either_domain" else [m["domains"][o["v"].token]]
+    return any(verify(pub, d.encode() + b"\0" + body, sig_bytes(o["signature"])) for d in versions)
+
+
+def place(o: dict) -> tuple[int, int]:
+    return whole(o["boot_generation"]), whole(o["posture_seq"])
+
+
+# --- the gateway ------------------------------------------------------------
+
+def gateway(c: dict, data: str, topic: str, keys: dict, m: dict, off: str) -> tuple[str, dict, list[str]]:
+    why, o, faults = read(data, m, off)
+    if why:
+        return why, {}, faults
+    k = keys[c["pinned_key"]]
+    age = c["gateway_wall_ms"] - whole(o["issued_at_ms"])
+    tests = [("device_mismatch", o["device_id"] != topic), ("key_mismatch", o["key_identity"] != k["id"]),
+             ("signature_invalid", not signed(o, k["pub"], m, off)),
+             ("stale_timestamp", age > m["gw_skew"]), ("future_timestamp", -age > m["gw_skew"])]
+    failed = [n for n, hit in tests if hit]
+    return (failed[0] if failed else "pass"), o, failed
+
+
+# --- the reader: each view is computed again from the whole history ----------
+
+def current_key(log: list[dict], device: str, owner: str, off: str) -> str | None:
+    mine = [e for e in log if e["event"] == "enrol" and e["device"] == device
+            and (e["covers_posture"] or off != "uncovering_retires_nothing")
+            and (e["owner"] == owner or off == "retire_across_owners")]
+    return max(mine, key=lambda e: e["revision"])["key"] if mine else None
+
+
+def judge(log: list[dict], ev: dict, held: dict, keys: dict, m: dict, off: str) -> tuple[str, dict]:
+    if len(ev["record"].encode()) > m["max_bytes"] and off != "no_size":
+        return "malformed", {}
+    why, o, _ = read(ev["record"], m, off)
+    if why:
+        return why, {}
+    if o["device_id"] != ev["carried_for"] and off != "no_device":
+        return "device_mismatch", {}
+    enrolled = [e for e in log if e["event"] == "enrol" and keys[e["key"]]["id"] == o["key_identity"]
+                and (e["device"] == o["device_id"] or off == "any_device")
+                and (e["covers_posture"] or off == "any_purpose")]
+    e = enrolled[0] if enrolled else None
+    revoked = e is not None and any(x["event"] == "revoke" and x["key"] == e["key"] for x in log)
+    fails = {
+        "not_owned": e is not None and e["owner"] != ev["credential_owner"] and off != "no_owner"
+        and not (off == "owner_unless_revoked" and revoked),
+        "key_not_enrolled": e is None,
+        "key_revoked": revoked and off != "no_revocation",
+        "signature_invalid": e is not None and not signed(o, keys[e["key"]]["pub"], m, off),
+        "key_retired": e is not None and off != "no_retirement"
+        and current_key(log, e["device"], e["owner"], off) not in (e["key"], None),
+        "future_timestamp": whole(o["issued_at_ms"]) - ev["reader_ms"] > m["rx_ahead"] and off != "no_future",
+    }
+    order = [r for r in m["order"] if r in fails]
+    for reason in reversed(order) if off == "reversed_order" else order:
+        if fails[reason]:
+            return reason, {}
+    if off == "stale_refused" and ev["reader_ms"] - whole(o["issued_at_ms"]) > m["gw_skew"]:
+        return "stale_timestamp", {}
+    slot = held.get((e["device"], e["owner"]))
+    if slot is not None:
+        same = slot["o"]["key_identity"] == o["key_identity"] or off == "pair_across_keys"
+        if same and (place(o) < place(slot["o"]) or place(o) == place(slot["o"]) and off != "equal_replaces") \
+                and off != "latest_arrival":
+            return "unchanged", {}
+    return "projected", {"data": ev["record"], "o": o, "e": e}
+
+
+def views(log: list[dict], held: dict, now: int, m: dict, off: str) -> list[dict]:
+    out = []
+    for (device, owner), p in sorted(held.items()):
+        revoked = any(x["event"] == "revoke" and x["key"] == p["e"]["key"] for x in log)
+        current = ((not revoked or off == "revoked_current")
+                   and (current_key(log, device, owner, off) == p["e"]["key"] or off == "retired_current")
+                   and (now - whole(p["o"]["issued_at_ms"]) <= m["fresh"] or off == "never_ages"))
+        out.append({"device": device, "owner": owner, "record_sha256": hashlib.sha256(p["data"].encode()).hexdigest(),
+                    "currency": "current" if current else "stale"})
+    return out
+
+
+def zone_reading(c: dict, m: dict, off: str) -> dict:
+    o = {} if c["projection"] is None else read(c["projection"], m)[1]
+    if o.get("zones") is None and off != "null_is_empty":
+        return {"reading": "not_reported"}
+    node = c["subject"]["node"]
+    mine = [z for z in o.get("zones") or [] if z["node"] == node or (off == "host_to_node" and z["node"] is None)]
+    out: dict = {"reading": "reported" if mine else "no_zone_named"}
+    if o:
+        fresh = c["reader_ms"] - whole(o["issued_at_ms"]) <= m["fresh"] or off == "never_ages"
+        out["currency"] = "current" if fresh else "stale"
+    if mine:
+        out["zones"] = mine[:1] if off == "one_zone" else mine
+    return out
+
+
+# --- the corpus -------------------------------------------------------------
+
+def longest(m: dict) -> int:
+    top = Num(str(2**53 - 1))
+    z = [{"zone_id": f"{i:02d}" + "z" * 126, "state": "in_force" if i == 0 else "provisional",
+          "actuation": "unestablished" if i == 0 else "unavailable", "node": "n" * 48} for i in range(m["max_zones"])]
+    return len(canonical({
+        "v": Num("2"), "device_id": "d" * 128, "release": "r" * 64, "deployment_profile": max(m["profiles"], key=len),
+        "commissioned_binding": "h" * 71, "alert_classes": ["c" * 32] * m["max_classes"], "key_identity": "h" * 71,
+        "boot_generation": top, "posture_seq": top, "issued_at_ms": top, "signature": "s" * 88, "zones": z}))
+
+
+FORM_FAULTS = {"zones type", "zones count", "zone type", "zone members", "zone_id form", "state value",
+               "actuation value", "actuation while provisional", "node form", "zones order",
+               "in force without binding", "binding without in force", "members", "v"}
+
+
+def check(corpus: dict, m: dict, off: str = "") -> list[str]:
+    errs: list[str] = []
+    bad: Callable[[str], None] = errs.append
+    if set(corpus) != {"contract", "note", "test_keys", "records", "gateway_sequences", "reader_sequences",
+                       "zone_readings"} or corpus["contract"] != "runtime-posture/v2":
+        return ["corpus: top-level members"]
+    keys = {}
+    for n, k in corpus["test_keys"].items():
+        pub = public(f"ori runtime-posture/v2 {n} test key")
+        kid = "sha256:" + hashlib.sha256(bytes.fromhex("302a300506032b6570032100") + pub).hexdigest()
+        if k != {"seed_label": f"ori runtime-posture/v2 {n} test key", "public_key_hex": pub.hex(),
+                 "key_identity": kid}:
+            bad(f"test key {n} is not its label's")
+        keys[n] = {"pub": pub, "id": kid}
+    if longest(m) != m["longest"]:
+        bad(f"text: the longest record is {longest(m)} bytes, not {m['longest']}")
+
+    seen: set[str] = set()
+    accepted: set[str] = set()
+    for c in corpus["records"]:
+        got, o, faults = gateway(c, c["record"], c["topic_device"], keys, m, off)
+        if got != c["expected"]:
+            bad(f"record {c['name']}: {got}, corpus says {c['expected']}")
+        if got == "pass":
+            accepted.add(o["v"].token)
+            if len(c["record"]) > m["max_bytes"]:
+                bad(f"record {c['name']} is over the topic's bound")
+            if o["v"].token == "2" and len(o.get("zones") or ()) == m["max_zones"]:
+                seen.add("longest zones")
+        else:
+            seen.add(got)
+            if len(faults) != 1:
+                bad(f"record {c['name']} is refused for more than its reason: {faults}")
+            seen.update(f"form: {f}" for f in faults if got == "malformed")
+    missing = {f"form: {f}" for f in FORM_FAULTS} | {"signature_invalid", "not_canonical", "longest zones"}
+    for item in sorted(missing - seen):
+        bad(f"coverage: records: {item}")
+    if accepted != {"1", "2"}:
+        bad("coverage: a record of each version accepted")
+
+    verdicts: set[str] = set()
+    for s in corpus["gateway_sequences"]:
+        held = None
+        for i, ev in enumerate(s["events"]):
+            got, o, _ = gateway(s, ev["record"], s["device"], keys, m, off)
+            if got == "pass":
+                if held is None or place(o) > place(held["o"]):
+                    late = held and whole(held["o"]["issued_at_ms"]) - whole(o["issued_at_ms"]) > m["regression"]
+                    got = "conflict" if late else "accepted"
+                    if off == "versions_apart" and held and held["o"]["v"] != o["v"]:
+                        got = "accepted"
+                elif off == "versions_apart" and held["o"]["v"] != o["v"]:
+                    got = "accepted"
+                elif place(o) == place(held["o"]):
+                    got = "replayed" if ev["record"] == held["data"] else "conflict"
+                else:
+                    got = "lower_tuple"
+            if got == "accepted":
+                held = {"o": o, "data": ev["record"]}
+            verdicts.add(got)
+            if got != ev["expected"]:
+                bad(f"gateway sequence {s['name']}[{i}]: {got}, corpus says {ev['expected']}")
+    if verdicts != {"accepted", "replayed", "conflict", "lower_tuple"}:
+        bad("coverage: gateway verdicts")
+
+    reasons: set[str] = set()
+    for s in corpus["reader_sequences"]:
+        log: list[dict] = []
+        slots: dict = {}
+        for i, ev in enumerate(s["events"]):
+            where = f"reader sequence {s['name']}[{i}]"
+            if log and ev["reader_ms"] < log[-1]["reader_ms"]:
+                bad(f"{where}: the clock goes back")
+            if ev["event"] == "enrol" and any(e["event"] == "enrol" and e["key"] == ev["key"] for e in log):
+                bad(f"{where}: a key is enrolled once")
+            if ev["event"] == "carry":
+                got, p = judge(log, ev, slots, keys, m, off)
+                reasons.add(got)
+                if got != ev["expected"]:
+                    bad(f"{where}: {got}, corpus says {ev['expected']}")
+                if p:
+                    slots[p["e"]["device"], p["e"]["owner"]] = p
+            log.append(ev)
+            if views(log, slots, ev["reader_ms"], m, off) != ev["projections"]:
+                bad(f"{where}: the projections differ")
+    for reason in sorted(set(m["order"]) - reasons):
+        bad(f"coverage: reader verdict {reason}")
+
+    readings: set[tuple] = set()
+    for c in corpus["zone_readings"]:
+        if c["projection"] is not None and read(c["projection"], m)[0] is not None:
+            bad(f"zone reading {c['name']}: its projection is no record")
+            continue
+        got = zone_reading(c, m, off)
+        readings.add((got["reading"], got.get("currency"), c["subject"]["node"] is None))
+        if got != c["expected"]:
+            bad(f"zone reading {c['name']}: {got}, corpus says {c['expected']}")
+    for r in ("no_zone_named", "reported"):
+        if not {(r, "current", True), (r, "current", False), (r, "stale", False)} <= readings:
+            bad(f"coverage: zone reading {r}")
+    if not {("not_reported", None, True), ("not_reported", None, False)} <= readings:
+        bad("coverage: zone reading not_reported")
+    for sect in ("records", "gateway_sequences", "reader_sequences", "zone_readings"):
+        if len({c["name"] for c in corpus[sect]}) != len(corpus[sect]):
+            bad(f"corpus: a case name repeats in {sect}")
+    return errs
+
+
+# --- mutations --------------------------------------------------------------
+
+MODELS = ["no_zone_limit", "extra_zone_member", "any_zone_id", "any_state", "any_actuation",
+          "provisional_open", "provisional_unestablished", "any_node", "zone_id_unique", "any_order", "in_force_without_binding",
+          "binding_without_in_force", "zones_in_v1", "zones_optional", "any_v", "not_canonical", "no_signature",
+          "either_domain", "versions_apart", "retire_across_owners", "no_size", "no_device", "any_device",
+          "any_purpose", "no_owner", "owner_unless_revoked", "no_revocation", "no_retirement", "uncovering_retires_nothing", "no_future",
+          "reversed_order", "stale_refused", "pair_across_keys", "equal_replaces", "latest_arrival",
+          "revoked_current", "retired_current", "never_ages", "null_is_empty", "host_to_node", "one_zone"]
+
+
+def numbers(texts: dict[str, str]) -> Iterator[tuple[str, dict[str, str]]]:
+    """Each value the model parses from v2's text, altered there."""
+    for old, new in (("at most 12 zone objects", "at most 11 zone objects"),
+                     ("at most 12 zone objects", "at most 13 zone objects"),
+                     ("A-Za-z0-9._:-]{1,128}", "A-Za-z0-9._:-]{1,127}"),
+                     ("A-Za-z0-9._:-]{1,128}", "A-Za-z0-9._:-]{1,129}"),
+                     ("A-Za-z0-9._-]{1,48}", "A-Za-z0-9._-]{1,47}"),
+                     ("A-Za-z0-9._-]{1,48}", "A-Za-z0-9._-]{1,49}"),
+                     ("is 4014\nbytes", "is 4013\nbytes"),
+                     ("The bytes are more than 4096", "The bytes are more than 4000"),
+                     ("The bytes are more than 4096", "The bytes are more than 5000"),
+                     ("it is the ASCII bytes `ori.runtime_posture.v2`", "it is the ASCII bytes `ori.runtime_posture.v1`"),
+                     ("more than 300000 ms after the reader's", "more than 299999 ms after the reader's"),
+                     ("more than 300000 ms after the reader's", "more than 300001 ms after the reader's"),
+                     ("is at most 900000 ms. Otherwise", "is at most 899999 ms. Otherwise"),
+                     ("is at most 900000 ms. Otherwise", "is at most 900001 ms. Otherwise"),
+                     ("`available`, `unestablished` or `unavailable`.", "`available` or `unavailable`."),
+                     ("| `node` | The", "| `firmware_node` | The")):
+        if texts["v2"].count(old) != 1:
+            raise Failure(f"mutation: {old!r} is not in v2.md exactly once")
+        yield f"text {new!r}", {**texts, "v2": texts["v2"].replace(old, new)}
+    for doc, sentence in PINS:
+        loose = r"\s+".join(map(re.escape, sentence.split()))
+        yield f"text without {sentence[:50]!r}", {**texts, doc: re.sub(loose, "", texts[doc])}
+
+
+def corpora(corpus: dict) -> Iterator[tuple[str, dict]]:
+    for i, c in enumerate(corpus["records"]):
+        x = copy.deepcopy(corpus)
+        x["records"][i]["expected"] = "malformed" if c["expected"] == "pass" else "pass"
+        yield f"record {c['name']} flipped", x
+    for sect in ("gateway_sequences", "reader_sequences"):
+        for i, s in enumerate(corpus[sect]):
+            for j, ev in enumerate(s["events"]):
+                x = copy.deepcopy(corpus)
+                target = x[sect][i]["events"][j]
+                if "expected" in ev:
+                    target["expected"] = "accepted" if ev["expected"] != "accepted" else "replayed"
+                    yield f"{sect} {s['name']}[{j}] verdict", x
+                if ev.get("projections"):
+                    y = copy.deepcopy(corpus)
+                    p = y[sect][i]["events"][j]["projections"][0]
+                    p["currency"] = "stale" if p["currency"] == "current" else "current"
+                    yield f"{sect} {s['name']}[{j}] currency", y
+    for i, c in enumerate(corpus["zone_readings"]):
+        x = copy.deepcopy(corpus)
+        x["zone_readings"][i]["expected"]["reading"] = \
+            "no_zone_named" if c["expected"]["reading"] != "no_zone_named" else "not_reported"
+        yield f"zone reading {c['name']}", x
+    for n in corpus["test_keys"]:
+        x = copy.deepcopy(corpus)
+        x["test_keys"][n]["public_key_hex"] = "00" * 32
+        yield f"test key {n}", x
+
+
+def mutations(corpus: dict, m: dict, texts: dict[str, str]) -> int:
+    total, survivors = 0, []
+    for name in MODELS:
+        total += 1
+        if not [e for e in check(corpus, m, name) if not e.startswith("coverage:")]:
+            survivors.append(f"model {name}")
+    for name, x in corpora(corpus):
+        total += 1
+        if not check(x, m):
+            survivors.append(f"corpus {name}")
+    for name, t in numbers(texts):
+        total += 1
+        try:
+            if not check(corpus, build(t)):
+                survivors.append(name)
+        except Failure:
+            pass
+    for s in survivors:
+        print(f"SURVIVED: {s}", file=sys.stderr)
+    print(f"check-runtime-posture-vectors-v2 --mutations: {total - len(survivors)} of {total} mutants refused")
+    return 1 if survivors else 0
+
+
+def main(argv: list[str]) -> int:
+    texts = {k: (ROOT / p).read_text(encoding="utf-8") for k, p in FILES.items()}
+    corpus = json.loads(CORPUS.read_text(encoding="utf-8"))
+    try:
+        m = build(texts)
+        errs = check(corpus, m)
+    except Failure as e:
+        errs = [str(e)]
+    for e in errs:
+        print(f"check-runtime-posture-vectors-v2: {e}", file=sys.stderr)
+    if errs:
+        return 1
+    print(f"check-runtime-posture-vectors-v2: {len(corpus['records'])} records, "
+          f"{len(corpus['gateway_sequences'])} gateway sequences, {len(corpus['reader_sequences'])} reader sequences "
+          f"and {len(corpus['zone_readings'])} zone readings agree; {len(PINS)} sentences pinned")
+    return mutations(corpus, m, texts) if "--mutations" in argv else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

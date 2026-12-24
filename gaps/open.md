@@ -370,8 +370,7 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   did not enter v1. It does not prove wire compatibility or consumer behavior. Before
   events/v2 ratification or implementation, a data vector and independent v1/v2
   consumer checks are mandatory. A host-state Tier C action stays on events/v1 semantics
-  and emits no events/v2 approval record until a resource-scoped approval
-  contract exists.
+  and emits no events/v2 approval record.
 - **Stopped-local evidence counts** ([runtime-health/v3.md](../runtime-health/v3.md)):
   `stopped_local_artifact_count`, `stopped_local_bytes` and
   `oldest_stopped_local_since_ms` are specified with a corpus and a model
@@ -488,15 +487,19 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   the TLS-authenticated response alone. That is authority trust, not signed
   retention proof, and no document may describe it as cryptographic custody
   evidence. Closing it needs a signed acceptance the gateway can verify.
+- **The target of an approval ask** (`ori-runtime`;
+  [tier-c-approval/v2.md](../tier-c-approval/v2.md#scope)): the contract
+  requires every approval ask to name the target the act will use, and the
+  runtime to act on that target or not at all. The runtime's ask for an action
+  outside a commissioned zone does not yet name it, and its WhatsApp ask and
+  LAN proposal summary name none, a commissioned zone included; tracked in `ori-runtime` #1431.
 - **Tier C scope, safe-default intent and proposal integrity** (`ori-runtime`;
   [tier-c-approval/v1.md](../tier-c-approval/v1.md),
   [offline-tokens/v2.md](../offline-tokens/v2.md)):
   - Tier C admission, the offline-tokens/v2 binding and reconciliation apply to
     Tier C actions capable of changing physical state; a generic
     `coap_command` is refused as a Tier C proposal, and `terminate_process`
-    stays at Tier C on the existing approval workflow, its tier unchanged. The
-    general resource-scoped approval contract that would unify the host-state
-    and Tier B workflows is a v2.6.0 item, tracked in `ori-specs`.
+    stays at Tier C on the existing approval workflow, its tier unchanged.
   - A safe default needs a registry capability classified `informational` and
     `safe_default_eligible`: `ActionCapability` gains a consequence class, a
     physical capability is never eligible, an action with no registry entry is
@@ -520,8 +523,8 @@ detached metadata, and the signed digest read. No consumer implements it yet.
     member twice is refused.
   - No v1 token approves any Tier C action, host-state Tier C actions on the
     existing approval workflow included, and a host-state Tier C action has no
-    offline-token approval path until a resource-scoped approval contract
-    defines one. The runtime refuses a v1 token for any Tier C action.
+    offline-token approval path. The runtime refuses a v1 token for any Tier C
+    action.
   - No contract here decides whether a v1 token approves a physical Tier B
     action with `requires_approval`. The runtime refuses one.
 - **Tier C proposals at graceful shutdown** (`ori-runtime`;
@@ -631,6 +634,40 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   declaration to that acceptance. Tracked in `ori-runtime` and
   the device firmware.
 
+## local-interlock/v1 implementation targets
+
+- **Arming a Local Interlock** ([local-interlock/v1.md](../local-interlock/v1.md)):
+  the rule, its author, its evaluation and its manifest entry are defined, and no
+  device arms one. The device firmware has an evaluator that no image calls, and
+  it latches a trip before the relay is written, where the contract latches only an
+  accepted open. Four things are owed before a device arms a rule:
+  a proof of a `firmware_channel` control path, so that such a zone can be in
+  force (`ori-specs` #159); a verifier for the commissioned mapping on the device
+  (the device firmware); a decided way to clear a latched trip (the
+  device firmware); and a signed site declaration that carries the selection.
+  Once a rule arms, commissioned-safety-binding/v3's statement that a device's
+  own writes only de-energise a `firmware_channel` zone
+  ([Change Lifecycle](../commissioned-safety-binding/v3.md#change-lifecycle))
+  becomes false where opening the circuit energises the relay (`ori-specs`).
+- **The first policies** (the device firmware): the contract makes its reviewed
+  release the only author, and no policy is written. The release also owes each
+  policy's statement (the source of its threshold, its supply and equipment, its
+  driver's range, and what it does when the supply is off) and notes that name
+  every policy it changed or withdrew.
+- **Showing the numbers before an approval** (`ori-runtime`): the approver of a
+  manifest that declares a complete rule is shown each rule's numbers and nominal
+  supply before the approval is given.
+- **Reporting a failed open and a refused selection**: no fault code describes
+  either, and the contract states both as limits.
+- **Frequency and temperature rules**: refused, because no direct sensor
+  driver of the device firmware reports either quantity.
+- **Overcurrent and overload rules** (`ori-specs`): refused until a later version
+  defines a release-owned multiplier of the commissioned capacity, after #159.
+- **Accepting the manifest form** (`ori-runtime`, and every other verifier of a
+  device's manifest): the runtime refuses an interlock entry with any member
+  beyond `name`, `channel` and `action`, so it adopts the complete form before any
+  device declares a rule.
+
 ## firmware-mqtt-provisioning/v1 implementation targets
 
 - **Signed transport-identity provisioning**
@@ -726,6 +763,24 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   and alert on sustained measurement loss. Whether a zone should open its
   protected circuit instead is a commissioned property of the load, and no
   binding field or evaluator rule exists to say so.
+
+## safety-profile/v2 implementation targets
+
+- **Firmware readings do not reach the evaluator**
+  ([safety-profile/v2.md](../safety-profile/v2.md#reading-age),
+  `ori-runtime#780`): a zone bound to a firmware channel receives no reading
+  and reports measurement loss. The change that delivers signed device
+  telemetry to evaluation owes, in `ori-runtime`, the withholding of
+  [bridged readings](../safety-profile/v2.md#bridged-readings) at ingest and
+  the [Reading age](../safety-profile/v2.md#reading-age) conditions, with their
+  tests. No vector covers either.
+- **The safety registry reads the wall clock**
+  ([safety-profile/v2.md](../safety-profile/v2.md#reading-age),
+  `ori-runtime`): the registry's clock defaults to Unix time and the runtime
+  passes it no other, while a reading's age bound is measured on
+  `CLOCK_BOOTTIME` or `CLOCK_MONOTONIC`. The change that wires firmware
+  readings in must record receipt on the bound's clock, and also when a
+  binding came into force and when a pair adopted it.
 
 ## commissioned-safety-binding/v1 implementation targets
 

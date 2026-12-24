@@ -1,0 +1,677 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Check local-interlock/vectors/local-interlock-v1.json against the contracts.
+
+Shares no code with scripts/generate-local-interlock-vectors-v1. The refusal
+reasons and their order, the members, the bounds, the tokens and the pinned
+digest are read from local-interlock/v1.md. The manifest's own members are read
+from firmware-telemetry/v1's example. Canonical bytes, hashes and Ed25519
+verification are this script's own.
+
+Held to:
+
+- each manifest: canonical hash and signature reproduce, the key is the disclosed
+  seed's, and everything outside `interlocks` is well formed;
+- each order case gives two neighbouring reasons, and states the first;
+- each accepted case breaks no rule; each refused case breaks exactly the rule
+  its reason names, and no other;
+- each selection: the array a device declares, or the reason it refuses, recomputed
+  from the fixture release's policies, whose digests reproduce;
+- each sequence: every verdict, count, suspension and trip, recomputed from
+  the steps of *Evaluation*;
+- coverage: every reason refused, both directions, every verdict and both forms;
+- firmware-telemetry/v3 names the complete form's members and defers to this contract.
+
+Under --mutations each rule and each evaluation step is altered in turn and must make
+some case disagree, each pinned sentence is inverted and must be refused, and
+corrupted corpora must be refused. A pin guards its own sentence only.
+
+The corpus proves the form and the evaluation. It proves no commissioned
+mapping, relay, fault event or device.
+
+    python3 scripts/check-local-interlock-vectors-v1 [--mutations]
+"""
+
+from __future__ import annotations
+
+import base64
+import copy
+import functools
+import hashlib
+import json
+import math
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "local-interlock" / "v1.md"
+TELEMETRY = ROOT / "firmware-telemetry" / "v3.md"
+TELEMETRY_V1 = ROOT / "firmware-telemetry" / "v1.md"
+CORPUS = ROOT / "local-interlock" / "vectors" / "local-interlock-v1.json"
+
+THREE = {"name", "channel", "action"}
+SITE = ("name", "channel", "relay_channel", "policy")
+SUPPLY = "nominal_supply"
+
+# (sentence as the contract states it, an inversion that must be refused)
+PINS = (
+    ("**An absent or refused policy means no interlock is armed, never a default threshold.** The same holds for a "
+     "selection and for a rule.", "**An absent or refused policy is replaced by a default threshold.**"),
+    ("**A device never authorises its own safety parameters.**", "**A device may author its own safety parameters.**"),
+    ("**One refused rule or selection disarms the whole set.**", "**One refused rule is skipped.**"),
+    ("**The device firmware's reviewed release is the only author of an interlock policy.**",
+     "**The site is the author of an interlock policy.**"),
+    ("A site supplies no number.", "A site may supply a number."),
+    ("**Nothing a device receives carries a parameter.**", "**A device may receive a parameter.**"),
+    ("**This version defines no way to deliver a selection.** No network message, ordinary configuration or operator "
+     "input carries one.", "**A network message may carry a selection.**"),
+    ("It never takes the policy that now has the same `id`.", "It takes the policy that now has the same `id`."),
+    ("**Every other quantity is refused**, as `interlock_quantity_unsupported`:", "**Every other quantity is accepted**:"),
+    ("In this version that is an AC RMS voltage,", "In this version that is any voltage,"),
+    ("**The rule becomes tripped only when the relay driver accepts the open.** If the open fails, the rule is not tripped and "
+     "its count stays at `consecutive_required`, so the next violating sample while the device is orphaned gives `trip` again.",
+     "**The rule becomes tripped before the relay is written.**"),
+    ("**A failed read suspends the rule and clears the count.**", "**A failed read changes nothing.**"),
+    ("A failed open signs none.", "A failed open signs one."),
+    ("**The latch is the rule's, not the circuit's.** A tripped rule refuses no later close and does not open again, so after a "
+     "commanded close it gives no protection until the trip is cleared.", "**The latch is the circuit's.**"),
+    ("A failure of this check arms nothing and has no reason in this version.", "A failure of this check is ignored."),
+    ("An early development image may still act on a compiled threshold that no manifest shows.", "It acts on no threshold."),
+    ("says that the rule was suspended when it was signed, because its last scheduled sample was not valid: not finite, out of "
+     "range, or no value from the read.", "says that the sensor failed."),
+    ("**The absence of an interlock fault proves nothing**", "**The absence of an interlock fault proves that none occurred**"),
+    ("The device tries again on the next violating sample while it is orphaned.", "The device never tries again."),
+    ("**A refused selection looks like none**, and so does a failed mapping check.", "**A refused selection is reported**, and so is a failed mapping check."),
+    ("Where a selection and the policies are compiled together, an unknown policy fails the build as well.",
+     "An unknown policy never fails a build."),
+    ("- **A signed site declaration** that carries the selection.", "- A selection."),
+    ("The notes of a release name every policy it changed or withdrew.", "The notes of a release name no policy."),
+    ("The approval names the `capability_hash` it covers.", "The approval names the device."),
+    ("`nominal_supply` is greater than zero, inside the validity range, and does not itself violate the threshold.", "It is for information."),
+    ("For a manifest that declares a rule in the complete form, each rule's numbers, direction and nominal supply are shown to the "
+     "approver before the approval is given, not only its policy's `id`.", "The policy's `id` is shown to the approver."),
+    ("**No device arms a rule yet.**", "**A device may arm a rule.**"),
+    ("**The manifest declares exactly the armed set.**", "**The manifest declares the requested set.**"),
+    ("On the side that trips, the threshold is strictly inside: `threshold < valid_max` for `above`, and "
+     "`valid_min < threshold` for `below`.", "The threshold may equal either bound."),
+    ("A sample violates when `value > threshold` for `above`, and when `value < threshold` for `below`. "
+     "Equality does not violate.", "A sample violates when `value >= threshold`."),
+    ("**The rule was suspended.** It is no longer, and the verdict is `recovered`. This sample is not compared and "
+     "does not count.", "**The rule was suspended.** It is no longer, and the sample is compared."),
+    ("The count returns to zero. If the rule was not suspended it becomes suspended, and the verdict is `input_fault`. "
+     "Otherwise the verdict is `none`.", "The count is kept, and the verdict is `input_fault`."),
+    ("The count rises by one, and stops at `consecutive_required`.", "The count rises by one."),
+    ("Suspension and recovery do not clear it, and neither does a safe reading.", "A safe reading clears it."),
+    ("names a member of the manifest's `channels` whose `source` is not `foreign_device`.",
+     "names a member of the manifest's `channels`."),
+    ("The threshold and the range are in the `unit` of the manifest channel the rule reads, and the policy names the same unit.",
+     "The threshold and the range are in SI units."),
+    ("and always written with a fractional part, so `30.0` and never `30`.", "written in any form."),
+    ("a consumer treats a device that carries it as one with no Local Interlock.",
+     "a consumer treats a device that carries it as protected."),
+    ("A device signs `interlock_tripped` only when its relay driver accepted the open.",
+     "A device signs `interlock_tripped` on every trip."),
+    ("Each is judged over the whole array before the next.", "They are judged in any order."),
+)
+
+
+class Failure(Exception):
+    pass
+
+
+def flat(text: str) -> str:
+    return " ".join(text.split())
+
+
+def section(text: str, heading: str) -> str:
+    start = text.find("\n" + heading + "\n")
+    if start < 0:
+        raise Failure(f"section {heading!r} is missing")
+    level = len(heading) - len(heading.lstrip("#"))
+    end = re.search(r"\n#{2,%d} " % level, text[start + len(heading) + 1:])
+    return text[start:] if end is None else text[start:start + len(heading) + 1 + end.start()]
+
+
+def one(pattern: str, text: str, what: str) -> re.Match:
+    found = re.findall(pattern, text)
+    if len(found) != 1:
+        raise Failure(f"the contract states {what} {len(found)} times")
+    return re.search(pattern, text)
+
+
+def model(contract: str) -> dict:
+    """The rule as the contract states it."""
+    words = flat(contract)
+    for sentence, _ in PINS:
+        if words.count(sentence) != 1:
+            raise Failure(f"pinned sentence is gone or repeated: {sentence[:60]!r}")
+    rule = section(contract, "## The Rule")
+    example = json.loads(re.search(r"```json\n(.*?)\n```", rule, re.DOTALL).group(1))
+    table = re.split(r"\n\n(?!\|)", rule[rule.index("| Member |"):])[0]
+    named = {m for row in table.splitlines()[2:] for m in re.findall(r"`([a-z_]+)`", row.split("|")[1])}
+    if named != set(example):
+        raise Failure("the member table and the example name different members")
+    kind = one(r"A rule reads a channel whose `sensor_type` is `([a-z]+)` and whose `unit` is `([a-z]+)`, and no other\.",
+               flat(section(contract, "### Quantities")), "the quantity").groups()
+    one(r"`policy` \| object \| Exactly `id` and `digest`\. `id` has the grammar of `name`\. `digest` is `sha256:` and 64 "
+        r"lowercase hex characters\.", rule, "a policy reference's grammar")
+    listed = re.search(r"exactly these members: (.*?)\. Its", flat(section(contract, "### The policy")))
+    document = set(re.findall(r"`([a-z_]+)`", listed.group(1))) if listed else set()
+    if document != (set(example) - {*SITE}) | {"id", "sensor_type", "unit"}:
+        raise Failure("the policy's members are not the entry's parameters with id, sensor_type and unit")
+    unknown = one(r"by both `id` and `digest`, as `(interlock_[a-z_]+)`", flat(section(contract, "### The selection")),
+                  "the unknown policy reason").group(1)
+    count = one(r"`consecutive_required` \| integer \| `(\d+)` to `(\d+)`", rule, "the count's bounds")
+    length = one(r"`name` \| string \| (\d+) to (\d+) characters of `A`–`Z`, `a`–`z`, `0`–`9`, `\.`, `_` and `-`", rule,
+                 "a name's grammar")
+    channel = one(r"`channel` \| string \| The manifest channel the rule reads: (\d+) to (\d+) characters of the same alphabet\.",
+                  rule, "a channel's grammar")
+    zone = one(r"zero or of magnitude in `\[(\S+), (\S+)\)`", flat(rule), "the number zone")
+    refusals = section(contract, "### Refusals")
+    reasons = re.findall(r"^\| `(interlock_[a-z_]+)` \|", refusals, re.MULTILINE)
+    most = int(one(r"A manifest carries at most (\d+) rules\.", flat(rule), "the most rules").group(1))
+    if int(one(r"carries more than (\d+) rules", refusals, "the most rules in Refusals").group(1)) != most:
+        raise Failure("the most rules is stated twice, differently")
+    return {
+        "example": example, "members": set(example), "kind": kind, "unknown": unknown, "reasons": reasons, "most": most,
+        "count": (int(count.group(1)), int(count.group(2))),
+        "name": re.compile(r"[A-Za-z0-9._-]{%s,%s}" % length.groups()),
+        "channel": re.compile(r"[A-Za-z0-9._-]{%s,%s}" % channel.groups()),
+        "zone": (float(zone.group(1)), float(zone.group(2))),
+        "action": one(r"`action` \| string \| `([a-z_]+)`, and no other value\.", rule, "the action").group(1),
+        "directions": set(one(r"`trip_when` \| string \| `([a-z]+)` or `([a-z]+)`\.", rule, "the directions").groups()),
+        "digest": one(r"Its SHA-256 is `([0-9a-f]{64})`", words, "the corpus digest").group(1),
+    }
+
+
+# --- canonical bytes and Ed25519, this script's own -------------------------
+
+def canon(value: object) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        text = repr(value)
+        if "e" in text or "n" in text:
+            raise Failure(f"{text} is outside the canonical zone")
+        return text
+    if isinstance(value, str):
+        if not re.fullmatch(r"[ !#-\[\]-~]*", value):
+            raise Failure("a corpus string needs escaping")
+        return f'"{value}"'
+    if isinstance(value, list):
+        return "[" + ",".join(canon(v) for v in value) + "]"
+    return "{" + ",".join(f"{canon(k)}:{canon(value[k])}" for k in sorted(value)) + "}"
+
+
+P = 2**255 - 19
+L = 2**252 + 27742317777372353535851937790883648493
+D = -121665 * pow(121666, P - 2, P) % P
+
+
+def _add(a: tuple, b: tuple) -> tuple:
+    """Extended coordinates (X, Y, Z, T), so an addition needs no inversion."""
+    e, f = (a[1] - a[0]) * (b[1] - b[0]), (a[1] + a[0]) * (b[1] + b[0])
+    g, h = 2 * D * a[3] * b[3], 2 * a[2] * b[2]
+    w, x, y, z = f - e, h - g, h + g, f + e
+    return (w * x % P, y * z % P, x * y % P, w * z % P)
+
+
+def _mul(n: int, point: tuple) -> tuple:
+    out = (0, 1, 1, 0)
+    while n:
+        if n & 1:
+            out = _add(out, point)
+        point = _add(point, point)
+        n >>= 1
+    return out
+
+
+def _decode(raw: bytes) -> tuple:
+    y = int.from_bytes(raw, "little")
+    sign, y = y >> 255, y & (2**255 - 1)
+    xx = (y * y - 1) * pow(D * y * y + 1, P - 2, P) % P
+    x = pow(xx, (P + 3) // 8, P)
+    if (x * x - xx) % P:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    if y >= P or (x * x - xx) % P:
+        raise Failure("a point is not on the curve")
+    x = P - x if x & 1 != sign else x
+    return (x, y, 1, x * y % P)
+
+
+BASE = _decode((4 * pow(5, P - 2, P) % P).to_bytes(32, "little"))
+
+
+def _encode(point: tuple) -> bytes:
+    inverse = pow(point[2], P - 2, P)
+    x, y = point[0] * inverse % P, point[1] * inverse % P
+    return (y | (x & 1) << 255).to_bytes(32, "little")
+
+
+@functools.lru_cache(maxsize=None)
+def public_of(seed: bytes) -> bytes:
+    a = int.from_bytes(hashlib.sha512(seed).digest()[:32], "little")
+    return _encode(_mul(a & (2**254 - 8) | 2**254, BASE))
+
+
+@functools.lru_cache(maxsize=None)
+def verifies(key: bytes, message: bytes, signature: bytes) -> bool:
+    r, s = signature[:32], int.from_bytes(signature[32:], "little")
+    if len(signature) != 64 or s >= L:
+        return False
+    h = int.from_bytes(hashlib.sha512(r + key + message).digest(), "little") % L
+    return _encode(_mul(s, BASE)) == _encode(_add(_decode(r), _mul(h, _decode(key))))
+
+
+# --- the rules --------------------------------------------------------------
+
+def policy_digest(entry: dict, channel: dict) -> str:
+    """The digest of the policy an entry states, read back from the entry and its channel."""
+    document = {k: v for k, v in entry.items() if k not in SITE}
+    document |= {"id": entry["policy"]["id"], "sensor_type": channel["sensor_type"], "unit": channel["unit"]}
+    return "sha256:" + hashlib.sha256(canon(document).encode()).hexdigest()
+
+
+def reference(value: object, m: dict, off: str) -> bool:
+    if off == "policy":
+        return True
+    return (isinstance(value, dict) and set(value) == {"id", "digest"} and all(isinstance(v, str) for v in value.values())
+            and m["name"].fullmatch(value["id"]) is not None and re.fullmatch(r"sha256:[0-9a-f]{64}", value["digest"]) is not None)
+
+
+def well_formed(entry: object, m: dict, off: str) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    if set(entry) == THREE:
+        return all(isinstance(entry[k], str) and entry[k] for k in THREE)
+    if set(entry) != m["members"] and off != "members":
+        return False
+
+    def number(value: object) -> bool:
+        if off == "number_type":
+            return True
+        low, high = m["zone"]
+        return type(value) is float and math.isfinite(value) and (value == 0 or low <= abs(value) < high)
+
+    def name(value: object) -> bool:
+        return isinstance(value, str) and (off == "name" or m["name"].fullmatch(value) is not None)
+
+    low, high = m["count"]
+    count = entry.get("consecutive_required")
+    channel = entry.get("channel")
+    return (name(entry.get("name")) and name(entry.get("relay_channel"))
+            and (off == "channel" or isinstance(channel, str) and m["channel"].fullmatch(channel) is not None)
+            and reference(entry.get("policy"), m, off)
+            and (off == "strings" or isinstance(entry.get("action"), str))
+            and (off == "direction" or entry.get("trip_when") in [*m["directions"]])
+            and all(number(entry.get(k)) for k in ("threshold", "valid_min", "valid_max", SUPPLY))
+            and (off == "count" or (type(count) is int and low <= count <= high)))
+
+
+def supplied(rule: dict, off: str) -> bool:
+    try:
+        value, low, trip, high = rule[SUPPLY], rule["valid_min"], rule["threshold"], rule["valid_max"]
+        violates = value > trip if rule["trip_when"] == "above" else value < trip
+        # An inverted or misplaced range is refused as a range, before the supply is judged.
+        return not low <= trip <= high or (off == "supply_positive" or value > 0) and (off == "supply_range" or low <= value <= high) and (off == "supply_side" or not violates)
+    except (KeyError, TypeError):
+        return True
+
+
+def select(case: dict, release: dict, m: dict, off: str = "") -> tuple:
+    """What a device holding `release` declares for a selection, and why it refuses."""
+    for chosen in case["selections"]:
+        if off == "array_order" and chosen["policy"]["digest"] not in release:
+            return [], m["unknown"]
+        texts, channel = [chosen.get(k) for k in ("name", "relay_channel")], chosen.get("channel")
+        if ((set(chosen) != {*SITE} and off != "selection_members") or not reference(chosen.get("policy"), m, "")
+                or not all(isinstance(t, str) and m["name"].fullmatch(t) for t in texts if t is not None)
+                or not isinstance(channel, str) or not m["channel"].fullmatch(channel)):
+            return [], "interlock_malformed"
+    built = []
+    for chosen in case["selections"]:
+        held = release.get(chosen["policy"]["digest"])
+        if off == "by_id_alone":
+            held = next((p for p in release.values() if p["id"] == chosen["policy"]["id"]), None)
+        if held is None or (held["id"] != chosen["policy"]["id"] and off != "by_digest_alone"):
+            if off == "skip_unknown":
+                continue
+            return [], m["unknown"]
+        built.append({**chosen, **{k: v for k, v in held.items() if k not in ("id", "sensor_type", "unit")}})
+    found = broken({"interlocks": built, "channels": case["channels"], "actions": case["actions"]}, m)
+    first = next((r for r in m["reasons"] if r in found), None)
+    return ([] if first else built), first
+
+
+def broken(manifest: dict, m: dict, off: str = "") -> set:
+    """Every reason the manifest gives, not only the first."""
+    entries = manifest["interlocks"]
+    out = set()
+    bad = [e for e in entries if not well_formed(e, m, off)]
+    forms = {set(e) == THREE for e in entries if e not in bad}
+    if bad or (len(forms) > 1 and off != "mixed"):
+        out.add("interlock_malformed")
+    rules = [e for e in entries if e not in bad and set(e) != THREE]
+    if any(r.get("action") != m["action"] for r in rules):
+        out.add("interlock_action_not_open")
+    if len(rules) > m["most"]:
+        out.add("interlock_count_exceeded")
+    if len({r.get("name") for r in rules}) != len(rules):
+        out.add("interlock_name_duplicate")
+    channels = {c["channel"]: c for c in manifest["channels"]}
+    named: dict = {}
+    local = {a["channel"] for a in manifest["actions"]
+             if (a["action"] == m["action"] or off == "declared_action")
+             and (a["authority"] == "local_interlock_only" or off == "declared_authority")}
+    for r in rules:
+        try:
+            low, trip, high = r["valid_min"], r["threshold"], r["valid_max"]
+            if not low <= trip <= high and off != "range":
+                out.add("interlock_range_invalid")
+            if off != "strict" and ((r["trip_when"] == "above" and trip == high) or (r["trip_when"] == "below" and trip == low)):
+                out.add("interlock_range_invalid")
+        except (KeyError, TypeError):
+            pass
+        try:
+            if named.setdefault(r["policy"]["id"], r["policy"]["digest"]) != r["policy"]["digest"] and off != "one_id":
+                out.add("interlock_policy_mismatch")
+        except (KeyError, TypeError):
+            pass
+        channel = channels.get(r.get("channel"))
+        if channel is None:
+            out.add("interlock_channel_unknown")
+        else:
+            if channel["source"] == "foreign_device":
+                out.add("interlock_channel_bridged")
+            if (channel["sensor_type"], channel["unit"]) != m["kind"]:
+                out.add("interlock_quantity_unsupported")
+            elif not supplied(r, off):
+                out.add("interlock_nominal_supply_invalid")
+            try:
+                if policy_digest(r, channel) != r["policy"]["digest"] and off != "digest":
+                    out.add("interlock_policy_mismatch")
+            except (KeyError, TypeError, Failure):
+                pass
+        if r.get("relay_channel") not in local:
+            out.add("interlock_action_undeclared")
+    return out - {off}
+
+
+def replay(rule: dict, steps: list, off: str = "") -> list:
+    """Verdict, count, suspended and tripped after each sample and any open it causes."""
+    count, suspended, tripped, out = 0, False, False, []
+    need, above = rule["consecutive_required"], rule["trip_when"] == "above"
+    for step in steps:
+        verdict = "none"
+        if step["value"] is None and off == "failed_read_skipped":
+            out.append((verdict, count, suspended, tripped))
+            continue
+        value = math.nan if step["value"] is None else float(step["value"])
+        inside = rule["valid_min"] <= value <= rule["valid_max"]
+        if off == "open_range":
+            inside = rule["valid_min"] < value < rule["valid_max"]
+        if off == "finite_only":
+            inside = math.isfinite(value)
+        beyond = value > rule["threshold"] if above else value < rule["threshold"]
+        if off == "equality":
+            beyond = beyond or value == rule["threshold"]
+        if off == "direction_ignored":
+            beyond = value > rule["threshold"]
+        if not inside:
+            count = count if off == "suspension_keeps_count" else 0
+            if not suspended or off == "fault_every_sample":
+                verdict = "input_fault"
+            suspended = True
+            tripped = tripped and off != "suspension_clears_trip"
+        elif suspended and off != "recovery_compared":
+            suspended, verdict = False, "recovered"
+        elif tripped and off != "unlatched":
+            pass
+        elif not beyond:
+            suspended = False
+            count = count if off == "safe_keeps_count" else 0
+            tripped = False
+        else:
+            suspended = False
+            if step["orphaned"] or off != "supervised_not_counted":
+                count = count + 1 if off == "count_unbounded" else min(count + 1, need)
+            if count >= need and (step["orphaned"] or off == "orphan_ignored"):
+                tripped, verdict = step["open_accepted"] is True or off == "failed_open_latches", "trip"
+        out.append((verdict, count, suspended, tripped))
+    return out
+
+
+SELECT_OFF = ("selection_members", "by_id_alone", "by_digest_alone", "skip_unknown", "array_order")
+RULES_OFF = ("policy", "one_id", "digest", "supply_positive", "supply_range", "supply_side", "interlock_quantity_unsupported",
+             "interlock_nominal_supply_invalid", "interlock_policy_mismatch", "members", "number_type", "name", "channel", "strings", "direction", "count", "mixed", "range", "strict",
+             "declared_action", "declared_authority", "interlock_action_not_open", "interlock_count_exceeded",
+             "interlock_name_duplicate", "interlock_channel_unknown", "interlock_channel_bridged",
+             "interlock_action_undeclared")
+STEPS_OFF = ("open_range", "finite_only", "equality", "direction_ignored", "suspension_keeps_count", "fault_every_sample",
+             "suspension_clears_trip", "recovery_compared", "unlatched", "safe_keeps_count", "supervised_not_counted",
+             "count_unbounded", "orphan_ignored",
+             "failed_open_latches", "failed_read_skipped")
+
+
+def pair(m: dict, reason: str) -> list:
+    """The stated reason and the one after it."""
+    at = m["reasons"].index(reason)
+    return m["reasons"][at:at + 2]
+
+
+def judge(doc: dict, m: dict, off: str = "") -> list:
+    wrong = []
+    for case in doc["cases"]:
+        if broken(case["message"]["manifest"], m, off):
+            wrong.append(case["name"])
+    for case in doc["reject_cases"]:
+        if broken(case["message"]["manifest"], m, off) != {case["reason"]}:
+            wrong.append(case["name"])
+    for case in doc["order_cases"]:
+        found = broken(case["message"]["manifest"], m, off)
+        if [r for r in m["reasons"] if r in found] != pair(m, case["reason"]):
+            wrong.append(case["name"])
+    release = {p["digest"]: p["policy"] for p in doc["release_policies"]}
+    for case in doc["selections"]:
+        if select(case, release, m, off) != (case["interlocks"], case["reason"]):
+            wrong.append(case["name"])
+    for case in doc["evaluations"]:
+        stated = [(s["verdict"], s["count"], s["suspended"], s["tripped"]) for s in case["steps"]]
+        if replay(case["rule"], case["steps"], off) != stated:
+            wrong.append(case["name"])
+    return wrong
+
+
+# --- the corpus -------------------------------------------------------------
+
+def envelope(doc: dict, m: dict, v1: str) -> None:
+    """Hashes, signatures, and everything outside `interlocks`."""
+    context = doc["verifier_context"]
+    key = public_of(bytes.fromhex(doc["test_seed_hex"]))
+    if base64.b64encode(key).decode() != doc["public_key_b64"] or doc["public_key_b64"] != context["public_key_b64"]:
+        raise Failure("the public key is not the disclosed seed's")
+    example = json.loads(re.search(r"```json\n(\{\n  \"manifest\".*?)\n```", v1, re.DOTALL).group(1))["manifest"]
+    names = [c["name"] for part in ("cases", "reject_cases", "order_cases", "selections", "evaluations") for c in doc[part]]
+    if len(set(names)) != len(names):
+        raise Failure("two cases share a name")
+    for case in doc["cases"] + doc["reject_cases"] + doc["order_cases"]:
+        message, name = case["message"], case["name"]
+        body = message["manifest"]
+        raw = canon(body).encode()
+        if set(message) != {"manifest", "manifest_hash", "signature"}:
+            raise Failure(f"{name}: message members")
+        if message["manifest_hash"] != "sha256:" + hashlib.sha256(raw).hexdigest():
+            raise Failure(f"{name}: manifest_hash")
+        if not verifies(key, raw, base64.b64decode(message["signature"].removeprefix("ed25519:"), validate=True)):
+            raise Failure(f"{name}: signature")
+        if set(body) != set(example) or body["device_id"] != context["device_id"] or body["public_key_b64"] != context["public_key_b64"]:
+            raise Failure(f"{name}: manifest members or anchor")
+        roles = {"bridged" if c["source"] == "foreign_device" else "metering" for c in body["channels"]}
+        roles |= {"actions"} if body["actions"] else set()
+        if len(roles) < 2 and body["device_mode"] != "sensor_node" or len(roles) > 1 and body["device_mode"] != "mixed":
+            raise Failure(f"{name}: device_mode")
+        for c in body["channels"]:
+            bridged = {"controller_profile"} if c["source"] == "foreign_device" else set()
+            if set(c) != set(example["channels"][0]) | bridged:
+                raise Failure(f"{name}: channel members")
+        if any(set(a) != set(example["actions"][0]) for a in body["actions"]):
+            raise Failure(f"{name}: action members")
+    ids = [p["policy"]["id"] for p in doc["release_policies"]]
+    if len(set(ids)) != len(ids):
+        raise Failure("the fixture release holds two policies with one id")
+    for held in doc["release_policies"]:
+        document = held["policy"]
+        if (document["sensor_type"], document["unit"]) != m["kind"] or set(document) != (m["members"] - {*SITE}) | {"id", "sensor_type", "unit"}:
+            raise Failure(f"{document['id']}: not a policy")
+        if held["digest"] != "sha256:" + hashlib.sha256(canon(document).encode()).hexdigest():
+            raise Failure(f"{document['id']}: digest")
+    for case in doc["evaluations"]:
+        if not well_formed(case["rule"], m, ""):
+            raise Failure(f"{case['name']}: the rule is malformed")
+        if any((s["verdict"] == "trip") != isinstance(s["open_accepted"], bool) for s in case["steps"]):
+            raise Failure(f"{case['name']}: open_accepted is stated for a trip and for nothing else")
+
+
+def coverage(doc: dict, m: dict) -> None:
+    if {c["reason"] for c in doc["reject_cases"]} != set(m["reasons"]):
+        raise Failure("the refused cases and the contract's reasons differ")
+    if [c["reason"] for c in doc["order_cases"]] != m["reasons"][:-1]:
+        raise Failure("the order cases do not walk the contract's order")
+    if {s["open_accepted"] for c in doc["evaluations"] for s in c["steps"]} != {None, True, False}:
+        raise Failure("an accepted or a failed open is never shown")
+    refused = {c["reason"] for c in doc["selections"]}
+    if not {None, m["unknown"], "interlock_malformed"} <= refused or not refused <= {None, m["unknown"], *m["reasons"]}:
+        raise Failure("the selections do not show an acceptance, an unknown policy and a malformed selection")
+    unsupported = {c["sensor_type"] for case in doc["reject_cases"] if case["reason"] == "interlock_quantity_unsupported"
+                   for c in case["message"]["manifest"]["channels"]}
+    if not {"current", "power", "frequency", "temperature"} <= unsupported:
+        raise Failure("a quantity the contract names is never refused")
+    if {c["rule"]["trip_when"] for c in doc["evaluations"]} != m["directions"]:
+        raise Failure("a direction is never evaluated")
+    if {s["verdict"] for c in doc["evaluations"] for s in c["steps"]} != {"none", "trip", "input_fault", "recovered"}:
+        raise Failure("a verdict is never reached")
+    if {set(e) == THREE for c in doc["cases"] for e in c["message"]["manifest"]["interlocks"]} != {True, False}:
+        raise Failure("a form is never accepted")
+
+
+def telemetry(text: str, m: dict) -> None:
+    entry = section(text, "### Interlock Entries")
+    if set(re.findall(r"`([a-z_]+)`", entry[entry.index("**complete form**"):entry.index("That contract owns")])) != m["members"] - THREE:
+        raise Failure("firmware-telemetry/v3 names other members for the complete form")
+    if "(../local-interlock/v1.md#refusals)" not in section(text, "### Manifest Validation"):
+        raise Failure("firmware-telemetry/v3 does not adopt the refusals")
+
+
+def check(contract: str, raw: bytes, v3: str, v1: str) -> dict:
+    m = model(contract)
+    if hashlib.sha256(raw).hexdigest() != m["digest"]:
+        raise Failure("the corpus digest is not the one the contract pins")
+    doc = json.loads(raw)
+    envelope(doc, m, v1)
+    if policy_digest(m["example"], {"sensor_type": "voltage", "unit": "volt"}) != m["example"]["policy"]["digest"]:
+        raise Failure("the contract's example does not carry the digest of its own policy")
+    coverage(doc, m)
+    telemetry(v3, m)
+    wrong = judge(doc, m)
+    if wrong:
+        raise Failure(f"cases disagree with the contract: {wrong}")
+    return doc
+
+
+def mutations(contract: str, doc: dict, v3: str, v1: str) -> int:
+    m, survivors, ran = model(contract), [], 0
+
+    def refused(what: str, act) -> None:
+        nonlocal ran
+        ran += 1
+        try:
+            act()
+        except Failure:
+            return
+        survivors.append(what)
+
+    for off in RULES_OFF + SELECT_OFF + STEPS_OFF:
+        ran += 1
+        if not judge(doc, m, off):
+            survivors.append(off)
+    words = flat(contract)
+    for sentence, inversion in PINS:
+        pattern = r"\s+".join(re.escape(w) for w in sentence.split())
+        mutant = re.sub(pattern, lambda _: inversion, contract)
+        if flat(mutant) == words:
+            raise Failure(f"mutation changed nothing: {sentence[:50]!r}")
+        refused(f"pin {sentence[:50]!r}", lambda: model(mutant))
+
+    def corpus_mutant(what: str, change) -> None:
+        bad = copy.deepcopy(doc)
+        change(bad)
+        text = contract.replace(m["digest"], hashlib.sha256(json.dumps(bad).encode()).hexdigest())
+        refused(what, lambda: check(text, json.dumps(bad).encode(), v3, v1))
+
+    def text_mutant(what: str, old: str, new: str) -> None:
+        if contract.count(old) != 1:
+            raise Failure(f"mutation anchor {old!r} appears {contract.count(old)} times")
+        refused(what, lambda: check(contract.replace(old, new), CORPUS.read_bytes(), v3, v1))
+
+    corpus_mutant("signature corrupted", lambda d: d["cases"][2]["message"].update(signature=d["cases"][3]["message"]["signature"]))
+    corpus_mutant("hash corrupted", lambda d: d["cases"][2]["message"].update(manifest_hash="sha256:" + "0" * 64))
+    corpus_mutant("threshold altered after signing",
+                  lambda d: d["cases"][2]["message"]["manifest"]["interlocks"][0].update(threshold=31.0))
+    corpus_mutant("another seed", lambda d: d.update(test_seed_hex="41" * 32))
+    corpus_mutant("reason relabelled", lambda d: d["reject_cases"][-1].update(reason="interlock_malformed"))
+    corpus_mutant("refusal accepted", lambda d: d["cases"].append({**d["reject_cases"].pop(), "reason": None}))
+    corpus_mutant("verdict altered", lambda d: d["evaluations"][0]["steps"][2].update(verdict="none"))
+    corpus_mutant("bridged refusal dropped", lambda d: d.update(
+        reject_cases=[c for c in d["reject_cases"] if c["reason"] != "interlock_channel_bridged"]))
+    corpus_mutant("policy number altered", lambda d: d["release_policies"][0]["policy"].update(threshold=31.0))
+    corpus_mutant("selection reason altered", lambda d: d["selections"][2].update(reason="interlock_malformed"))
+    corpus_mutant("selection array altered", lambda d: d["selections"][1]["interlocks"].pop())
+    corpus_mutant("order reason altered", lambda d: d["order_cases"][3].update(reason="interlock_range_invalid"))
+    corpus_mutant("failed open relabelled", lambda d: next(
+        s for c in d["evaluations"] for s in c["steps"] if s["open_accepted"] is False).update(open_accepted=True))
+    text_mutant("another quantity", "`sensor_type` is `voltage`", "`sensor_type` is `current`")
+    text_mutant("reasons reordered", "| `interlock_count_exceeded` | The manifest carries more than 8 rules |\n"
+                "| `interlock_name_duplicate` | Two rules have one `name` |\n",
+                "| `interlock_name_duplicate` | Two rules have one `name` |\n"
+                "| `interlock_count_exceeded` | The manifest carries more than 8 rules |\n")
+    text_mutant("the example altered", '"threshold": 30.0', '"threshold": 31.0')
+    text_mutant("name length", "1 to 31 characters", "1 to 32 characters")
+    text_mutant("channel length", "1 to 48 characters", "1 to 49 characters")
+    text_mutant("count floor", "`1` to `255`", "`0` to `255`")
+    text_mutant("count ceiling", "`1` to `255`", "`1` to `256`")
+    text_mutant("most rules", "carries at most 8 rules", "carries at most 9 rules")
+    text_mutant("reason renamed", "| `interlock_channel_bridged` |", "| `interlock_channel_foreign` |")
+    text_mutant("direction renamed", "| `above` or `below`.", "| `over` or `below`.")
+    refused("telemetry member dropped", lambda: telemetry(v3.replace("  `relay_channel`, `policy`,", "  `policy`,"), m))
+    refused("telemetry refusals dropped", lambda: telemetry(v3.replace("(../local-interlock/v1.md#refusals)", "()"), m))
+    if survivors:
+        raise Failure(f"mutations survived: {survivors}")
+    return ran
+
+
+def main() -> int:
+    if sys.argv[1:] not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    contract, v3, v1 = (p.read_text(encoding="utf-8") for p in (CONTRACT, TELEMETRY, TELEMETRY_V1))
+    try:
+        doc = check(contract, CORPUS.read_bytes(), v3, v1)
+        print(f"local-interlock/v1: {len(doc['cases'])} accepted, {len(doc['reject_cases'])} refused, "
+              f"{len(doc['order_cases'])} in order, {len(doc['selections'])} selections and "
+              f"{len(doc['evaluations'])} sequences agree with the contract")
+        if sys.argv[1:]:
+            print(f"local-interlock/v1: {mutations(contract, doc, v3, v1)} mutations, all refused")
+    except Failure as failure:
+        print(f"local-interlock/v1: {failure}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

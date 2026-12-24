@@ -1,0 +1,342 @@
+#!/usr/bin/env python3
+"""Check the actuator-platform-qualification/v1 corpus against its contract.
+
+The vocabularies and platform fields are read from v1.md. Every table is judged
+by a grammar written here, which lists every defect it finds, so a refused
+table is shown to have exactly one, and the one its name declares. It shares no
+code with the generator.
+
+    python3 scripts/check-actuator-platform-qualification-vectors-v1
+    python3 scripts/check-actuator-platform-qualification-vectors-v1 --mutations
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+from collections.abc import Callable
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+HERE = ROOT / "actuator-platform-qualification"
+CONTRACT = HERE / "v1.md"
+CORPUS = HERE / "qualification-vectors-v1.json"
+
+# The defect each refused table must have, and no other.
+DEFECTS = {
+    "version_two": "v", "version_is_a_boolean": "v", "version_is_a_float": "v",
+    "unknown_table_member": "table members", "qualifications_absent": "table members",
+    "qualifications_is_an_object": "qualifications", "entry_is_a_string": "entry",
+    "unknown_entry_member": "entry members", "entry_member_absent": "entry members",
+    "id_empty": "id", "id_repeated": "id repeated",
+    "firmware_backend": "backend", "backend_is_an_array": "backend",
+    "platform_repeated": "platform repeated", "platform_field_absent": "platform members",
+    "reset_class_in_the_platform": "platform members",
+    "platform_field_empty": "platform kernel", "platform_field_is_null": "platform kernel",
+    "record_digest_absent": "record members", "unknown_record_member": "record members",
+    "record_digest_uppercase": "record sha256", "record_digest_without_prefix": "record sha256",
+    "record_path_empty": "record path",
+    "results_empty": "results", "result_repeated": "result repeated",
+    "unknown_mode": "mode", "loss_of_coil_power": "mode", "mode_is_an_object": "mode",
+    "reset_without_a_class": "result members", "reset_class_on_another_mode": "result members",
+    "result_member_absent": "result members", "unknown_result_member": "result members",
+    "reset_class_empty": "reset_class",
+    "pin_is_a_boolean": "gpio_pin", "pin_is_a_string": "gpio_pin",
+    "held_level_is_a_coil_state": "held_level", "unknown_output": "output",
+}
+ACCEPTED = {"table", "no_qualifications", "two_platforms", "kernel_failure_result"}
+# What each report case varies from process_loss_held_high, by its name.
+REPORTS = {
+    "process_loss_held_high": "holds_level", "process_loss_held_low": "holds_level",
+    "orderly_release_held_high": "drops_level", "reset_of_one_class": "drops_level",
+    "reset_of_another_class": "holds_level",
+}
+UNQUALIFIED = {
+    "mode_not_demonstrated": "mode", "reset_class_not_demonstrated": "reset_class",
+    "pin_not_measured": "gpio_pin", "level_not_measured": "held_level",
+    "another_board": "board", "another_os": "os", "updated_kernel": "kernel",
+    "updated_library": "gpio_libraries", "another_chip_driver": "gpio_chip_driver",
+    "kernel_in_another_case": "kernel", "kernel_with_a_trailing_space": "kernel",
+}
+PINS = (
+    "**The reviewed runtime release, and nothing else.**",
+    "**A qualification permits nothing.**",
+    "is refused whole, and every mode is then `unqualified`.",
+    "compared as exact strings. A field that cannot be measured matches nothing.",
+    "**A reset class is a column of a result, never part of the match.**",
+    "**A match states what was measured on that platform. It never states what a site's circuit does.**",
+    "**A mode that was not demonstrated has no entry.**",
+    "Every such mode of a `firmware_channel` is `unqualified`.",
+    "No one is asked to induce a process kill, a kernel failure or a reset at an installation",
+    "It records no measurement;",
+)
+
+
+class Failure(Exception):
+    pass
+
+
+def section(text: str, heading: str) -> str:
+    found = re.search(rf"^(#+) {re.escape(heading)}\n(.*?)(?=^#+ |\Z)", text, re.MULTILINE | re.DOTALL)
+    if not found:
+        raise Failure(f"v1.md has no section {heading!r}")
+    return found.group(2)
+
+
+def first_column(body: str) -> list[str]:
+    return re.findall(r"^\| `([a-z_]+)` \|", body, re.MULTILINE)
+
+
+def model(text: str) -> dict:
+    flat = re.sub(r"\s+", " ", text)
+    for pin in PINS:
+        if pin not in flat:
+            raise Failure(f"v1.md no longer says: {pin}")
+    digest = re.search(r"has SHA-256 `([0-9a-f]{64})`", flat)
+    if not digest:
+        raise Failure("v1.md states no corpus digest")
+    out = {
+        "modes": first_column(section(text, "Modes")),
+        "outputs": first_column(section(text, "Results")),
+        "fields": first_column(section(text, "What A Qualification Applies To")),
+        "digest": digest.group(1),
+    }
+    listed = re.search(r"\| `platform` \| object \| exactly (.*?), each", text)
+    if not listed or re.findall(r"`([a-z_]+)`", listed.group(1)) != out["fields"]:
+        raise Failure("v1.md's two lists of platform fields differ")
+    return out
+
+
+def text_ok(value: object) -> bool:
+    return isinstance(value, str) and value != ""
+
+
+def one_of(value: object, allowed: list[str]) -> bool:
+    return isinstance(value, str) and value in allowed
+
+
+def defects(t: object, m: dict) -> list[str]:
+    """Every rule the table breaks, one name per broken rule and place."""
+    if not isinstance(t, dict):
+        return ["table"]
+    found = members(t, {"v", "qualifications"}, "table")
+    if "v" in t and (type(t["v"]) is not int or t["v"] != 1):
+        found.append("v")
+    entries = t.get("qualifications", [])
+    if not isinstance(entries, list):
+        return found + ["qualifications"]
+    ids: list[object] = []
+    platforms: list[object] = []
+    for e in entries:
+        if not isinstance(e, dict):
+            found.append("entry")
+            continue
+        found += members(e, {"id", "backend", "platform", "record", "results"}, "entry")
+        if "id" in e:
+            if not text_ok(e["id"]):
+                found.append("id")
+            if e["id"] in ids:
+                found.append("id repeated")
+            ids.append(e["id"])
+        if "backend" in e and not one_of(e["backend"], ["local_gpio"]):
+            found.append("backend")
+        if "platform" in e:
+            found += platform_defects(e["platform"], platforms, m)
+        if "record" in e:
+            found += record_defects(e["record"])
+        if "results" in e:
+            found += result_defects(e["results"], m)
+    return found
+
+
+def members(o: dict, want: set[str], where: str) -> list[str]:
+    return [] if set(o) == want else [f"{where} members"]
+
+
+def platform_defects(platform: object, seen: list[object], m: dict) -> list[str]:
+    if not isinstance(platform, dict):
+        return ["platform"]
+    found = members(platform, set(m["fields"]), "platform")
+    found += [f"platform {f}" for f in m["fields"] if f in platform and not text_ok(platform[f])]
+    if platform in seen:
+        found.append("platform repeated")
+    seen.append(platform)
+    return found
+
+
+def record_defects(rec: object) -> list[str]:
+    if not isinstance(rec, dict):
+        return ["record"]
+    found = members(rec, {"path", "sha256"}, "record")
+    if "path" in rec and not text_ok(rec["path"]):
+        found.append("record path")
+    if "sha256" in rec and not (isinstance(rec["sha256"], str)
+                                and re.fullmatch(r"sha256:[0-9a-f]{64}", rec["sha256"])):
+        found.append("record sha256")
+    return found
+
+
+def result_defects(results: object, m: dict) -> list[str]:
+    if not isinstance(results, list) or not results:
+        return ["results"]
+    found: list[str] = []
+    keys: list[object] = []
+    for r in results:
+        if not isinstance(r, dict):
+            found.append("result")
+            continue
+        want = {"mode", "gpio_pin", "held_level", "output"}
+        if r.get("mode") == "controller_reset":
+            want.add("reset_class")
+        found += members(r, want, "result")
+        if "mode" in r and not one_of(r["mode"], m["modes"]):
+            found.append("mode")
+        if "reset_class" in r and not text_ok(r["reset_class"]):
+            found.append("reset_class")
+        if "gpio_pin" in r and type(r["gpio_pin"]) is not int:
+            found.append("gpio_pin")
+        if "held_level" in r and not one_of(r["held_level"], ["high", "low"]):
+            found.append("held_level")
+        if "output" in r and not one_of(r["output"], m["outputs"]):
+            found.append("output")
+        key = [r.get(k) for k in QUESTION]
+        if key in keys:
+            found.append("result repeated")
+        keys.append(key)
+    return found
+
+
+QUESTION = ("mode", "reset_class", "gpio_pin", "held_level")
+
+
+def report(t: dict, platform: dict, question: dict, m: dict, ignore: str | None = None) -> str:
+    """What a consumer holding the table reports. `ignore` is a member a
+    misreading consumer does not compare."""
+    for e in t["qualifications"]:
+        if any(platform[f] is None or platform[f] != e["platform"][f]
+               for f in m["fields"] if f != ignore):
+            continue
+        for r in e["results"]:
+            if all(r.get(k) == question[k] for k in QUESTION if k != ignore):
+                return r["output"]
+    return "unqualified"
+
+
+def check(corpus: dict, m: dict) -> str:
+    if set(corpus) != {"contract", "version", "comment", "table", "table_cases", "report_cases"}:
+        raise Failure("the corpus has other members")
+    if corpus["contract"] != "actuator-platform-qualification/v1" or corpus["version"] != "v1":
+        raise Failure("the corpus names another contract")
+    if defects(corpus["table"], m):
+        raise Failure("the corpus's own table is refused")
+    names = [c["name"] for c in corpus["table_cases"]]
+    if len(names) != len(set(names)) or set(names) != ACCEPTED | set(DEFECTS):
+        raise Failure("the table cases are not the ones this checker names")
+    for c in corpus["table_cases"]:
+        got = defects(c["table"], m)
+        want = [] if c["name"] in ACCEPTED else [DEFECTS[c["name"]]]
+        if got != want:
+            raise Failure(f"{c['name']}: defects {got}, declared {want}")
+        if c["expected"] != ("refused" if want else "accepted"):
+            raise Failure(f"{c['name']}: expected is {c['expected']!r}")
+    unmeasurable = {f"{f}_not_measurable": f for f in m["fields"]}
+    single = {**UNQUALIFIED, **unmeasurable}
+    names = [c["name"] for c in corpus["report_cases"]]
+    if len(names) != len(set(names)) or set(names) != set(REPORTS) | set(single):
+        raise Failure("the report cases are not the ones this checker names")
+    for c in corpus["report_cases"]:
+        name = c["name"]
+        if set(c["platform"]) != set(m["fields"]) or set(c["question"]) != set(QUESTION):
+            raise Failure(f"{name}: members")
+        got = report(corpus["table"], c["platform"], c["question"], m)
+        want = REPORTS.get(name, "unqualified")
+        if got != want or c["expected"] != want:
+            raise Failure(f"{name}: reports {got}, declared {c['expected']!r}, named for {want}")
+        if name in unmeasurable and c["platform"][unmeasurable[name]] is not None:
+            raise Failure(f"{name}: the field was measured")
+        # One member decides each unqualified case: a consumer that does not
+        # compare it reports a result.
+        if name in single and report(corpus["table"], c["platform"], c["question"], m,
+                                     single[name]) == "unqualified":
+            raise Failure(f"{name}: {single[name]} is not what decides it")
+    return (f"{len(corpus['table_cases'])} tables, each refusal with its one declared defect; "
+            f"{len(corpus['report_cases'])} reports, each unqualified one decided by one member")
+
+
+def run(raw: bytes, text: str, pinned: bool = True) -> str:
+    m = model(text)
+    if pinned and hashlib.sha256(raw).hexdigest() != m["digest"]:
+        raise Failure("the corpus's SHA-256 is not the one v1.md states")
+    return check(json.loads(raw), m)
+
+
+def mutations(raw: bytes, text: str) -> int:
+    corpus = json.loads(raw)
+    survived = total = 0
+
+    def attempt(label: str, go: Callable[[], object]) -> None:
+        nonlocal survived, total
+        total += 1
+        try:
+            go()
+        except Failure:
+            return
+        survived += 1
+        print(f"  SURVIVED {label}")
+
+    def mutate(edit: Callable[[dict], object]) -> Callable[[], object]:
+        def go() -> object:
+            c = copy.deepcopy(corpus)
+            edit(c)
+            return run(json.dumps(c).encode(), text, pinned=False)
+        return go
+
+    for group, flip in (("table_cases", {"accepted": "refused", "refused": "accepted"}),
+                        ("report_cases", {"holds_level": "drops_level",
+                                          "drops_level": "unqualified",
+                                          "unqualified": "holds_level"})):
+        for i, case in enumerate(corpus[group]):
+            attempt(f"{case['name']}: verdict", mutate(
+                lambda c, g=group, i=i, f=flip: c[g][i].update(expected=f[c[g][i]["expected"]])))
+            attempt(f"{case['name']}: dropped", mutate(lambda c, g=group, i=i: c[g].pop(i)))
+    for i, case in enumerate(corpus["table_cases"]):
+        if case["expected"] == "refused":
+            attempt(f"{case['name']}: defect repaired", mutate(
+                lambda c, i=i: c["table_cases"][i].update(table=copy.deepcopy(c["table"]))))
+            if isinstance(case["table"], dict) and case["table"].get("v") == 1 and "version" not in case["name"]:
+                attempt(f"{case['name']}: second defect", mutate(
+                    lambda c, i=i: c["table_cases"][i]["table"].update(v=3)))
+    for i, r in enumerate(corpus["table"]["qualifications"][0]["results"]):
+        attempt(f"result {i} dropped",
+                mutate(lambda c, i=i: c["table"]["qualifications"][0]["results"].pop(i)))
+    for pin in PINS:
+        pattern = r"\s+".join(re.escape(w) for w in pin.split(" "))
+        attempt(f"pin {pin[:40]}", lambda p=pattern: run(raw, re.sub(p, "", text, count=1)))
+    for old, new in (("| `kernel_failure` |", "| `kernel_loss` |"),
+                     ("| `drops_level` |", "| `releases` |"),
+                     ("| `gpio_chip_driver` | The", "| `chip` | The")):
+        assert old in text, old
+        attempt(f"text {old}", lambda o=old, n=new: run(raw, text.replace(o, n)))
+    attempt("corpus bytes", lambda: run(raw + b" ", text))
+    print(f"{total - survived}/{total} mutants refused")
+    return survived
+
+
+def main(argv: list[str]) -> int:
+    if argv not in ([], ["--mutations"]):
+        print(__doc__)
+        return 2
+    raw, text = CORPUS.read_bytes(), CONTRACT.read_text()
+    try:
+        print("actuator-platform-qualification/v1 corpus: " + run(raw, text))
+    except Failure as failure:
+        print(f"actuator-platform-qualification/v1 corpus: {failure}")
+        return 1
+    return 1 if argv and mutations(raw, text) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
