@@ -24,7 +24,7 @@ whole contract.
 | Alert delivery report (`app` channel) | [alert-delivery/v3.md](alert-delivery/v3.md) | `draft` | none recorded | `amendable` |
 | Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `complete` |
 | Alert delivery transport (next) | [alert-delivery-transport/v2.md](alert-delivery-transport/v2.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-24), audit `complete` |
-| App notice carrier | [app-notice/v1.md](app-notice/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
+| App notice carrier | [app-notice/v1.md](app-notice/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed`, runtime `implemented-unreleased`, `unassessed` | `amendable` |
 | Capability grant | [capability-grant/v1.md](capability-grant/v1.md) | `draft` | none recorded | `amendable` |
 | Capability grant (signature suite) | [capability-grant/v2.md](capability-grant/v2.md) | `draft` | none recorded | `amendable` |
 | Capability grant issuance | [capability-grant-issuance/v1.md](capability-grant-issuance/v1.md) | `draft` | none recorded | `amendable` |
@@ -86,6 +86,7 @@ whole contract.
 | Gateway MQTT canonical JSON | [gateway-mqtt-canonical-json/v1.md](gateway-mqtt-canonical-json/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.3, `unassessed`, gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | LAN application API | [lan-app-api/v1.md](lan-app-api/v1.md) | `draft` | none recorded | `amendable` |
 | LAN application API (signature suite) | [lan-app-api/v2.md](lan-app-api/v2.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |
+| LAN application API (offline product session, app notices) | [lan-app-api/v3.md](lan-app-api/v3.md) | `draft` | none recorded | `amendable` |
 | Local Interlock policy | [local-interlock/v1.md](local-interlock/v1.md) | `draft` | none recorded | `amendable` |
 | Node state | [node-state/v1.md](node-state/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `complete` |
 | Offline Tier C tokens | [offline-tokens/v1.md](offline-tokens/v1.md) | `draft` | verifier (runtime) `shipped` in v0.9.0-beta.2, `unassessed`, cli `implemented-unreleased`, `unassessed` | `frozen` (2026-05-11), audit `complete` |
