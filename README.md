@@ -22,6 +22,7 @@ whole contract.
 | Alert delivery report (report-signing enrolment shared by four record kinds) | [alert-delivery/v2.md](alert-delivery/v2.md) | `draft` | none recorded | `amendable` |
 | Alert delivery report (`app` channel) | [alert-delivery/v3.md](alert-delivery/v3.md) | `draft` | none recorded | `amendable` |
 | Alert delivery transport | [alert-delivery-transport/v1.md](alert-delivery-transport/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `pending` |
+| Alert delivery transport (next) | [alert-delivery-transport/v2.md](alert-delivery-transport/v2.md) | `draft` | none recorded | `amendable` |
 | App notice carrier | [app-notice/v1.md](app-notice/v1.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Capability grant | [capability-grant/v1.md](capability-grant/v1.md) | `draft` | none recorded | `amendable` |
 | Capability grant (signature suite) | [capability-grant/v2.md](capability-grant/v2.md) | `draft` | none recorded | `amendable` |
@@ -79,6 +80,7 @@ whole contract.
 | Gateway Evidence Carriage | [gateway-evidence-carriage/v1.md](gateway-evidence-carriage/v1.md) | `draft` | gateway `shipped` in v1.0.0-rc.1, claimed, `unassessed` | `frozen` (2026-12-02), audit `complete` |
 | Gateway Evidence Carriage (next) | [gateway-evidence-carriage/v2.md](gateway-evidence-carriage/v2.md) | `draft` | gateway `implemented-unreleased`, `unassessed` | `amendable` |
 | Gateway Operator Socket | [gateway-operator-socket/v1.md](gateway-operator-socket/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `pending` |
+| Gateway Operator Socket (next) | [gateway-operator-socket/v2.md](gateway-operator-socket/v2.md) | `draft` | none recorded | `amendable` |
 | Gateway MQTT canonical JSON | [gateway-mqtt-canonical-json/v1.md](gateway-mqtt-canonical-json/v1.md) | `draft` | runtime `shipped` in v2.5.0-rc.3, `unassessed`, gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-08-25), audit `complete` |
 | LAN application API | [lan-app-api/v1.md](lan-app-api/v1.md) | `draft` | none recorded | `amendable` |
 | LAN application API (signature suite) | [lan-app-api/v2.md](lan-app-api/v2.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-16), audit `pending` |

@@ -547,6 +547,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | alert-delivery | v2 | `draft` | `amendable` | — |
 | alert-delivery | v3 | `draft` | `amendable` | — |
 | alert-delivery-transport | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit pending |
+| alert-delivery-transport | v2 | `draft` | `amendable` | — |
 | app-notice | v1 | `draft` | `amendable` | — |
 | capability-grant | v1 | `draft` | `amendable` | — |
 | capability-grant | v2 | `draft` | `amendable` | — |
@@ -600,6 +601,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-evidence-carriage | v1 | `draft` | `frozen` | shipment, gateway `494b25f`, 2026-12-02; audit complete |
 | gateway-evidence-carriage | v2 | `draft` | `amendable` | — |
 | gateway-operator-socket | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit pending |
+| gateway-operator-socket | v2 | `draft` | `amendable` | — |
 | gateway-mqtt-canonical-json | v1 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | lan-app-api | v1 | `draft` | `amendable` | — |
 | lan-app-api | v2 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
