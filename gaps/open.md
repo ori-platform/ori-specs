@@ -491,8 +491,8 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   [tier-c-approval/v2.md](../tier-c-approval/v2.md#scope)): the contract
   requires every approval ask to name the target the act will use, and the
   runtime to act on that target or not at all. The runtime's ask for an action
-  outside a commissioned zone does not yet name it, and its WhatsApp ask names
-  none, a commissioned zone included; tracked in `ori-runtime` #1431.
+  outside a commissioned zone does not yet name it, and its WhatsApp ask and
+  LAN proposal summary name none, a commissioned zone included; tracked in `ori-runtime` #1431.
 - **Tier C scope, safe-default intent and proposal integrity** (`ori-runtime`;
   [tier-c-approval/v1.md](../tier-c-approval/v1.md),
   [offline-tokens/v2.md](../offline-tokens/v2.md)):
