@@ -265,11 +265,15 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   runtime acts on no disposition, and the commissioning path accepts no
   cancellation. The runtime's authority-key registry must carry the
   `evidence_authority_disposition` purpose before any disposition can verify.
-  The same holds for checkpoint handoff order, the `queue_full` handoff, the
-  registration-repair reservation, the stop projection and stopped custody, the
+  Checkpoint handoff order, the `queue_full` handoff, the registration-repair
+  reservation, the stop projection and stopped custody, the
   `delivery_stop_status` field, and the epoch migration a release that adds a
-  verification purpose declares: each has a corpus and a model checker of the
-  same kind, and no repository implements it yet.
+  verification purpose declares each have a corpus and a model checker of the
+  same kind. `ori-gateway` `v1.0.0` carries the `queue_full` handoff and the
+  registration-repair reservation, its main also holds stopped custody, and
+  `ori-runtime` `v2.5.0` and later report `delivery_stop_status`. No authority
+  issues a stop and no runtime release verifies a disposition, so the stopped
+  states have not been exercised end to end.
 - **Tier C approval admission and dispatch**
   ([tier-c-approval/v1.md](../tier-c-approval/v1.md)): durable admission before
   approval, the commissioned binding and authority snapshot compared at
@@ -371,12 +375,6 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   events/v2 ratification or implementation, a data vector and independent v1/v2
   consumer checks are mandatory. A host-state Tier C action stays on events/v1 semantics
   and emits no events/v2 approval record.
-- **Stopped-local evidence counts** ([runtime-health/v3.md](../runtime-health/v3.md)):
-  `stopped_local_artifact_count`, `stopped_local_bytes` and
-  `oldest_stopped_local_since_ms` are specified with a corpus and a model
-  checker in the evidence-disposition corpus, including the handoff-time proof
-  an acknowledgement needs to lower them and the exclusion of a retired
-  identity's artifacts; no runtime reports them yet.
 - **Evidence auditor access** ([evidence-audit/v1.md](../evidence-audit/v1.md)):
   Gateway ingest credentials are intentionally write-only and cannot enumerate
   or read devices. The separate contract now fixes the insurer/auditor caller,
@@ -450,23 +448,15 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   policy inactive for such an epoch during a mixed rollout, and envelope forks
   may stay identity-scoped under it. The authority on main compares against
   the most recently received checkpoint.
-- **Stopped custody at the gateway** (`ori-gateway`;
+- **Stopped custody at the gateway is unreleased** (`ori-gateway`;
   [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md),
-  [gateway-config/v1.md](../gateway-config/v1.md)): stopped entries leave
-  `pending`, `blocked` and `devices` for `stopped_custody`, raise
-  `reprovisioning_required`, and are bounded per identity and in total by the
-  stopped-custody bounds, beyond which an artifact receives no custody and no
-  acknowledgement, with no eviction; a courier opening above a bound opens,
-  raises `stopped_custody_full` and delivers every lane that is not stopped.
-  Each `stopped_custody` entry carries a required `scope`, `epoch` or
-  `identity`, from the governing verified stop projection. A stopped-scope
-  admission publishes `queued` only after the stopped bytes and their return
-  obligation are durable, and for a delivery envelope only after its custody
-  acknowledgement is durably staged; beyond a bound it publishes neither, and
-  an entry already in custody moves to stopped custody even beyond a bound.
-  The gateway counts stopped entries in `pending` and `blocked`, has no
-  stopped-custody bound, carries no `scope`, and its branch refuses to open
-  when its total retained bytes exceed the configured maximum.
+  [gateway-config/v2.md](../gateway-config/v2.md)): `ori-gateway` main keeps
+  stopped entries out of `pending`, `blocked` and `devices`, lists them in
+  `stopped_custody` with their `scope`, raises `reprovisioning_required`, and
+  bounds them per identity and in total, opening above a bound and raising
+  `stopped_custody_full`. No gateway release carries this (`v1.0.0` holds no
+  stopped custody), and no authority issues a stop, so it has not been
+  exercised end to end.
 - **Gateway transport text fixes** (`ori-gateway`;
   [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md),
   [evidence-transport/v1.md](../evidence-transport/v1.md),
