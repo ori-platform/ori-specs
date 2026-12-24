@@ -26,7 +26,7 @@ New implementation gaps should be added here, naming the owning repository.
   whatever its age, so a cutoff recorded after it is missed until the next
   `stored` answer. The grant validity interval, the 30-minute session
   deadline and restart bound the exposure of a grant and its session. Under
-  [lan-app-api/v2.md](../lan-app-api/v2.md#offline-product-session) the
+  [lan-app-api/v3.md](../lan-app-api/v3.md#offline-product-session) the
   set survives a restart, and a paired key keeps reopening product sessions
   until a `stored` answer covers its redemption, so restart no longer bounds
   that exposure. No age bound exists; one would be a new `ori-gateway`
@@ -73,12 +73,12 @@ New implementation gaps should be added here, naming the owning repository.
 - **LAN approval reply is on main but in no release**
   ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): the signed LAN reply
   is defined, in `lan-app-api/v1` (PR #344, merged 2026-10-19) and its
-  successor `lan-app-api/v2`. `ori-runtime` decides a relayed reply under
+  successors `lan-app-api/v2` and `lan-app-api/v3`. `ori-runtime` decides a relayed reply under
   lan-app-api/v2's pre-admission (`ori/security/approvers/lan_reply.py`, from
   358918da) and records, hears and admits it (`ori/state/_lan_replies.py`, from
   2c51e147); `ori-gateway` relays customer replies through a durable outbox
   (7b91b9d). No release tag of either repository contains these commits, and
-  neither lan-app-api status record records an adoption, so a locally seeded
+  no lan-app-api status record records a runtime adoption, so a locally seeded
   or recovered registry cannot approve Tier C over a released runtime and
   gateway until both ship; the safe default remains non-actuating.
 
