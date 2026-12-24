@@ -627,6 +627,21 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   declaration to that acceptance. Tracked in `ori-runtime` and
   the device firmware.
 
+## local-interlock/v1 implementation targets
+
+- **Arming a Local Interlock** ([local-interlock/v1.md](../local-interlock/v1.md)):
+  the rule, its evaluation and its manifest entry are defined, and no device
+  arms one. The device firmware has an evaluator that no image calls. Three
+  things are owed before a device arms a rule:
+  a proof of a `firmware_channel` control path, so that such a zone can be in
+  force (`ori-specs` #159); a verifier for the commissioned mapping on the device
+  (the device firmware); and a decided way to clear a latched trip (the device
+  firmware).
+- **Accepting the manifest form** (`ori-runtime`, and every other verifier of a
+  device's manifest): the runtime refuses an interlock entry with any member
+  beyond `name`, `channel` and `action`, so it adopts the complete form before any
+  device declares a rule.
+
 ## firmware-mqtt-provisioning/v1 implementation targets
 
 - **Signed transport-identity provisioning**
