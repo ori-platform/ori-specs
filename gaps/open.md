@@ -515,11 +515,9 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   - No v1 token approves any Tier C action, host-state Tier C actions on the
     existing approval workflow included, and a host-state Tier C action has no
     offline-token approval path until a resource-scoped approval contract
-    defines one. The shipped approval workflow accepts a v1 token, wildcard
-    included, for `terminate_process`.
-  - A physical Tier B action with `requires_approval` still accepts v1 and
-    wildcard tokens on the existing approval workflow. No contract here decides
-    that case; it is tracked in `ori-runtime` for v2.5.0.
+    defines one. The runtime refuses a v1 token for any Tier C action.
+  - No contract here decides whether a v1 token approves a physical Tier B
+    action with `requires_approval`. The runtime refuses one.
 - **Tier C proposals at graceful shutdown** (`ori-runtime`;
   [tier-c-approval/v1.md](../tier-c-approval/v1.md)): decided for the runtime
   and tracked in `ori-runtime`, not yet contract text. Graceful shutdown records
