@@ -8,9 +8,11 @@ New implementation gaps should be added here, naming the owning repository.
   ([lan-app-api/v1.md](../lan-app-api/v1.md),
   [ori-specs#363](https://github.com/ori-platform/ori-specs/issues/363)):
   site health, posture and readings now have exact shapes, and v1 defines no
-  events, alerts or preference endpoints. `ori-gateway` and the customer
-  application still need to implement them and run the corpus as consumers;
-  adoption and conformance claims wait for that.
+  events, alerts or preference endpoints. `ori-gateway` serves
+  `GET /lan/v1/site/health`, `/lan/v1/posture` and `/lan/v1/readings` on main,
+  in no release. The customer application still needs to implement these reads
+  and run the corpus as a consumer; adoption and conformance claims wait for
+  that.
 - **Proposal summary is not authenticated end to end**
   ([lan-app-api/v1.md](../lan-app-api/v1.md)): the customer application signs
   the runtime proposal's authority snapshot digest, epoch and ID, but the
@@ -42,45 +44,34 @@ New implementation gaps should be added here, naming the owning repository.
   credential. A later wired-presence input and independent rollback authority
   require separate signed bindings and review; neither is a v1 dependency.
 - **Runtime and gateway consumers**
-  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): `ori-runtime` has no
-  registry, local first-approver path, signed enrolment consumer, revocation
-  consumer or serialized Tier C admission check;
-  [operator-socket/v3](../operator-socket/v3.md) is the contract its
-  `recover`, `local_seed` and `enrol` delivery follows. Before it claims v3, it
-  must move `reconcile_tier_c` and `evidence_commission` from its shipped
-  8,192-byte bound, refused `invalid_arguments`, to v3's 16,384 bytes, refused
-  `payload_too_large`. Its current phone sender
-  normalization is more permissive than this draft. `ori-gateway` does not
-  perform the per-request runtime disclosure query; its bounded MQTT pair
-  belongs in `gateway-api/v2` before the LAN surface in #344 can be adopted.
-  The signed-reply path for local-console use is also not implemented.
-- **Phone possession and identity-source consumers**
-  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): `ori-runtime` does not
-  read and enforce the proposed signed site binding, mint epoch/credential IDs,
-  or require the candidate
-  phone's challenge-bound reply before enrolment. First setup must leave the
-  registry empty; existing provisioning contacts cannot be copied into it.
-  The draft `runtime-config/v2` field `device.site_id` has no consumer yet.
-  A change of the signed site ID or of the device identity locks Tier C; v1
-  has no transfer operation for either.
-- **Local revocation delivery and recovery disclosure**
-  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)):
-  [operator-socket/v3](../operator-socket/v3.md) specifies the bounded local
-  revocation request and the authenticated binding readback, and no runtime
-  consumer serves them yet. No authenticated automatic disclosure to the product or
-  remote revocation route exists, including after recovery. A compromised
-  credential stays active until someone can reach the site for local delivery.
+  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): `ori-runtime` `v2.5.2`
+  holds the registry, takes recovery, local seed, enrolment and revocation
+  through [operator-socket/v3](../operator-socket/v3.md), and checks an
+  approver's reply against it at Tier C admission. `ori-gateway` performs the
+  per-request runtime disclosure query on main, in no release. The signed-reply
+  path for local-console use is not implemented.
+- **No transfer operation for a changed identity**
+  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): a change of the signed
+  site ID or of the device identity locks Tier C; v1 has no transfer operation
+  for either.
+- **Revocation delivery is local only**
+  ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): no authenticated
+  automatic disclosure to the product or remote revocation route exists,
+  including after recovery. A compromised credential stays active until someone
+  can reach the site for local delivery.
 - **LAN approval reply is on main but in no release**
   ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): the signed LAN reply
   is defined, in `lan-app-api/v1` (PR #344, merged 2026-10-19) and its
   successors `lan-app-api/v2` and `lan-app-api/v3`. `ori-runtime` decides a
-  relayed reply under lan-app-api/v2's pre-admission
-  (`ori/security/approvers/lan_reply.py`, from 358918da) and records, hears and
-  admits it (`ori/state/_lan_replies.py`, from 2c51e147); `ori-gateway` relays
-  customer replies through a durable outbox (7b91b9d). No release tag of either repository contains these commits, and
-  no lan-app-api status record records a runtime adoption, so a locally seeded
-  or recovered registry cannot approve Tier C over a released runtime and
-  gateway until both ship; the safe default remains non-actuating.
+  relayed reply under
+  lan-app-api/v2's pre-admission (`ori/security/approvers/lan_reply.py`, from
+  358918da) and records, hears and admits it (`ori/state/_lan_replies.py`, from
+  2c51e147); `ori-gateway` relays customer replies through a durable outbox
+  (7b91b9d). No release tag of either repository contains these commits, and
+  the only adoption a lan-app-api status record lists is the gateway's,
+  unreleased ([v2](../status/lan-app-api/v2.json)). No released runtime and
+  gateway pair accepts a signed LAN reply, so a registry holding only a LAN key
+  approves no Tier C action over them; the safe default remains non-actuating.
 
 ## skills-package/v2 adoption targets
 
@@ -182,11 +173,10 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   names them, and `v2.5.0-rc.7` was installed
   and proven on Trixie `aarch64` under system Python 3.13.
 
-  A third supported interpreter widens a separate gap rather than closing one:
-  re-running the installer on a host that has gained an interpreter silently
-  resolves to a different target, because the installed state does not record
-  which target it was built for. The reinstall works and says nothing. Tracked
-  in `ori-runtime`.
+  A third supported interpreter widens a separate gap: under `ori-runtime`
+  `v2.5.2`, re-running the installer on a host that has gained an interpreter
+  silently resolves to a different target. Its main refuses that as
+  `target_changed` unless `--allow-target-change` is passed; no release does.
 
 ## runtime-mobile/v2 implementation targets
 
@@ -200,11 +190,13 @@ detached metadata, and the signed digest read. No consumer implements it yet.
 ## evidence/v1 design targets
 
 - **Anchor registry** ([evidence-exchange/v2.md](../evidence-exchange/v2.md)):
-  the authority retains registrations and resolves them against held
-  authorisations on main; the runtime seals and re-offers a registration once
-  a commissioning reference is recorded for its current epoch, and reports
-  `pending_authorisation` until one is; no registration has crossed end to
-  end.
+  the authority release `ingest-v0.1.0` retains registrations and resolves
+  them against held authorisations; `ori-runtime` `v2.5.0` and later seal and
+  re-offer a registration once a commissioning reference is recorded for its
+  current epoch, and report `pending_authorisation` until one is. The one
+  end-to-end confirmation recorded
+  ([status record](../status/evidence-exchange/v2.json)) is from a development
+  bench, with the authorisation admitted by a local administrative command.
 - **Commissioning reference ingress and authorisation path**
   ([evidence-exchange/v2.md](../evidence-exchange/v2.md)): the contract now
   fixes that the authorisation reaches the authority through the
@@ -212,34 +204,35 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   delivered by the local bridge command in
   [operator-socket/v1.md](../operator-socket/v1.md). The evidence authority resolves
   a registration against held authorisations and refuses a courier-submitted
-  authorisation at the transport. The device side is built in `ori-runtime`
-  and unreleased: its bridge's `evidence commission` submits the reference to
+  authorisation at the transport. The device side is in `ori-runtime`
+  `v2.5.0` and later: its bridge's `evidence commission` submits the reference to
   the running runtime over the operator socket and opens no store, and the
   runtime records it against its own device and current epoch and seals its
-  registration from it. The installer does not yet write `operator-uid`, so an
-  installed runtime admits root alone, and `ori-cli` has no
+  registration from it. The installer writes `operator-uid` on main, in no
+  release, so an installed released runtime admits root alone, and `ori-cli` has no
   `evidence commission` command. The gateway courier refuses `commissioning_authorization` at
   ingress. The authority-side ingest of a signed authorisation is now
   [evidence-commissioning-ingest/v1.md](../evidence-commissioning-ingest/v1.md);
-  the authority holds a library function that verifies a signed
-  authorisation, with no ingest endpoint and no revocation path.
+  the authority admits a signed authorisation only through a local
+  administrative command, with no ingest endpoint and no revocation path.
 - **Evidence export ingestion** ([evidence-exchange/v2.md](../evidence-exchange/v2.md)):
-  chain rows are marked `exported` locally but no authenticated receiver
-  exists. The exchange contract specifies all eight artifacts. The runtime now
-  verifies and applies three of the four inbound ones, all but the evidence
-  disposition, and routes them from the transport
-  specified in [gateway-api/v1.md](../gateway-api/v1.md), which also specifies
-  byte-literal runtime-to-gateway carriage. The versioned evidence-carriage
-  surface, including the fourth inbound type, is
-  [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md), which
-  no side implements yet. The separate
-  [evidence-transport/v2.md](../evidence-transport/v2.md) fixes authenticated
-  gateway-to-authority ingest. The gateway courier and the
-  authority ingest are implemented on main, and the runtime
-  now carries envelopes and checkpoints to the courier.
-  No runtime release ships an authority-key registry, so receipts and epoch
-  confirmations are still refused as unknown-key, and no exchange has been
-  proven end to end through an authority.
+  the exchange contract specifies all eight artifacts. The runtime verifies
+  and applies three of the four inbound ones, all but the evidence
+  disposition, and routes them from the transport specified in
+  [gateway-api/v1.md](../gateway-api/v1.md), which also specifies byte-literal
+  runtime-to-gateway carriage. The versioned evidence-carriage surface,
+  including the fourth inbound type, is
+  [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md). The
+  separate [evidence-transport/v2.md](../evidence-transport/v2.md) fixes
+  authenticated gateway-to-authority ingest. `ori-runtime` `v2.5.0` and later
+  ship an authority-key registry that holds receipt and epoch keys and no
+  disposition key. Delivery envelopes have been receipted end to end on one
+  development bench, on builds from the runtime's and gateway's main branches
+  ([status record](../status/evidence-exchange/v2.json)).
+  Identity replacement
+  ([evidence-exchange/v3.md](../evidence-exchange/v3.md#identity-lifetime-and-replacement))
+  is a manual procedure; the runtime's `ori config-set retire-identity` step is
+  on main, in no release, and no replacement has been exercised end to end.
   The current carriage also gives the authority no custody observation;
   `custodied, unreceipted` is therefore runtime-observed, while authority-side
   checkpoint scheduling/reporting remains implementation work. The authority
@@ -248,28 +241,27 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   The transport's refusal policy (a closed reason list per status, delivery
   order and holds per device and lane, the unrecognised-outcome rule, and the
   admission size bound) has a corpus and a checker that derives the policy from
-  the contract text, but neither implementation conforms yet: the authority
-  reports its own storage failures as `409 conflict`, answers an unknown
-  artifact version as `400 malformed`, can omit the digest from an authenticated
-  `400`, and does not yet distinguish `409 pending_registration_conflict`, and
-  the gateway courier's delivery order is gateway-wide rather than per device
-  and lane.
-  Retained refusals, the incident archive, retention bounds, evidence
-  dispositions, pending-registration cancellation and identity replacement are
-  specified with corpora, and with checkers that hold the contract's wording and
-  replay models of the rules it states — models, not implementations, and a
-  contradiction phrased outside a checker's patterns is not seen — and no
-  repository implements them yet: the authority retains no refused
-  bytes and issues no disposition or retention attestation, the courier still
-  holds terminal refusals in the evidence lane and projects no incidents, the
-  runtime acts on no disposition, and the commissioning path accepts no
-  cancellation. The runtime's authority-key registry must carry the
-  `evidence_authority_disposition` purpose before any disposition can verify.
-  The same holds for checkpoint handoff order, the `queue_full` handoff, the
-  registration-repair reservation, the stop projection and stopped custody, the
-  `delivery_stop_status` field, and the epoch migration a release that adds a
-  verification purpose declares: each has a corpus and a model checker of the
-  same kind, and no repository implements it yet.
+  the contract text.
+  Retained refusals, retention bounds, evidence dispositions and
+  pending-registration cancellation are specified with corpora, and with
+  checkers that hold the contract's wording and replay models of the rules it
+  states — models, not implementations, and a contradiction phrased outside a
+  checker's patterns is not seen. The authority retains no refused bytes,
+  issues no disposition or retention attestation and accepts no cancellation,
+  and no runtime release verifies a disposition. The runtime's authority-key
+  registry must carry the `evidence_authority_disposition` purpose before any
+  disposition can verify.
+  Checkpoint handoff order, the `queue_full` handoff, the authority's
+  registration-repair reservation, the stop projection and stopped custody,
+  the `delivery_stop_status` field, and the epoch migration a release that
+  adds a verification purpose declares each have a corpus and a model checker.
+  `ori-runtime` `v2.5.0` and later hand checkpoints off in production order
+  and report `delivery_stop_status`; no release declares
+  `checkpoint_fifo_handoff_v1` or has made the epoch migration that adds the
+  disposition purpose. `ori-gateway` `v1.0.0` carries the `queue_full`
+  handoff, and its main also holds stopped custody. No authority implements
+  the registration-repair reservation or issues a stop, so the stopped states
+  have not been exercised end to end.
 - **Tier C approval admission and dispatch**
   ([tier-c-approval/v1.md](../tier-c-approval/v1.md)): durable admission before
   approval, the commissioned binding and authority snapshot compared at
@@ -280,26 +272,27 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   terminal uncertainty record reserved at admission and the pending-outcome
   ceiling, the same-outcome block evaluated at proposal creation and again at
   reply admission (`proposal_blocked_uncertain_outcome`), and reconciliation
-  are specified with a corpus and a model checker; the runtime implements them
-  on main, unreleased, and reports `action_records` in `runtime-health/v3`.
+  are specified with a corpus and a model checker; `ori-runtime` `v2.5.0` and
+  later implement them and report `action_records` in `runtime-health/v3`.
   The authenticated local operator reconciliation is
   closed at contract level: `evidence reconcile-tier-c` in
   [operator-socket/v1.md](../operator-socket/v1.md) is submitted to the running
   runtime over its local operator socket and authorized from kernel-provided
   peer credentials, with a closed reason and refusal set,
   root-or-installed-operator admission and an `identical_repeat` audit record,
-  with a corpus and a model checker. The runtime serves it over its operator
-  socket and its bridge submits it, on main and unreleased, granting the
-  installed operator connect by access-control entries; it answers an identical
+  with a corpus and a model checker. From `v2.5.0` the runtime serves it over its
+  operator socket and its bridge submits it, granting the installed operator
+  connect by access-control entries; it answers an identical
   request after a commissioned-feedback reconciliation in a shape only
   [operator-socket/v2.md](../operator-socket/v2.md) defines, and `ori-cli` does
   not implement it. The kernel's peer credentials carry the effective user
   ID; the audit login user ID is read for the peer process pinned by
   `SO_PEERPIDFD`, which needs Linux 6.5 or later, and no implementation has
-  shown it yet. The installer does not
-  yet write the `operator-uid` file that names the installed operator identity,
+  shown it yet. The installer writes
+  the `operator-uid` file that names the installed operator identity on main,
+  in no release,
   and [runtime-release-bundle/v1.md](../runtime-release-bundle/v1.md) does not
-  yet require it, so until it does only root is admitted. Because the runtime
+  yet require it, so until it is released only root is admitted. Because the runtime
   is the only writer of its state store, admission does not depend on who can
   write the store, and the installed operator reconciles without store
   permissions. The commissioned-feedback
@@ -309,11 +302,10 @@ detached metadata, and the signed digest read. No consumer implements it yet.
 - **Evidence-carriage consumers cite gateway-api/v1**
   ([gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md)): the
   runtime-gateway evidence MQTT surface is versioned in its own contract, and
-  `gateway-api/v1` keeps the evidence carriage it shipped. `ori-runtime`'s
-  `docs/CAPABILITY_MATRIX.md` and the `ori-gateway` documentation cite
-  `gateway-api/v1` for the outbound and inbound evidence routes. Each must
-  repoint to `gateway-evidence-carriage/v1` when it implements that contract,
-  and until then a claim to `gateway-api/v1` is not a claim to the
+  `gateway-api/v1` keeps the evidence carriage it shipped. `ori-runtime`'s evidence
+  carriage modules and `docs/CAPABILITY_DETAILS.md` still cite
+  `gateway-api/v1`. They must repoint to `gateway-evidence-carriage/v1` when the
+  runtime implements that contract, and until then a claim to `gateway-api/v1` is not a claim to the
   unconfigured-device acknowledgement rule, the `queue_full` handoff, the
   `superseded` refusal, the evidence disposition route or the per-device
   `evidence_delivery` projection.
@@ -328,19 +320,13 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   firmware-backed safety actuator, so such an actuator is unsupported in an
   in-force safety zone until one does. No firmware-backed actuator is wired to a
   zone today.
-- **Tier C safe-default classification guard** (`ori-runtime`): the safe-default
-  rule in [tier-c-approval/v1.md](../tier-c-approval/v1.md) is semantic, and
-  this repository holds only a pinned instance of it. The runtime guard it
-  requires — every runtime action exported or enumerated, each classified
-  exhaustively, a new unclassified action failing, every action not classified
-  informational and every physically capable action, whatever its tier or
-  registry entry, rejected as a safe default, and a mutation that falsely
-  changes a physical action's `physical` flag detected — is not implemented.
-  Until it is, the runtime's `physical` and `safe_default_eligible` registry
-  flags are the only enforcement, and the rule's own definition is not checked
-  against them. Implementers note: `ori/reasoning/action_registry.py` in
-  `ori-runtime` treats an action with no registry entry as safe-default
-  eligible, which the contract now refuses outright.
+- **Tier C safe-default classification guard** (`ori-runtime`): `ori-runtime`
+  `v2.5.2` pins a physicality table apart from its action registry, refuses, as
+  the safe default of a physical Tier C proposal, an action that either does not
+  admit, an unregistered action included, and tests that every registry entry is
+  classified and agrees with the table. Whether this meets every condition
+  [tier-c-approval/v1.md](../tier-c-approval/v1.md#safe-defaults) sets for the
+  guard has not been assessed.
 - **Tier C decision export** ([gateway-api/v1.md](../gateway-api/v1.md)): the
   `tier_c_decision_log` export keeps its shipped shape and carries no
   `decision_state` or `expires_at_ms`. Exporting either needs gateway-api/v2 or
@@ -371,25 +357,12 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   events/v2 ratification or implementation, a data vector and independent v1/v2
   consumer checks are mandatory. A host-state Tier C action stays on events/v1 semantics
   and emits no events/v2 approval record.
-- **Stopped-local evidence counts** ([runtime-health/v3.md](../runtime-health/v3.md)):
-  `stopped_local_artifact_count`, `stopped_local_bytes` and
-  `oldest_stopped_local_since_ms` are specified with a corpus and a model
-  checker in the evidence-disposition corpus, including the handoff-time proof
-  an acknowledgement needs to lower them and the exclusion of a retired
-  identity's artifacts; no runtime reports them yet.
 - **Evidence auditor access** ([evidence-audit/v1.md](../evidence-audit/v1.md)):
   Gateway ingest credentials are intentionally write-only and cannot enumerate
   or read devices. The separate contract now fixes the insurer/auditor caller,
   credential, authorisation, pagination and neutral refusal boundary. What
   remains open is its implementation and deployment proof; it must not be
   grafted onto the courier credential merely to claim that work is complete.
-- **Epoch confirmation has no path back yet** ([evidence-exchange/v2.md](../evidence-exchange/v2.md)):
-  the runtime confirms an epoch only from a signed epoch confirmation arriving
-  through ingest, and artifacts now cross to the courier; but with no
-  authority-key registry shipped and no authority reachable from a deployed
-  gateway, no confirmation can arrive, so the confirmation gate stays closed in
-  every deployment today.
-
 - **Mixed-deployment return path** (`ori-gateway`;
   [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md),
   [gateway-config/v2.md](../gateway-config/v2.md)): authority artifacts are
@@ -404,11 +377,9 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   its lane entry unadvanced and retried and blocks no other device.
   [gateway-config/v1.md](../gateway-config/v1.md) configures no key for the
   return store's capacity, so the bound a conforming gateway enforces is its
-  own until a revision configures one. The gateway's
-  return publisher keeps one head for the whole site
-  (`internal/evidence/return_publisher.go`), so one device's unacknowledged
-  receipt stops publication to every other device, and it neither reads a
-  per-device declaration nor raises the fault.
+  own until a revision configures one. `ori-gateway` `v1.0.0`
+  orders returns per device, does not apply the per-device declaration to them
+  and does not raise the fault; its main does both, in no release.
 - **Carriage capability at the authority** (the evidence authority;
   [evidence-transport/v1.md](../evidence-transport/v1.md)): the authority emits
   `refused_retained`, `retention`, `stop`, evidence dispositions, `507`,
@@ -420,8 +391,7 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   registry records no capability yet. Registering each gateway's credential as
   conforming is part of deploying a conforming gateway (`ori-gateway`). A
   legacy gateway receives a perpetual retriable `503 unavailable` for an
-  identity-stopped device, and on the shipped single-head courier that stalls
-  every device at that gateway. `409 pending_registration_conflict` and
+  identity-stopped device. `409 pending_registration_conflict` and
   `429 pending_registration_limit` map to legacy `503 unavailable`. The new
   refusal and stop policy is activated for a credential only after its gateway
   is upgraded and registered as conforming, so a legacy credential keeps legacy
@@ -434,39 +404,24 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   [evidence-exchange/v1.md](../evidence-exchange/v1.md)): a rollback is
   identity-scoped only under an epoch whose signed capability profile declares
   `checkpoint_fifo_handoff_v1` and only when it arrived through a conforming
-  credential; otherwise it is `artifact_terminal`. The shipped runtime hands off
-  a later checkpoint while an earlier one is in back-off
-  (`ori/gateway/evidence_outbound.py`), so no release may declare the
-  capability until its producer keeps FIFO order, and declaring it is an
-  evidence-epoch migration. The authority must read the capability from the
-  registration that established the epoch, and compare a checkpoint against
-  the highest counters ever accepted for the identity: comparing against the
-  most recently received checkpoint misses a rollback after a clock step. A
-  shipped non-FIFO runtime behind a conforming gateway spends its retention
-  allowance on benign reorders, and once that allowance is spent its evidence
-  lane sits at `503 retention_capacity_unavailable` until the authority
-  operator acts. This affects evidence only. The rollout qualification in
-  [evidence-transport/v1.md](../evidence-transport/v1.md) keeps the new refusal
-  policy inactive for such an epoch during a mixed rollout, and envelope forks
-  may stay identity-scoped under it. The authority on main compares against
-  the most recently received checkpoint.
-- **Stopped custody at the gateway** (`ori-gateway`;
+  credential; otherwise it is `artifact_terminal`. `ori-runtime`
+  `v2.5.0` and later keep that order, but no release declares the capability,
+  and declaring it is an evidence-epoch migration. The
+  authority must read the capability from the registration that established the
+  epoch; it reads none. This affects evidence only. The rollout qualification
+  in [evidence-transport/v1.md](../evidence-transport/v1.md) keeps the new
+  refusal policy inactive during a mixed rollout for an epoch that does not
+  declare the capability, and envelope forks may stay identity-scoped under
+  it.
+- **Stopped custody at the gateway is unreleased** (`ori-gateway`;
   [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md),
-  [gateway-config/v1.md](../gateway-config/v1.md)): stopped entries leave
-  `pending`, `blocked` and `devices` for `stopped_custody`, raise
-  `reprovisioning_required`, and are bounded per identity and in total by the
-  stopped-custody bounds, beyond which an artifact receives no custody and no
-  acknowledgement, with no eviction; a courier opening above a bound opens,
-  raises `stopped_custody_full` and delivers every lane that is not stopped.
-  Each `stopped_custody` entry carries a required `scope`, `epoch` or
-  `identity`, from the governing verified stop projection. A stopped-scope
-  admission publishes `queued` only after the stopped bytes and their return
-  obligation are durable, and for a delivery envelope only after its custody
-  acknowledgement is durably staged; beyond a bound it publishes neither, and
-  an entry already in custody moves to stopped custody even beyond a bound.
-  The gateway counts stopped entries in `pending` and `blocked`, has no
-  stopped-custody bound, carries no `scope`, and its branch refuses to open
-  when its total retained bytes exceed the configured maximum.
+  [gateway-config/v2.md](../gateway-config/v2.md)): `ori-gateway` main keeps
+  stopped entries out of `pending`, `blocked` and `devices`, lists them in
+  `stopped_custody` with their `scope`, raises `reprovisioning_required`, and
+  bounds them per identity and in total, opening above a bound and raising
+  `stopped_custody_full`. No gateway release carries this (`v1.0.0` holds no
+  stopped custody), and no authority issues a stop, so it has not been
+  exercised end to end.
 - **Gateway transport text fixes** (`ori-gateway`;
   [gateway-evidence-carriage/v1.md](../gateway-evidence-carriage/v1.md),
   [evidence-transport/v1.md](../evidence-transport/v1.md),
@@ -474,11 +429,7 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   signal follows the published acknowledgement, since no durable record of it
   exists; an authenticated admission is carriage on a configured device's
   topic under the asserted broker posture, because MQTT 3.1.1 does not expose
-  the publisher; a shipped gateway answers `malformed` for any `v` other than
-  1, which is not terminal for the runtime; the routing projection is read by
-  exact member name, where Go's `encoding/json` matches field names without
-  regard to case and keeps the last of a duplicated name, so the courier needs
-  an exact-key parse that refuses both; and a per-gateway ingest secret is a
+  the publisher; and a per-gateway ingest secret is a
   deployment obligation no party can detect.
 - **TLS-only release of checkpoint and registration copies**
   ([evidence-transport/v1.md](../evidence-transport/v1.md)): a tracked
@@ -501,19 +452,12 @@ detached metadata, and the signed digest read. No consumer implements it yet.
     `coap_command` is refused as a Tier C proposal, and `terminate_process`
     stays at Tier C on the existing approval workflow, its tier unchanged.
   - A safe default needs a registry capability classified `informational` and
-    `safe_default_eligible`: `ActionCapability` gains a consequence class, a
-    physical capability is never eligible, an action with no registry entry is
-    ineligible, and the exhaustive classification guard pinned independently
-    of the registry replaces the eligibility the registry now grants an
-    unregistered action.
+    `safe_default_eligible`; a physical capability is never eligible, and an
+    action with no registry entry is ineligible.
   - At most one durable safe-default intent per `proposal_id`, alert attempts
     through the outbox carrying the identifier, and idempotent logging by it.
   - A proposal row that cannot be committed is never sent; the safe default is
     attempted with a CRITICAL notification and never claimed durable.
-  - The authority snapshot becomes the closed canonical object the contract
-    defines; the runtime's snapshot today is
-    `{"kind":"tier_c_approval","proposal_id":…}`, which binds nothing that can
-    change and always matches.
   - An outcome the live runtime cannot append stays `pending`, or
     `unknown_live` at the ceiling, and is made `dispatch_outcome_unknown` or
     `dispatch_not_proven` at restart by the durable marker; the reply-time
@@ -545,16 +489,14 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   kernel-provided credentials as the runtime service identity for the install
   scope, an explicit `--socket` included, and reports an unverified peer
   `runtime_unavailable`; a request naming `operation` twice is refused
-  `invalid_arguments`. The runtime's bridge and socket implement both, on main
-  and unreleased; `ori-cli` implements neither.
+  `invalid_arguments`. The runtime's bridge and socket implement both from
+  `v2.5.0`; `ori-cli` implements neither.
 - **events/v1 `approved` semantics** (`ori-runtime`;
-  [events/v1.md](../events/v1.md)): events/v1 is unchanged, and `approved=true`
-  means the operator supplied an affirmative token; it does not mean admitted
-  or dispatched. Shipped main writes `approved=false` for a YES refused late at
-  the resource gate (`ori/reasoning/action_dispatcher.py`), and the Tier D
-  branch extends that to any admitted YES that did not dispatch. The runtime
-  must restore the v1 meaning and carry a late gate refusal in the existing
-  result fields; no erratum redefines the frozen field.
+  [events/v1.md](../events/v1.md)): `approved=true` means the operator supplied
+  an affirmative token; it does not mean admitted or dispatched. From `v2.5.0`
+  the runtime records it for an admitted approval that did not dispatch. It
+  still records `approved=false` for an affirmative reply refused at admission.
+  No erratum redefines the frozen field.
 - **Local operator socket** (`ori-runtime`, `ori-cli`;
   [cli-commands/v1.md](../cli-commands/v1.md)): `evidence commission` and
   `evidence reconcile-tier-c` are submitted to the running runtime over its
@@ -563,17 +505,11 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   scope) and which needs a search-permission access-control entry on the
   runtime directory as well as the connect entry on the socket; the unit
   creates that directory with mode `0700` under `UMask=0077`. The runtime's
-  bridge submits both commands over the socket and opens no store, on main and
-  unreleased; `ori-cli` implements neither. The audit login user ID is read
+  bridge submits both commands over the socket and opens no store from
+  `v2.5.0`; `ori-cli` implements neither. The audit login user ID is read
   for a peer pinned by `SO_PEERPIDFD` and recorded `null` otherwise, and the
   recorded entry point is `local_operator_socket`. An installed runtime serves
   its health socket at `<install root>/data/health.sock`.
-- **Evidence producer offer anchors** (`ori-runtime`;
-  [evidence-exchange/v1.md](../evidence-exchange/v1.md)): a registration's
-  first re-offer is measured from its first attempted offer and each later one
-  from the previous attempted offer, persisted; the in-progress producer measures from `sealed_at_ms`. A damaged checkpoint copy and a copy naming another identity
-  leave the active offer loop only into durable damaged or foreign-identity
-  custody, never by deletion.
 
 ## firmware-telemetry/v1 proof targets
 
@@ -626,13 +562,13 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   for a device whose manifest carries `runtime_key_domains`
   ([firmware-telemetry/v2.md](../firmware-telemetry/v2.md#runtime-key-domains)),
   and its command corpus and both liveness corpora refuse each cross-purpose
-  signature. Both implementations enforce it on their main branches, and no
-  release of either does: the runtime signs in the domains only for a
-  declaring device, and the edge firmware verifies only in them and declares
-  them in every manifest. Declaring the domains also declares that the device
-  accepts runtime liveness at `v` `2`, and an edge firmware host test ties the
-  declaration to that acceptance. Tracked in `ori-runtime` and
-  the device firmware.
+  signature. Both implementations enforce it on their main branches: the
+  runtime signs in the domains only for a declaring device, from `v2.5.2`
+  among its releases, and the edge firmware, which has no release, verifies only
+  in them and declares them in every manifest. Declaring the domains also
+  declares that the device accepts runtime liveness at `v` `2`, and an edge
+  firmware host test ties the declaration to that acceptance. Tracked in
+  `ori-runtime` and the device firmware.
 
 ## local-interlock/v1 implementation targets
 
@@ -694,23 +630,20 @@ detached metadata, and the signed digest read. No consumer implements it yet.
 
 ## runtime-config/v2 implementation targets
 
-- **No consumer, no producer** ([runtime-config/v2.md](../runtime-config/v2.md)):
-  the closed provisioning document is a pre-ratification design target with a
-  machine schema and a corpus. `ori-runtime` is the intended consumer and
-  the cloud service the intended producer; neither has started. Every shipped
-  runtime still loads the open v1 surface, in which an undeclared nested key
-  is carried silently and `device.rated_capacity_amps` is a provisioning-signed
-  value.
+- **The v2 document is loaded on main only**
+  ([runtime-config/v2.md](../runtime-config/v2.md)): `ori-runtime` main loads
+  the closed provisioning document; no release does. A released runtime loads
+  the open v1 surface, in which an undeclared nested key is carried silently and
+  `device.rated_capacity_amps` is a provisioning-signed value. No status record
+  lists a consumer or a producer of v2.
 
-- **No consumer holds a configuration set**
+- **The configuration set is held on main only**
   ([runtime-config-orchestration/v1.md](../runtime-config-orchestration/v1.md)):
-  the orchestration contract fixes anchors, anchor-wide selection, the
-  inventory invariant that licenses actuation, startup and runtime behaviour
-  on partial failure, entitlement retention and the legacy latch, with a
-  state-transition corpus. Nothing implements it: `ori-runtime` verifies one
-  document against one anchor, reads the entitlement anchor from inside that
-  document, and holds no notion of an inventory generation. Consumer work is
-  in `ori-runtime`.
+  `ori-runtime` main keeps an accepted configuration set record with its latch
+  and inventory generation (`ori/config_set/`); no release does. Main does
+  not yet verify commercial and entitlement documents separately
+  ([ori-runtime#332](https://github.com/ori-platform/ori-runtime/issues/332)).
+  No status record lists an adoption.
 
 - **`tier-c-approval/v1` reads its lifetime through a setting v2 no longer has**
   ([tier-c-approval/v1.md](../tier-c-approval/v1.md)): the frozen text gives
@@ -725,11 +658,11 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   to be classified in the version's baseline audit; a successor reads the
   lifetime from the trigger.
 
-- **`signing_key` and the previous provisioning anchor are contract text only**
+- **Provisioning anchor rotation is on main only**
   ([runtime-config-orchestration/v1.md](../runtime-config-orchestration/v1.md#key-naming-and-anchor-rotation)):
-  its Key Naming And Anchor Rotation section adds them so that `wrong_authority` is reachable for
-  the provisioning document and the provisioning key can rotate. The runtime's
-  signature path neither reads `signing_key` nor configures a previous anchor.
+  `ori-runtime` main reads the previous provisioning anchor when it verifies a
+  v2 document's envelope. The configuration signature path of `v2.5.2` does
+  not.
 
 ## safety-profile/v1 implementation targets
 
@@ -791,33 +724,6 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   on its default branch and has no release. No device can activate an
   actuating safety profile, because every shipped profile is a `candidate`.
 
-- **The unsafe NC rule survives in governing documents**
-  ([commissioned-safety-binding/v1.md](../commissioned-safety-binding/v1.md)):
-  the contract's "contact type is not an input" rule is what
-  [safety-profile/v1.md](../safety-profile/v1.md) now defers to, but the
-  operator-facing wiring instructions in `ori-runtime` (`CLAUDE.md`,
-  `docs/RASPBERRY_PI_SUPPORT.md`) still instruct NC wiring as proof of fail-safe
-  behaviour. Correcting the contract without correcting the documents an
-  installer actually reads leaves the unsafe rule in force where it does damage.
-
-- **Runtime actuation does not route through a commissioned mapping**
-  ([commissioned-safety-binding/v1.md](../commissioned-safety-binding/v1.md)):
-  in `ori-runtime`, semantic relay actions (`trip_relay`, `release_relay`,
-  `close_gas_valve`) select a coil state directly rather than resolving an
-  outcome through a binding. Accepting a mapping at connect time without
-  routing actuation through it proves configuration transport, not physical
-  use. Tracked in `ori-runtime`.
-
-- **The shipped runtime example describes a cutoff that cannot fire**
-  ([commissioned-safety-binding/v1.md](../commissioned-safety-binding/v1.md)):
-  `ori-runtime/ori.yaml.example` declares `rated_capacity_amps: 10.0`, the
-  electrical overcurrent profile in `safety-profile/v1` multiplies capacity by 5.0, and
-  the clamp the runtime documentation recommends reads to 30 A. The trip point
-  is 50 A on a sensor that saturates at 30 A, so the hazard arrives as a merely
-  high reading and the Tier D condition never fires. Surfaced while authoring
-  the binding vectors, and the reason this contract bounds the trip point rather
-  than only the capacity.
-
 - **The closed grammar has no non-Python enforcement**
   ([commissioned-safety-binding/v1.md](../commissioned-safety-binding/v1.md)):
   `ori-cli` captures, proves, signs and delivers a binding, and `ori-runtime`
@@ -845,14 +751,3 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   literal in `device/main/app_main.c`, and both `boards/` profile directories
   are empty. The bench value is annotated as unconfirmed by a terminal-state
   table, which is honest and is not a substitute for one.
-
-## gateway-api/v2 implementation targets
-
-- **The gateway parses a message over the Payload Volume bound**
-  ([gateway-api/v2.md](../gateway-api/v2.md#payload-member-rule)): both sides
-  enforce the payload member rule on their main branches, `ori-runtime` from
-  d9f66378 and `ori-gateway` from 243ebb7. The gateway's adoption record states
-  the one deviation left: "A message over that bound is dropped unanswered and
-  counted as volume_dropped, but only after the Payload Member Rule has parsed
-  it, where Payload Volume drops without reading past the size check, a
-  deviation the gateway has still to remove."
