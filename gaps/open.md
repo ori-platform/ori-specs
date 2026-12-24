@@ -346,10 +346,10 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   `decision_state` or `expires_at_ms`. Exporting either needs gateway-api/v2 or
   a separately versioned export contract, and neither exists.
 - **Offline token versions** ([offline-tokens/v2.md](../offline-tokens/v2.md)):
-  the runtime's shipped offline token verifier implements
-  [offline-tokens/v1.md](../offline-tokens/v1.md), accepts `action_scope: "*"`
-  for Tier C and binds no proposal, and the CLI issues no v2 token, so neither
-  conforms to the Tier C binding. A v2 token is signed in the
+  the CLI issues no v2 token, so no operator can approve a Tier C proposal
+  offline. The runtime verifies a v2 token against its open proposal, and
+  takes an [offline-tokens/v1.md](../offline-tokens/v1.md) token only for an
+  action that is neither physical nor Tier C. A v2 token is signed in the
   `ori.offline_token.v2` domain, so a shipped v1 verifier rejects its signature;
   that holds only for tokens an issuer signs in that domain, and a signed
   corpus in this repository is its only executable check. The domain-separated
