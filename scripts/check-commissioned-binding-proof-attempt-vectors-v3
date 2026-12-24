@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Check the commissioned-safety-binding/v3 proof-attempt corpus.
+
+Which results resolve an attempt is read from v3.md's table, and the kinds and
+outcomes from firmware-command-result/v1.md. Each verdict is recomputed by
+replaying the case's events, and every row of the table must have its cases. It
+shares no code with the generator.
+
+    python3 scripts/check-commissioned-binding-proof-attempt-vectors-v3
+    python3 scripts/check-commissioned-binding-proof-attempt-vectors-v3 --mutations
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+BINDING = ROOT / "commissioned-safety-binding" / "v3.md"
+RESULTS = ROOT / "firmware-command-result" / "v1.md"
+CORPUS = ROOT / "commissioned-safety-binding" / "proof-attempt-vectors-v3.json"
+
+MEMBERS = {
+    "sent": {"event", "purpose", "device_id", "cmd_seq", "command_digest"},
+    "timed_out": {"event", "cmd_seq"},
+    "result": {"event", "device_id", "cmd_seq", "command_digest", "kind", "outcome"},
+    "fault": {"event", "detail"},
+    "restart": {"event"},
+    "record_unreadable": {"event", "counter"},
+    "no_records": {"event", "last_cmd_seq"},
+}
+# Situations the corpus must hold besides one case for each row of the table.
+NAMES = {
+    "answered_attempt",
+    "timed_out",
+    "next_command_sent_and_unanswered",
+    "refused_with_storage_failure",
+    "storage_failure_then_driven_by_another_delivery",
+    "storage_failure_then_accepted",
+    "storage_failure_then_attempted",
+    "storage_failure_then_duplicate_pending",
+    "storage_failure_twice",
+    "accepted_then_storage_failure",
+    "storage_failure_then_resolved",
+    "own_late_result",
+    "earlier_commands_late_result",
+    "earlier_command_resolved_later_not",
+    "later_result_with_another_digest",
+    "later_result_from_another_node",
+    "later_result_for_a_command_never_sent",
+    "resolving_command_times_out",
+    "next_command_resolves_both",
+    "restart_with_an_open_attempt",
+    "restart_after_an_answered_attempt",
+    "restart_keeps_an_unresolved_attempt",
+    "resolved_after_a_restart",
+    "operational_command_unresolved",
+    "operational_command_refused_with_storage_failure",
+    "operational_command_open_at_a_restart",
+    "operational_command_resolved_by_a_proof_command",
+    "operational_and_proof_commands_unresolved",
+    "record_unreadable",
+    "record_unreadable_is_cleared_by_a_later_result",
+    "record_unreadable_is_not_cleared_by_storage_failure",
+    "record_unreadable_is_not_cleared_by_an_earlier_commands_result",
+    "counter_lost_is_not_cleared_by_a_later_result",
+    "counter_above_zero_without_records",
+    "counter_above_zero_without_records_is_cleared_by_a_later_result",
+    "counter_at_zero_without_records",
+    "proof_command_waiting",
+    "operational_command_waiting",
+    "not_resolved_by_a_rejected_fault",
+}
+
+
+class Failure(Exception):
+    pass
+
+
+def need(ok: object, why: str) -> None:
+    if not ok:
+        raise Failure(why)
+
+
+def allowed(results_text: str) -> set[tuple[str, str]]:
+    """Every (kind, outcome) firmware-command-result/v1 lets a device sign."""
+    body = results_text.split("### Kinds\n", 1)[1].split("\n**", 1)[0]
+    pairs: set[tuple[str, str]] = set()
+    for kind, outcome in re.findall(r"^\| `([a-z_]+)` \| ([^|]+) \|", body, re.MULTILINE):
+        if kind == "kind":
+            continue
+        if kind == "duplicate":
+            stored = results_text.split("one of:\n", 1)[1].split("A device records at most two", 1)[
+                0
+            ]
+            names = re.findall(
+                r"`([a-z_]+)`", " ".join(re.findall(r"^  - ([^:]+):", stored, re.MULTILINE))
+            )
+        else:
+            names = re.findall(r"`([^`]*)`", outcome)
+        pairs |= {(kind, "" if n == '""' else n) for n in names}
+    need(len({k for k, _ in pairs}) == 6, "firmware-command-result/v1 does not list six kinds")
+    return pairs
+
+
+def rule(text: str, pairs: set[tuple[str, str]]) -> dict[tuple[str, str], bool]:
+    """v3.md's table, as a verdict for every pair."""
+    part = text.split("### Unresolved Proof Attempts\n", 1)
+    need(len(part) == 2, "v3.md has no section Unresolved Proof Attempts")
+    rows = re.findall(r"^\| (.+?) \| (yes|no) \|$", part[1].split("\n## ", 1)[0], re.MULTILINE)
+    verdicts: dict[tuple[str, str], bool] = {}
+    fault_rows = 0
+    for cell, answer in rows:
+        names = re.findall(r"`([a-z_]+)`", cell)
+        if names[0] == "command_rejected":
+            need(answer == "no", "the table resolves on a fault")
+            fault_rows += 1
+            continue
+        kind, outcomes = names[0], names[1:]
+        hit = {p for p in pairs if p[0] == kind and (not outcomes or p[1] in outcomes)}
+        need(
+            hit and (not outcomes or len(hit) == len(outcomes)),
+            f"row names an unknown result: {cell}",
+        )
+        for p in hit:
+            need(p not in verdicts, f"two rows judge {p}")
+            verdicts[p] = answer == "yes"
+    need(fault_rows == 1, "the table has no row for the fault")
+    need(set(verdicts) == pairs, f"the table omits {sorted(pairs - set(verdicts))}")
+    return verdicts
+
+
+FINAL_STORED = {
+    "capability_mismatch",
+    "unknown_action",
+    "orphaned",
+    "rate_limited",
+    "driver_ok",
+    "driver_error",
+}
+
+
+# Both count as unresolved. Another result for the command itself ends only the second.
+LEFT = ("unresolved", "refused")
+
+
+def replay(events: list[dict], proves: dict[tuple[str, str], bool]) -> dict:
+    state: dict[int, str] = {}
+    sent: dict[int, tuple[str, str]] = {}
+    proof: set[int] = set()
+    highest = 0
+    # Earlier commands whose outcome is not known: "", "clears" or "stands".
+    unknown = ""
+    for e in events:
+        what = e["event"]
+        if what == "sent":
+            need(e["cmd_seq"] > highest, "cmd_seq does not advance")
+            need("open" not in state.values(), "a command was sent while another was open")
+            highest = e["cmd_seq"]
+            sent[highest] = (e["device_id"], e["command_digest"])
+            state[highest] = "open"
+            if e["purpose"] == "proof":
+                proof.add(highest)
+        elif what == "timed_out":
+            need(state.get(e["cmd_seq"]) == "open", "timed_out for a command that is not open")
+            state[e["cmd_seq"]] = "unresolved"
+        elif what == "restart":
+            state = {s: "unresolved" if v == "open" else v for s, v in state.items()}
+        elif what == "record_unreadable":
+            # What was recorded is gone; a result for it now names no command.
+            need(e["counter"] in ("readable", "lost"), "counter")
+            state, sent, proof = {}, {}, set()
+            unknown = "clears" if e["counter"] == "readable" else "stands"
+        elif what == "no_records":
+            need(not sent and highest == 0, "no_records after a command")
+            highest = e["last_cmd_seq"]
+            unknown = "clears" if highest > 0 else ""
+        elif what == "result":
+            seq, pair = e["cmd_seq"], (e["kind"], e["outcome"])
+            need(pair in proves, f"no device signs {pair}")
+            if sent.get(seq) != (e["device_id"], e["command_digest"]):
+                continue
+            if proves[pair]:
+                unknown = "" if unknown == "clears" else unknown
+                state = {s: "done" if s < seq and v in LEFT else v for s, v in state.items()}
+            behind = pair == ("refused", "storage_failure")
+            final = pair[0] in ("driver_reported", "refused", "conflict") or pair[1] in FINAL_STORED
+            if state[seq] == "open" and behind:
+                state[seq] = "refused"
+            elif state[seq] in ("open", "refused") and final and not behind:
+                state[seq] = "done"
+    left = sorted(s for s, v in state.items() if v in LEFT)
+    waiting = {s for s, v in state.items() if v == "open"}
+    return {
+        "unresolved": None if unknown else left,
+        "proof_waits": bool(unknown or left or waiting),
+        "barred": bool(unknown or set(left) & proof),
+        "operational_held": bool((set(left) | waiting) & proof),
+    }
+
+
+def run(raw: bytes, text: str, results_text: str, pinned: bool = True) -> str:
+    if pinned:
+        need(f"`{hashlib.sha256(raw).hexdigest()}`" in text, "v3.md does not pin the corpus digest")
+    doc = json.loads(raw)
+    need(set(doc) == {"contract", "comment", "cases"}, "corpus members")
+    need(doc["contract"] == "commissioned-safety-binding/v3", "corpus identity")
+    proves = rule(text, allowed(results_text))
+    names = [c["name"] for c in doc["cases"]]
+    need(len(names) == len(set(names)), "a case name repeats")
+    rows = {
+        "_".join(x for x in ("resolved_by" if ok else "not_resolved_by", *p) if x): p
+        for p, ok in proves.items()
+    }
+    need(
+        set(names) == NAMES | set(rows),
+        f"cases differ from the rule's: {sorted(set(names) ^ (NAMES | set(rows)))}",
+    )
+    for c in doc["cases"]:
+        name = c["name"]
+        need(set(c) == {"name", "events", "expected"}, f"{name}: members")
+        for e in c["events"]:
+            need(set(e) == MEMBERS.get(e.get("event")), f"{name}: event members")
+            if e["event"] == "sent":
+                need(e["purpose"] in ("proof", "operational"), f"{name}: purpose")
+                need(e["purpose"] == "proof" or "operational" in name, f"{name}: operational")
+            if "command_digest" in e:
+                need(re.fullmatch(r"sha256:[0-9a-f]{64}", e["command_digest"]), f"{name}: digest")
+        got = replay(c["events"], proves)
+        need(
+            json.dumps(c["expected"], sort_keys=True) == json.dumps(got, sort_keys=True),
+            f"{name}: the verdict is {got}",
+        )
+        operational = {e["cmd_seq"] for e in c["events"] if e.get("purpose") == "operational"}
+        need(bool(operational) == ("operational" in name), f"{name}: purpose is not as named")
+        if name in rows:
+            # One unresolved attempt, then only the later command and the named result.
+            shape = [e["event"] for e in c["events"]]
+            last = c["events"][-1]
+            need(shape == ["sent", "timed_out", "sent", "result"], f"{name}: shape")
+            need((last["kind"], last["outcome"]) == rows[name], f"{name}: not the result it names")
+    return f"{len(names)} cases, {len(rows)} of them one result each, as v3.md's table gives them"
+
+
+def mutations(raw: bytes, text: str, results_text: str) -> int:
+    base = json.loads(raw)
+    tries: list[tuple[str, bytes, str]] = []
+
+    def corpus(label: str, edit) -> None:
+        doc = copy.deepcopy(base)
+        edit(doc["cases"])
+        tries.append((label, json.dumps(doc).encode(), text))
+
+    for i, c in enumerate(base["cases"]):
+        n = c["name"]
+        corpus(f"{n}: dropped", lambda d, i=i: d.pop(i))
+        for verdict in ("barred", "proof_waits", "operational_held"):
+            corpus(
+                f"{n}: {verdict} flipped",
+                lambda d, i=i, v=verdict: d[i]["expected"].update({v: not d[i]["expected"][v]}),
+            )
+        for k, e in enumerate(c["events"]):
+            if e["event"] == "record_unreadable" and "_later_result" in n:
+                other = "lost" if e["counter"] == "readable" else "readable"
+                corpus(
+                    f"{n}: counter changed",
+                    lambda d, i=i, k=k, o=other: d[i]["events"][k].update(counter=o),
+                )
+        for k, e in enumerate(c["events"]):
+            if e["event"] == "sent" and c["expected"]["unresolved"] == [e["cmd_seq"]]:
+                other = "proof" if e["purpose"] == "operational" else "operational"
+                corpus(
+                    f"{n}: purpose changed",
+                    lambda d, i=i, k=k, o=other: d[i]["events"][k].update(purpose=o),
+                )
+        wrong = [] if c["expected"]["unresolved"] else [1101]
+        corpus(
+            f"{n}: unresolved changed",
+            lambda d, i=i, w=wrong: d[i]["expected"].update(unresolved=w),
+        )
+        # Losing the last event must change the verdict where that event decides it.
+        if n.startswith("resolved_by") or n in (
+            "next_command_resolves_both",
+            "storage_failure_then_driven_by_another_delivery",
+            "timed_out",
+            "restart_with_an_open_attempt",
+        ):
+            corpus(f"{n}: last event dropped", lambda d, i=i: d[i]["events"].pop())
+    for row in re.findall(
+        r"^\| .+ \| (?:yes|no) \|$",
+        text.split("### Unresolved Proof Attempts\n", 1)[1],
+        re.MULTILINE,
+    ):
+        flipped = (
+            row.replace("| yes |", "| @ |").replace("| no |", "| yes |").replace("| @ |", "| no |")
+        )
+        tries.append((f"row flipped: {row[:50]}", raw, text.replace(row, flipped)))
+        tries.append((f"row dropped: {row[:50]}", raw, text.replace(row + "\n", "")))
+    survived = 0
+    for label, r, t in tries:
+        try:
+            run(r, t, results_text, pinned=False)
+        except Failure:
+            continue
+        survived += 1
+        print(f"  SURVIVED {label}")
+    try:
+        run(raw + b"\n", text, results_text)
+        survived += 1
+        print("  SURVIVED digest")
+    except Failure:
+        pass
+    print(f"{len(tries) + 1 - survived}/{len(tries) + 1} mutants refused")
+    return 1 if survived else 0
+
+
+def main() -> int:
+    if sys.argv[1:] not in ([], ["--mutations"]):
+        print(__doc__, file=sys.stderr)
+        return 2
+    raw, text, results_text = CORPUS.read_bytes(), BINDING.read_text(), RESULTS.read_text()
+    try:
+        print(
+            f"commissioned-safety-binding/v3 proof-attempt corpus: {run(raw, text, results_text)}"
+        )
+    except Failure as e:
+        print(f"commissioned-safety-binding/v3 proof-attempt corpus: {e}", file=sys.stderr)
+        return 1
+    return mutations(raw, text, results_text) if sys.argv[1:] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

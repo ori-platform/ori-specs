@@ -18,6 +18,7 @@ whole contract.
 
 | Contract | File | Maturity | Adoption | Compatibility |
 | --- | --- | --- | --- | --- |
+| Actuator-platform qualification | [actuator-platform-qualification/v1.md](actuator-platform-qualification/v1.md) | `draft` | none recorded | `amendable` |
 | Alert delivery report | [alert-delivery/v1.md](alert-delivery/v1.md) | `draft` | gateway `implemented-unreleased`, claimed, `unassessed`, runtime `implemented-unreleased`, claimed, `unassessed` | `frozen` (2026-12-08), audit `complete` |
 | Alert delivery report (report-signing enrolment shared by four record kinds) | [alert-delivery/v2.md](alert-delivery/v2.md) | `draft` | none recorded | `amendable` |
 | Alert delivery report (`app` channel) | [alert-delivery/v3.md](alert-delivery/v3.md) | `draft` | none recorded | `amendable` |
