@@ -547,6 +547,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | alert-delivery | v2 | `draft` | `amendable` | — |
 | alert-delivery | v3 | `draft` | `amendable` | — |
 | alert-delivery-transport | v1 | `draft` | `frozen` | claiming-merge, gateway `ccc82e2`, 2026-12-08; audit pending |
+| alert-delivery-transport | v2 | `draft` | `amendable` | — |
 | app-notice | v1 | `draft` | `amendable` | — |
 | capability-grant | v1 | `draft` | `amendable` | — |
 | capability-grant | v2 | `draft` | `amendable` | — |
