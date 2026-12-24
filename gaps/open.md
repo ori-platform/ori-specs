@@ -346,16 +346,22 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   `decision_state` or `expires_at_ms`. Exporting either needs gateway-api/v2 or
   a separately versioned export contract, and neither exists.
 - **Offline token versions** ([offline-tokens/v2.md](../offline-tokens/v2.md)):
-  the runtime's shipped offline token verifier implements
-  [offline-tokens/v1.md](../offline-tokens/v1.md), accepts `action_scope: "*"`
-  for Tier C and binds no proposal, and the CLI issues no v2 token, so neither
-  conforms to the Tier C binding. A v2 token is signed in the
+  the CLI issues no v2 token. The runtime verifies a v2 token against its open
+  proposal, and takes an [offline-tokens/v1.md](../offline-tokens/v1.md) token
+  only for an action that is neither physical nor Tier C. A v2 token is signed in the
   `ori.offline_token.v2` domain, so a shipped v1 verifier rejects its signature;
   that holds only for tokens an issuer signs in that domain, and a signed
   corpus in this repository is its only executable check. The domain-separated
   signing overlaps in class with the firmware command and liveness
   signing-purpose separation deferred to v2.6.0, but is decided
   separately and is in v2.5.0.
+- **events/v1 `approved` for a Tier B action** ([events/v1.md](../events/v1.md)):
+  the action record's table gives `null` for Tier B, and the text under the
+  `action_log` columns gives NULL only for a flow with no approval. They
+  disagree for a Tier B action with `requires_approval`. The runtime follows
+  the second and stores true for an approval and false for a refusal or no
+  answer. [tier-c-approval/v2](../tier-c-approval/v2.md) reads the first.
+  events/v1 is frozen, so its text stays.
 - **events/v2 consumer proof** ([events/v2.md](../events/v2.md)): the Tier C
   approval record is a proposal awaiting ratification, and no record producer
   or consumer implements it. `scripts/check-tier-c-approval-vectors` holds
@@ -518,11 +524,9 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   - No v1 token approves any Tier C action, host-state Tier C actions on the
     existing approval workflow included, and a host-state Tier C action has no
     offline-token approval path until a resource-scoped approval contract
-    defines one. The shipped approval workflow accepts a v1 token, wildcard
-    included, for `terminate_process`.
-  - A physical Tier B action with `requires_approval` still accepts v1 and
-    wildcard tokens on the existing approval workflow. No contract here decides
-    that case; it is tracked in `ori-runtime` for v2.5.0.
+    defines one. The runtime refuses a v1 token for any Tier C action.
+  - No contract here decides whether a v1 token approves a physical Tier B
+    action with `requires_approval`. The runtime refuses one.
 - **Tier C proposals at graceful shutdown** (`ori-runtime`;
   [tier-c-approval/v1.md](../tier-c-approval/v1.md)): decided for the runtime
   and tracked in `ori-runtime`, not yet contract text. Graceful shutdown records
