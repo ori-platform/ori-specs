@@ -603,6 +603,7 @@ Validated against `status/`; the records carry adoption and proof in full.
 | gateway-mqtt-canonical-json | v1 | `draft` | `frozen` | shipment, runtime `5a82b87`, 2026-08-25; audit complete |
 | lan-app-api | v1 | `draft` | `amendable` | — |
 | lan-app-api | v2 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit pending |
+| local-interlock | v1 | `draft` | `amendable` | — |
 | node-state | v1 | `draft` | `frozen` | claiming-merge, gateway `6249928`, 2026-12-16; audit complete |
 | offline-tokens | v1 | `draft` | `frozen` | shipment, runtime `30bdcda`, 2026-05-11; audit complete |
 | offline-tokens | v2 | `draft` | `frozen` | claiming-merge, runtime `31ef157`, 2026-09-26; audit complete |
