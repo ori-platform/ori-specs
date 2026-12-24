@@ -634,6 +634,40 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   declaration to that acceptance. Tracked in `ori-runtime` and
   the device firmware.
 
+## local-interlock/v1 implementation targets
+
+- **Arming a Local Interlock** ([local-interlock/v1.md](../local-interlock/v1.md)):
+  the rule, its author, its evaluation and its manifest entry are defined, and no
+  device arms one. The device firmware has an evaluator that no image calls, and
+  it latches a trip before the relay is written, where the contract latches only an
+  accepted open. Four things are owed before a device arms a rule:
+  a proof of a `firmware_channel` control path, so that such a zone can be in
+  force (`ori-specs` #159); a verifier for the commissioned mapping on the device
+  (the device firmware); a decided way to clear a latched trip (the
+  device firmware); and a signed site declaration that carries the selection.
+  Once a rule arms, commissioned-safety-binding/v3's statement that a device's
+  own writes only de-energise a `firmware_channel` zone
+  ([Change Lifecycle](../commissioned-safety-binding/v3.md#change-lifecycle))
+  becomes false where opening the circuit energises the relay (`ori-specs`).
+- **The first policies** (the device firmware): the contract makes its reviewed
+  release the only author, and no policy is written. The release also owes each
+  policy's statement (the source of its threshold, its supply and equipment, its
+  driver's range, and what it does when the supply is off) and notes that name
+  every policy it changed or withdrew.
+- **Showing the numbers before an approval** (`ori-runtime`): the approver of a
+  manifest that declares a complete rule is shown each rule's numbers and nominal
+  supply before the approval is given.
+- **Reporting a failed open and a refused selection**: no fault code describes
+  either, and the contract states both as limits.
+- **Frequency and temperature rules**: refused, because no direct sensor
+  driver of the device firmware reports either quantity.
+- **Overcurrent and overload rules** (`ori-specs`): refused until a later version
+  defines a release-owned multiplier of the commissioned capacity, after #159.
+- **Accepting the manifest form** (`ori-runtime`, and every other verifier of a
+  device's manifest): the runtime refuses an interlock entry with any member
+  beyond `name`, `channel` and `action`, so it adopts the complete form before any
+  device declares a rule.
+
 ## firmware-mqtt-provisioning/v1 implementation targets
 
 - **Signed transport-identity provisioning**
