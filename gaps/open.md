@@ -523,8 +523,8 @@ detached metadata, and the signed digest read. No consumer implements it yet.
     member twice is refused.
   - No v1 token approves any Tier C action, host-state Tier C actions on the
     existing approval workflow included, and a host-state Tier C action has no
-    offline-token approval path until a resource-scoped approval contract
-    defines one. The runtime refuses a v1 token for any Tier C action.
+    offline-token approval path. The runtime refuses a v1 token for any Tier C
+    action.
   - No contract here decides whether a v1 token approves a physical Tier B
     action with `requires_approval`. The runtime refuses one.
 - **Tier C proposals at graceful shutdown** (`ori-runtime`;
