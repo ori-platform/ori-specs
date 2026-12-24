@@ -30,7 +30,8 @@ MEMBERS = {
     "result": {"event", "device_id", "cmd_seq", "command_digest", "kind", "outcome"},
     "fault": {"event", "detail"},
     "restart": {"event"},
-    "record_unreadable": {"event"},
+    "record_unreadable": {"event", "counter"},
+    "no_records": {"event", "last_cmd_seq"},
 }
 # Situations the corpus must hold besides one case for each row of the table.
 NAMES = {
@@ -57,7 +58,15 @@ NAMES = {
     "operational_command_resolved_by_a_proof_command",
     "operational_and_proof_commands_unresolved",
     "record_unreadable",
-    "record_unreadable_is_not_resolved_by_a_later_result",
+    "record_unreadable_is_cleared_by_a_later_result",
+    "record_unreadable_is_not_cleared_by_storage_failure",
+    "record_unreadable_is_not_cleared_by_an_earlier_commands_result",
+    "counter_lost_is_not_cleared_by_a_later_result",
+    "counter_above_zero_without_records",
+    "counter_above_zero_without_records_is_cleared_by_a_later_result",
+    "counter_at_zero_without_records",
+    "proof_command_waiting",
+    "operational_command_waiting",
     "not_resolved_by_a_rejected_fault",
 }
 
@@ -129,30 +138,44 @@ FINAL_STORED = {
 }
 
 
-def replay(events: list[dict], proves: dict[tuple[str, str], bool]) -> list[int] | None:
+def replay(events: list[dict], proves: dict[tuple[str, str], bool]) -> dict:
     state: dict[int, str] = {}
     sent: dict[int, tuple[str, str]] = {}
-    unreadable = False
+    proof: set[int] = set()
+    highest = 0
+    # Earlier commands whose outcome is not known: "", "clears" or "stands".
+    unknown = ""
     for e in events:
         what = e["event"]
         if what == "sent":
-            need(e["cmd_seq"] > max(sent, default=0), "cmd_seq does not advance")
+            need(e["cmd_seq"] > highest, "cmd_seq does not advance")
             need("open" not in state.values(), "a command was sent while another was open")
-            sent[e["cmd_seq"]] = (e["device_id"], e["command_digest"])
-            state[e["cmd_seq"]] = "open"
+            highest = e["cmd_seq"]
+            sent[highest] = (e["device_id"], e["command_digest"])
+            state[highest] = "open"
+            if e["purpose"] == "proof":
+                proof.add(highest)
         elif what == "timed_out":
             need(state.get(e["cmd_seq"]) == "open", "timed_out for a command that is not open")
             state[e["cmd_seq"]] = "unresolved"
         elif what == "restart":
             state = {s: "unresolved" if v == "open" else v for s, v in state.items()}
         elif what == "record_unreadable":
-            unreadable = True
+            # What was recorded is gone; a result for it now names no command.
+            need(e["counter"] in ("readable", "lost"), "counter")
+            state, sent, proof = {}, {}, set()
+            unknown = "clears" if e["counter"] == "readable" else "stands"
+        elif what == "no_records":
+            need(not sent and highest == 0, "no_records after a command")
+            highest = e["last_cmd_seq"]
+            unknown = "clears" if highest > 0 else ""
         elif what == "result":
             seq, pair = e["cmd_seq"], (e["kind"], e["outcome"])
             need(pair in proves, f"no device signs {pair}")
             if sent.get(seq) != (e["device_id"], e["command_digest"]):
                 continue
             if proves[pair]:
+                unknown = "" if unknown == "clears" else unknown
                 state = {
                     s: "done" if s < seq and v == "unresolved" else v for s, v in state.items()
                 }
@@ -163,7 +186,14 @@ def replay(events: list[dict], proves: dict[tuple[str, str], bool]) -> list[int]
                     pair[0] in ("driver_reported", "refused", "conflict") or pair[1] in FINAL_STORED
                 ):
                     state[seq] = "done"
-    return None if unreadable else sorted(s for s, v in state.items() if v == "unresolved")
+    left = sorted(s for s, v in state.items() if v == "unresolved")
+    waiting = {s for s, v in state.items() if v == "open"}
+    return {
+        "unresolved": None if unknown else left,
+        "proof_waits": bool(unknown or left or waiting),
+        "barred": bool(unknown or set(left) & proof),
+        "operational_held": bool((set(left) | waiting) & proof),
+    }
 
 
 def run(raw: bytes, text: str, results_text: str, pinned: bool = True) -> str:
@@ -186,10 +216,6 @@ def run(raw: bytes, text: str, results_text: str, pinned: bool = True) -> str:
     for c in doc["cases"]:
         name = c["name"]
         need(set(c) == {"name", "events", "expected"}, f"{name}: members")
-        need(
-            set(c["expected"]) == {"unresolved", "proof_waits", "barred"},
-            f"{name}: expected members",
-        )
         for e in c["events"]:
             need(set(e) == MEMBERS.get(e.get("event")), f"{name}: event members")
             if e["event"] == "sent":
@@ -198,12 +224,12 @@ def run(raw: bytes, text: str, results_text: str, pinned: bool = True) -> str:
             if "command_digest" in e:
                 need(re.fullmatch(r"sha256:[0-9a-f]{64}", e["command_digest"]), f"{name}: digest")
         got = replay(c["events"], proves)
-        need(c["expected"]["unresolved"] == got, f"{name}: unresolved is {got}")
-        need(c["expected"]["proof_waits"] is (got is None or len(got) > 0), f"{name}: proof_waits")
+        need(
+            json.dumps(c["expected"], sort_keys=True) == json.dumps(got, sort_keys=True),
+            f"{name}: the verdict is {got}",
+        )
         operational = {e["cmd_seq"] for e in c["events"] if e.get("purpose") == "operational"}
         need(bool(operational) == ("operational" in name), f"{name}: purpose is not as named")
-        bars = got is None or bool(set(got) - operational)
-        need(c["expected"]["barred"] is bars, f"{name}: barred")
         if name in rows:
             # One unresolved attempt, then only the later command and the named result.
             shape = [e["event"] for e in c["events"]]
@@ -225,14 +251,18 @@ def mutations(raw: bytes, text: str, results_text: str) -> int:
     for i, c in enumerate(base["cases"]):
         n = c["name"]
         corpus(f"{n}: dropped", lambda d, i=i: d.pop(i))
-        corpus(
-            f"{n}: barred flipped",
-            lambda d, i=i: d[i]["expected"].update(barred=not d[i]["expected"]["barred"]),
-        )
-        corpus(
-            f"{n}: proof_waits flipped",
-            lambda d, i=i: d[i]["expected"].update(proof_waits=not d[i]["expected"]["proof_waits"]),
-        )
+        for verdict in ("barred", "proof_waits", "operational_held"):
+            corpus(
+                f"{n}: {verdict} flipped",
+                lambda d, i=i, v=verdict: d[i]["expected"].update({v: not d[i]["expected"][v]}),
+            )
+        for k, e in enumerate(c["events"]):
+            if e["event"] == "record_unreadable" and "_later_result" in n:
+                other = "lost" if e["counter"] == "readable" else "readable"
+                corpus(
+                    f"{n}: counter changed",
+                    lambda d, i=i, k=k, o=other: d[i]["events"][k].update(counter=o),
+                )
         for k, e in enumerate(c["events"]):
             if e["event"] == "sent" and c["expected"]["unresolved"] == [e["cmd_seq"]]:
                 other = "proof" if e["purpose"] == "operational" else "operational"
