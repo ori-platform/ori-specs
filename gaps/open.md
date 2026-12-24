@@ -737,6 +737,13 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   [bridged readings](../safety-profile/v2.md#bridged-readings) at ingest and
   the [Reading age](../safety-profile/v2.md#reading-age) conditions, with their
   tests. No vector covers either.
+- **The safety registry reads the wall clock**
+  ([safety-profile/v2.md](../safety-profile/v2.md#reading-age),
+  `ori-runtime`): the registry's clock defaults to Unix time and the runtime
+  passes it no other, while a reading's age bound is measured on
+  `CLOCK_BOOTTIME` or `CLOCK_MONOTONIC`. The change that wires firmware
+  readings in must record receipt on the bound's clock, and also when a
+  binding came into force and when a pair adopted it.
 
 ## commissioned-safety-binding/v1 implementation targets
 
