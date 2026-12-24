@@ -642,8 +642,18 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   force (`ori-specs` #159); a verifier for the commissioned mapping on the device
   (the device firmware); a decided way to clear a latched trip (the
   device firmware); and a signed site declaration that carries the selection.
+  Once a rule arms, commissioned-safety-binding/v3's statement that a device's
+  own writes only de-energise a `firmware_channel` zone
+  ([Change Lifecycle](../commissioned-safety-binding/v3.md#change-lifecycle))
+  becomes false where opening the circuit energises the relay (`ori-specs`).
 - **The first policies** (the device firmware): the contract makes its reviewed
-  release the only author, and no policy is written.
+  release the only author, and no policy is written. The release also owes each
+  policy's statement (the source of its threshold, its supply and equipment, its
+  driver's range, and what it does when the supply is off) and notes that name
+  every policy it changed or withdrew.
+- **Showing the numbers before an approval** (`ori-runtime`): the approver of a
+  manifest that declares a complete rule is shown each rule's numbers and nominal
+  supply before the approval is given.
 - **Reporting a failed open and a refused selection**: no fault code describes
   either, and the contract states both as limits.
 - **Frequency and temperature rules**: refused, because no direct sensor
