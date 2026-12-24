@@ -370,8 +370,7 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   did not enter v1. It does not prove wire compatibility or consumer behavior. Before
   events/v2 ratification or implementation, a data vector and independent v1/v2
   consumer checks are mandatory. A host-state Tier C action stays on events/v1 semantics
-  and emits no events/v2 approval record until a resource-scoped approval
-  contract exists.
+  and emits no events/v2 approval record.
 - **Stopped-local evidence counts** ([runtime-health/v3.md](../runtime-health/v3.md)):
   `stopped_local_artifact_count`, `stopped_local_bytes` and
   `oldest_stopped_local_since_ms` are specified with a corpus and a model
@@ -488,15 +487,19 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   the TLS-authenticated response alone. That is authority trust, not signed
   retention proof, and no document may describe it as cryptographic custody
   evidence. Closing it needs a signed acceptance the gateway can verify.
+- **The target of an approval ask** (`ori-runtime`;
+  [tier-c-approval/v2.md](../tier-c-approval/v2.md#scope)): the contract
+  requires every approval ask to name the target the act will use, and the
+  runtime to act on that target or not at all. The runtime's ask for an action
+  outside a commissioned zone does not yet name it, and its WhatsApp ask and
+  LAN proposal summary name none, a commissioned zone included; tracked in `ori-runtime` #1431.
 - **Tier C scope, safe-default intent and proposal integrity** (`ori-runtime`;
   [tier-c-approval/v1.md](../tier-c-approval/v1.md),
   [offline-tokens/v2.md](../offline-tokens/v2.md)):
   - Tier C admission, the offline-tokens/v2 binding and reconciliation apply to
     Tier C actions capable of changing physical state; a generic
     `coap_command` is refused as a Tier C proposal, and `terminate_process`
-    stays at Tier C on the existing approval workflow, its tier unchanged. The
-    general resource-scoped approval contract that would unify the host-state
-    and Tier B workflows is a v2.6.0 item, tracked in `ori-specs`.
+    stays at Tier C on the existing approval workflow, its tier unchanged.
   - A safe default needs a registry capability classified `informational` and
     `safe_default_eligible`: `ActionCapability` gains a consequence class, a
     physical capability is never eligible, an action with no registry entry is
@@ -520,8 +523,8 @@ detached metadata, and the signed digest read. No consumer implements it yet.
     member twice is refused.
   - No v1 token approves any Tier C action, host-state Tier C actions on the
     existing approval workflow included, and a host-state Tier C action has no
-    offline-token approval path until a resource-scoped approval contract
-    defines one. The runtime refuses a v1 token for any Tier C action.
+    offline-token approval path. The runtime refuses a v1 token for any Tier C
+    action.
   - No contract here decides whether a v1 token approves a physical Tier B
     action with `requires_approval`. The runtime refuses one.
 - **Tier C proposals at graceful shutdown** (`ori-runtime`;
