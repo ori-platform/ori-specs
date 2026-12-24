@@ -119,9 +119,9 @@ whole contract.
 | Safety profile HIL procedure | [safety-profile-hil/v1.md](safety-profile-hil/v1.md) | `draft` | none recorded | `amendable` |
 | Safety qualification fixture | [safety-qualification-fixture/v1.md](safety-qualification-fixture/v1.md) | `draft` | none recorded | `amendable` |
 | Schema descriptor core | [schema-descriptor/v1.md](schema-descriptor/v1.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.6, `unassessed` | `frozen` (2026-08-29), audit `complete` |
-| Schema descriptor core (next) | [schema-descriptor/v2.md](schema-descriptor/v2.md) | `draft` | none recorded | `amendable` |
+| Schema descriptor core (next) | [schema-descriptor/v2.md](schema-descriptor/v2.md) | `draft` | consumer (runtime) `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Sensor configuration | [sensor-configuration/v1.md](sensor-configuration/v1.md) | `draft` | consumer (runtime) `shipped` in v2.5.0-rc.6, `unassessed` | `frozen` (2026-08-29), audit `complete` |
-| Sensor configuration (next) | [sensor-configuration/v2.md](sensor-configuration/v2.md) | `draft` | none recorded | `amendable` |
+| Sensor configuration (next) | [sensor-configuration/v2.md](sensor-configuration/v2.md) | `draft` | consumer (runtime) `shipped` in v2.5.2, `unassessed` | `frozen` (2026-12-07), audit `complete` |
 | Signature suite | [signature-suite/v1.md](signature-suite/v1.md) | `draft` | none recorded | `amendable` |
 | Skill signing contract | [signing/v1.md](signing/v1.md) | `draft` | verifier (runtime) `shipped` in v1.0.0, `non-conforming` at assessed implementation snapshot `1411814` (1 divergence); current `d2aba48` unassessed, issuer (skills-hub) `implemented-unreleased`, `unassessed`, verifier (sdk-python) `implemented-unreleased`, `unassessed` | `frozen` (2026-06-12), audit `complete` |
 | Skill signing contract | [signing/v2.md](signing/v2.md) | `draft` | none recorded | `amendable` |
