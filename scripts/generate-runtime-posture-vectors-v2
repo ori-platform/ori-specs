@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+# Copyright 2026 Ori Nexus Systems LTD
+# SPDX-License-Identifier: Apache-2.0
+"""Generate runtime-posture/v2 vectors.
+
+Writes runtime-posture/vectors/posture-v2.json: signed records of both versions
+as exact bytes, each with the verdict a gateway gives it at checks 3 to 10;
+gateway sequences judged at check 11; reader sequences, enrolments, revocations
+and carried records judged under Verifying, with the projection and its
+currency after each event; and zone readings. Every case declares its verdict
+and this script refuses to write one its own judge does not give. Keys are
+SHA-256 of a published label and are test keys only.
+
+Usage: generate-runtime-posture-vectors-v2 [--check]
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import itertools
+import json
+import pathlib
+import re
+import sys
+
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+OUT = ROOT / "runtime-posture" / "vectors" / "posture-v2.json"
+
+DOMAINS = {1: b"ori.runtime_posture.v1\x00", 2: b"ori.runtime_posture.v2\x00"}
+NODE_STATE_DOMAIN = b"ori.node_state.v1\x00"
+SPKI = bytes.fromhex("302a300506032b6570032100")
+MAX_INT = 2**53 - 1
+SKEW = 300_000
+FRESH = 900_000
+MAX_BYTES = 4096
+MAX_ZONES = 12
+T0 = 1787000000000
+DEVICE, OTHER_DEVICE = "site-a-edge-01", "site-a-edge-02"
+OWNER, OTHER_OWNER = "site-a", "site-b"
+NODE_1, NODE_2 = "ori-fw-7c9f2b3a", "ori-fw-11d0e4c8"
+BINDING = "sha256:" + hashlib.sha256(b"ori runtime-posture/v2 test binding").hexdigest()
+
+V1 = {"v", "device_id", "release", "deployment_profile", "commissioned_binding", "alert_classes",
+      "key_identity", "boot_generation", "posture_seq", "issued_at_ms", "signature"}
+ZONE = {"zone_id", "state", "actuation", "node"}
+
+
+class Tok(str):
+    """A JSON number token, kept as written."""
+
+    __slots__ = ()
+
+
+def text(v: object) -> str:
+    if isinstance(v, Tok):
+        return str(v)
+    if isinstance(v, dict):
+        return "{" + ",".join(json.dumps(k) + ":" + text(v[k]) for k in sorted(v)) + "}"
+    if isinstance(v, list):
+        return "[" + ",".join(text(x) for x in v) + "]"
+    return json.dumps(v)
+
+
+KEYS = {n: Ed25519PrivateKey.from_private_bytes(
+    hashlib.sha256(f"ori runtime-posture/v2 {n} test key".encode()).digest()) for n in "ABC"}
+PUB = {n: k.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw) for n, k in KEYS.items()}
+KID = {n: "sha256:" + hashlib.sha256(SPKI + p).hexdigest() for n, p in PUB.items()}
+
+
+def b64(raw: bytes) -> str:
+    return base64.b64encode(raw).decode()
+
+
+def zone(zone_id: str, state: str = "in_force", actuation: str | None = None, node: object = None) -> dict:
+    if actuation is None:
+        actuation = "unestablished" if state == "in_force" else "unavailable"
+    return {"zone_id": zone_id, "state": state, "actuation": actuation, "node": node}
+
+
+HOST = zone("main-distribution")
+FW = zone("pump-house", "provisional", node=NODE_1)
+DEFAULT = object()
+
+
+def record(v: int = 2, key: str = "A", gen: int = 1, seq: int = 1, at: int = T0, zones: object = DEFAULT,
+           signer: str | None = None, domain: bytes | None = None, drop: str | None = None, v_member: object = None,
+           **over: object) -> str:
+    body: dict = {
+        "v": Tok(v), "device_id": DEVICE, "release": "2.6.0", "deployment_profile": "production",
+        "commissioned_binding": BINDING, "alert_classes": ["unusual_consumption_spike"],
+        "key_identity": KID[key], "boot_generation": Tok(gen), "posture_seq": Tok(seq), "issued_at_ms": Tok(at)}
+    if v == 2 or zones is not DEFAULT:
+        body["zones"] = [HOST, FW] if zones is DEFAULT else zones
+    body.update(over)
+    if v_member is not None:
+        body["v"] = v_member
+    if drop:
+        del body[drop]
+    prefix = domain if domain is not None else DOMAINS.get(v, DOMAINS[2])
+    body["signature"] = b64(KEYS[signer or key].sign(prefix + text(body).encode()))
+    return text(body)
+
+
+# --- the judge -------------------------------------------------------------
+
+def integer(v: object) -> int | None:
+    if not isinstance(v, Tok) or not re.fullmatch(r"[1-9][0-9]{0,15}", v) or int(v) > MAX_INT:
+        return None
+    return int(v)
+
+
+def matches(v: object, pattern: str) -> bool:
+    return isinstance(v, str) and not isinstance(v, Tok) and re.fullmatch(pattern, v) is not None
+
+
+HASH = r"sha256:[0-9a-f]{64}"
+
+
+def zones_ok(zones: object, binding: object) -> bool:
+    if zones is None:
+        return True
+    if not isinstance(zones, list) or len(zones) > MAX_ZONES:
+        return False
+    for z in zones:
+        if not isinstance(z, dict) or set(z) != ZONE:
+            return False
+        if not matches(z["zone_id"], r"[A-Za-z0-9._:-]{1,128}"):
+            return False
+        if (z["state"], z["actuation"]) not in (
+                ("in_force", "available"), ("in_force", "unestablished"), ("in_force", "unavailable"),
+                ("provisional", "unavailable")):
+            return False
+        if z["node"] is not None and not matches(z["node"], r"[A-Za-z0-9._-]{1,48}"):
+            return False
+    order = [(z["zone_id"], z["state"]) for z in zones]
+    if any(a >= b for a, b in itertools.pairwise(order)):
+        return False
+    return any(z["state"] == "in_force" for z in zones) == (binding is not None)
+
+
+def signature_ok(s: object) -> bool:
+    if not matches(s, r"[A-Za-z0-9+/]{86}=="):
+        return False
+    return b64(base64.b64decode(s)) == s
+
+
+def record_ok(o: dict) -> bool:
+    two = isinstance(o.get("v"), Tok) and o["v"] == "2"
+    if set(o) != (V1 | {"zones"} if two else V1):
+        return False
+    if not two and not (isinstance(o["v"], Tok) and o["v"] == "1"):
+        return False
+    if any(integer(o[k]) is None for k in ("boot_generation", "posture_seq", "issued_at_ms")):
+        return False
+    rel = o["release"]
+    if rel is not None and not (matches(rel, r"(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-rc\.[1-9][0-9]*)?")
+                                and len(rel) <= 64):
+        return False
+    classes = o["alert_classes"]
+    if not isinstance(classes, list) or len(classes) > 10 or not all(
+            matches(c, r"[a-z][a-z0-9_]{0,31}") for c in classes) or any(
+            a >= b for a, b in itertools.pairwise(classes)):
+        return False
+    return (matches(o["device_id"], r"[A-Za-z0-9._-]{1,128}")
+            and o["deployment_profile"] in ("development", "staging", "production")
+            and (o["commissioned_binding"] is None or matches(o["commissioned_binding"], HASH))
+            and matches(o["key_identity"], HASH) and signature_ok(o["signature"])
+            and (not two or zones_ok(o["zones"], o["commissioned_binding"])))
+
+
+def unique(pairs: list) -> dict:
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        raise ValueError("duplicate member")
+    return out
+
+
+def shape(data: str) -> tuple[str | None, dict]:
+    try:
+        o = json.loads(data, parse_int=Tok, parse_float=Tok, object_pairs_hook=unique)
+    except ValueError:
+        return "malformed", {}
+    if not isinstance(o, dict):
+        return "malformed", {}
+    if text(o) != data:
+        return "not_canonical", {}
+    return (None, o) if record_ok(o) else ("malformed", {})
+
+
+def signed_by(o: dict, pub: bytes) -> bool:
+    unsigned = text({k: v for k, v in o.items() if k != "signature"}).encode()
+    try:
+        Ed25519PublicKey.from_public_bytes(pub).verify(
+            base64.b64decode(o["signature"]), DOMAINS[int(o["v"])] + unsigned)
+    except InvalidSignature:
+        return False
+    return True
+
+
+def gateway(data: str, key: str, topic: str, now: int) -> tuple[str, dict]:
+    reason, o = shape(data)
+    if reason:
+        return reason, {}
+    if o["device_id"] != topic:
+        return "device_mismatch", {}
+    if o["key_identity"] != KID[key]:
+        return "key_mismatch", {}
+    if not signed_by(o, PUB[key]):
+        return "signature_invalid", {}
+    if now - int(o["issued_at_ms"]) > SKEW:
+        return "stale_timestamp", {}
+    if int(o["issued_at_ms"]) - now > SKEW:
+        return "future_timestamp", {}
+    return "pass", o
+
+
+def pair(o: dict) -> tuple[int, int]:
+    return int(o["boot_generation"]), int(o["posture_seq"])
+
+
+def declare(where: str, got: object, expected: object) -> None:
+    if got != expected:
+        raise SystemExit(f"generator: {where}: judged {got}, declared {expected}")
+
+
+# --- records ---------------------------------------------------------------
+
+RECORDS: list[dict] = []
+
+
+def rec_case(name: str, note: str, data: str, expected: str, topic: str = DEVICE, now: int = T0) -> None:
+    declare(name, gateway(data, "A", topic, now)[0], expected)
+    RECORDS.append({"name": name, "note": note, "record": data, "topic_device": topic,
+                    "pinned_key": "A", "gateway_wall_ms": now, "expected": expected})
+
+
+def longest_zones(n: int = MAX_ZONES) -> list[dict]:
+    return [zone(f"{i:02d}" + "z" * 126, *(("in_force", "unestablished") if i == 0 else ("provisional", "unavailable")),
+                 f"{i:02d}" + "n" * 46) for i in range(n)]
+
+
+def longest(n: int = MAX_ZONES) -> str:
+    return record(key="A", gen=MAX_INT, seq=MAX_INT, at=T0, zones=longest_zones(n), device_id="d" * 128,
+                  release="1.2." + "3" * 60, deployment_profile="development",
+                  alert_classes=[f"c{i}" + "x" * 30 for i in range(10)])
+
+
+def build_records() -> None:
+    ok, bad = "pass", "malformed"
+    rec_case("v2", "A host zone in force and a node's zone provisional.", record(), ok)
+    rec_case("v1", "A v1 record, taken by the same gateway.", record(v=1), ok)
+    rec_case("zones_null", "The runtime cannot state its zones.", record(zones=None), ok)
+    rec_case("zones_null_no_binding", "Nor does it hold a binding in force.",
+             record(zones=None, commissioned_binding=None), ok)
+    rec_case("zones_empty", "The runtime holds no binding.", record(zones=[], commissioned_binding=None), ok)
+    rec_case("zones_provisional_only", "Only a provisional binding is held.",
+             record(zones=[FW], commissioned_binding=None), ok)
+    rec_case("zone_in_both_states", "A zone in force whose revision awaits its proof has two entries.",
+             record(zones=[HOST, zone("main-distribution", "provisional")]), ok)
+    rec_case("in_force_unavailable", "In force and unavailable is representable.",
+             record(zones=[zone("main-distribution", actuation="unavailable")]), ok)
+    rec_case("in_force_available", "In force with a backend established as drivable.",
+             record(zones=[zone("main-distribution", actuation="available")]), ok)
+    rec_case("in_force_with_node", "The form admits an in-force zone a firmware node drives.",
+             record(zones=[zone("pump-house", node=NODE_1)]), ok)
+    rec_case("one_node_two_zones", "One node drives two zones.",
+             record(zones=[FW, zone("yard", "provisional", node=NODE_1)], commissioned_binding=None), ok)
+    rec_case("longest", "Every member at its bound.", longest(), ok, topic="d" * 128)
+
+    rec_case("zones_13", "One entry past the bound.", record(zones=longest_zones(13)), bad)
+    rec_case("zones_missing", "A v2 record without zones.", record(drop="zones"), bad)
+    rec_case("zones_object", "zones is not an array.", record(zones={}), bad)
+    rec_case("zones_string", "zones never spells its absence as a value.", record(zones="none"), bad)
+    rec_case("zones_order", "Entries out of zone_id order.", record(zones=[FW, HOST]), bad)
+    rec_case("zones_state_order", "One zone's two entries out of state order.",
+             record(zones=[zone("main-distribution", "provisional"), HOST]), bad)
+    rec_case("zones_duplicate", "One zone twice in one state.", record(zones=[HOST, dict(HOST)]), bad)
+    rec_case("zones_duplicate_other_node", "One zone twice in one state, under different nodes.",
+             record(zones=[zone("a", "provisional", node=NODE_1), zone("a", "provisional", node=NODE_2)],
+                    commissioned_binding=None), bad)
+    rec_case("provisional_available", "A provisional zone is never available.",
+             record(zones=[HOST, zone("pump-house", "provisional", "available", NODE_1)]), bad)
+    rec_case("provisional_unestablished", "Nor is its actuation left open.",
+             record(zones=[HOST, zone("pump-house", "provisional", "unestablished", NODE_1)]), bad)
+    rec_case("in_force_without_binding", "An in-force zone while no binding is in force.",
+             record(zones=[HOST], commissioned_binding=None), bad)
+    rec_case("binding_without_in_force", "A binding in force with no in-force zone.", record(zones=[FW]), bad)
+    rec_case("binding_with_empty_zones", "A binding in force and zones [].", record(zones=[]), bad)
+    for name, note, change in (
+            ("state_unknown", "A state outside its vocabulary.", {"state": "retired"}),
+            ("actuation_unknown", "protected is not a value of actuation.", {"actuation": "protected"}),
+            ("actuation_bool", "actuation is a string.", {"actuation": True}),
+            ("actuation_null", "actuation is never null.", {"actuation": None}),
+            ("zone_id_empty", "An empty zone_id.", {"zone_id": ""}),
+            ("zone_id_129", "A zone_id of 129 characters.", {"zone_id": "z" * 129}),
+            ("zone_id_space", "A zone_id outside its pattern.", {"zone_id": "main distribution"}),
+            ("zone_id_null", "A null zone_id.", {"zone_id": None}),
+            ("node_empty", "An empty node is not null.", {"node": ""}),
+            ("node_49", "A node of 49 characters.", {"node": "n" * 49}),
+            ("node_colon", "A node outside its pattern.", {"node": "ori:fw"}),
+            ("zone_extra_member", "A protection claim beside the four members.",
+             {"protection_claim": "protected"})):
+        rec_case(name, note, record(zones=[{**HOST, **change}]), bad)
+    for member in sorted(ZONE):
+        rec_case(f"zone_without_{member}", f"An entry without {member}.",
+                 record(zones=[{k: v for k, v in HOST.items() if k != member}]), bad)
+    rec_case("zone_not_object", "An entry that is a string.", record(zones=["main-distribution"]), bad)
+    rec_case("v1_with_zones", "zones in a v1 record.", record(v=1, zones=[HOST]), bad)
+    rec_case("v3", "A version neither contract defines.", record(v=3), bad)
+    rec_case("v_string", "v is an integer.", record(v_member="2"), bad)
+    rec_case("v_float", "2.0 is not the integer 2.", record(v_member=Tok("2.0")), bad)
+    rec_case("extra_member", "A member neither version names.", record(actuation="full"), bad)
+    rec_case("not_canonical", "A space after the first comma.", record().replace(",", ", ", 1), "not_canonical")
+    rec_case("v2_in_v1_domain", "A v2 record signed in v1's domain.", record(domain=DOMAINS[1]),
+             "signature_invalid")
+    rec_case("v1_in_v2_domain", "A v1 record signed in v2's domain.", record(v=1, domain=DOMAINS[2]),
+             "signature_invalid")
+    rec_case("node_state_domain", "A record signed in node-state/v1's domain.",
+             record(domain=NODE_STATE_DOMAIN), "signature_invalid")
+    rec_case("zone_changed", "One zone's node changed after signing.",
+             record().replace(NODE_1, NODE_2), "signature_invalid")
+    rec_case("device_mismatch", "Another device's topic.", record(), "device_mismatch", topic=OTHER_DEVICE)
+    rec_case("key_mismatch", "The pinned key signed a record that names another key.",
+             record(key="B", signer="A"), "key_mismatch")
+    rec_case("skew_past", "Exactly the skew bound behind.", record(at=T0 - SKEW), ok)
+    rec_case("stale_timestamp", "One millisecond past it.", record(at=T0 - SKEW - 1), "stale_timestamp")
+    rec_case("future_timestamp", "One millisecond past it, ahead.", record(at=T0 + SKEW + 1), "future_timestamp")
+
+
+# --- gateway sequences -----------------------------------------------------
+
+GATEWAY: list[dict] = []
+
+
+def gw_case(name: str, note: str, events: list[tuple[str, str]]) -> None:
+    held: dict | None = None
+    held_text = ""
+    out = []
+    for i, (data, expected) in enumerate(events):
+        verdict, o = gateway(data, "A", DEVICE, T0)
+        declare(f"{name}[{i}] checks 3 to 10", verdict, "pass")
+        if held is None or pair(o) > pair(held):
+            back = held is not None and int(held["issued_at_ms"]) - int(o["issued_at_ms"]) > SKEW
+            verdict = "conflict" if back else "accepted"
+        elif pair(o) == pair(held):
+            verdict = "replayed" if data == held_text else "conflict"
+        else:
+            verdict = "lower_tuple"
+        if verdict == "accepted":
+            held, held_text = o, data
+        declare(f"{name}[{i}]", verdict, expected)
+        out.append({"record": data, "expected": verdict})
+    GATEWAY.append({"name": name, "note": note, "device": DEVICE, "pinned_key": "A",
+                    "gateway_wall_ms": T0, "events": out})
+
+
+def build_gateway() -> None:
+    gw_case("upgrade", "A runtime moves from v1 to v2 across a restart.",
+            [(record(v=1, gen=1, seq=9), "accepted"), (record(gen=2), "accepted"), (record(gen=2), "replayed"),
+             (record(gen=2, seq=2, zones=None), "accepted")])
+    gw_case("rollback", "A runtime rolled back to v1 still orders above its v2 records.",
+            [(record(gen=2, seq=9), "accepted"), (record(v=1, gen=3), "accepted")])
+    gw_case("v1_after_v2", "An earlier v1 record is below the held v2 record.",
+            [(record(gen=2), "accepted"), (record(v=1, gen=1, seq=9), "lower_tuple")])
+    gw_case("one_pair_two_versions", "A record of each version at one pair cannot both be genuine.",
+            [(record(v=1), "accepted"), (record(), "conflict")])
+    gw_case("one_pair_other_zones", "Two v2 records at one pair that differ only in zones.",
+            [(record(), "accepted"), (record(zones=None), "conflict")])
+
+
+# --- reader sequences ------------------------------------------------------
+
+READER: list[dict] = []
+
+
+class Reader:
+    def __init__(self) -> None:
+        self.enrolments: list[dict] = []
+        self.projection: dict[tuple[str, str], tuple[str, dict]] = {}
+
+    def current(self, device: str, owner: str) -> str | None:
+        mine = [e for e in self.enrolments if (e["device"], e["owner"]) == (device, owner)]
+        return max(mine, key=lambda e: e["revision"])["key"] if mine else None
+
+    def carry(self, ev: dict) -> str:
+        if len(ev["record"].encode()) > MAX_BYTES:
+            return "malformed"
+        reason, o = shape(ev["record"])
+        if reason:
+            return reason
+        if o["device_id"] != ev["carried_for"]:
+            return "device_mismatch"
+        found = [e for e in self.enrolments if e["covers_posture"] and e["device"] == o["device_id"]
+                 and KID[e["key"]] == o["key_identity"]]
+        if found and found[0]["owner"] != ev["credential_owner"]:
+            return "not_owned"
+        if not found:
+            return "key_not_enrolled"
+        e = found[0]
+        if e["revoked"]:
+            return "key_revoked"
+        if not signed_by(o, PUB[e["key"]]):
+            return "signature_invalid"
+        if self.current(e["device"], e["owner"]) != e["key"]:
+            return "key_retired"
+        if int(o["issued_at_ms"]) - ev["reader_ms"] > SKEW:
+            return "future_timestamp"
+        slot = (e["device"], e["owner"])
+        held = self.projection.get(slot)
+        if held and held[1]["key_identity"] == o["key_identity"] and pair(o) <= pair(held[1]):
+            return "unchanged"
+        self.projection[slot] = (ev["record"], o)
+        return "projected"
+
+    def view(self, now: int) -> list[dict]:
+        out = []
+        for (device, owner), (data, o) in sorted(self.projection.items()):
+            key = next(e for e in self.enrolments if KID[e["key"]] == o["key_identity"])
+            fresh = (not key["revoked"] and self.current(device, owner) == key["key"]
+                     and max(0, now - int(o["issued_at_ms"])) <= FRESH)
+            out.append({"device": device, "owner": owner,
+                        "record_sha256": hashlib.sha256(data.encode()).hexdigest(),
+                        "currency": "current" if fresh else "stale"})
+        return out
+
+
+def enrol(key: str, revision: int = 1, device: str = DEVICE, owner: str = OWNER, covers: bool = True) -> dict:
+    return {"event": "enrol", "key": key, "device": device, "owner": owner, "revision": revision,
+            "covers_posture": covers}
+
+
+def revoke(key: str) -> dict:
+    return {"event": "revoke", "key": key}
+
+
+def carry(data: str, expected: str, now: int = T0, owner: str = OWNER, device: str = DEVICE) -> dict:
+    return {"event": "carry", "record": data, "carried_for": device, "credential_owner": owner,
+            "reader_ms": now, "expected": expected}
+
+
+def at(now: int) -> dict:
+    return {"event": "time", "reader_ms": now}
+
+
+def rd_case(name: str, note: str, events: list[dict], last: str | None) -> None:
+    r = Reader()
+    now = T0
+    out = []
+    for i, ev in enumerate(events):
+        now = ev.setdefault("reader_ms", now)
+        if ev["event"] == "enrol":
+            r.enrolments.append({**ev, "revoked": False})
+        elif ev["event"] == "revoke":
+            next(e for e in r.enrolments if e["key"] == ev["key"])["revoked"] = True
+        elif ev["event"] == "carry":
+            declare(f"{name}[{i}]", r.carry(ev), ev["expected"])
+        out.append({**ev, "projections": r.view(now)})
+    ends = {p["owner"]: p["currency"] for p in out[-1]["projections"]}
+    declare(f"{name} final currency", ends.get(OWNER), last)
+    READER.append({"name": name, "note": note, "events": out})
+
+
+def build_reader() -> None:
+    rd_case("verified", "A record of each version, each under the enrolled key.",
+            [enrol("A"), carry(record(v=1), "projected"), carry(record(gen=2), "projected"),
+             carry(record(gen=2), "unchanged")], "current")
+    rd_case("not_enrolled", "Nothing is enrolled, so nothing verifies.", [carry(record(), "key_not_enrolled")], None)
+    rd_case("purpose_does_not_cover", "An enrolment whose purpose does not cover posture records.",
+            [enrol("A", covers=False), carry(record(), "key_not_enrolled"), revoke("A"),
+             carry(record(), "key_not_enrolled")], None)
+    rd_case("enrolled_for_another_device", "The key is enrolled for another device.",
+            [enrol("A", device=OTHER_DEVICE), carry(record(), "key_not_enrolled")], None)
+    rd_case("form", "Checks 1 to 4.",
+            [enrol("A"), carry("[]", "malformed"), carry("{", "malformed"), carry("", "malformed"),
+             carry(record() + "x", "malformed"),
+             carry('{"v":2,"v":2}', "malformed"),
+             carry('{"pad":"' + "x" * 4096 + '"}', "malformed"),
+             carry(" " * (MAX_BYTES + 1 - len(record())) + record(), "malformed"),
+             carry(" " * (MAX_BYTES - len(record())) + record(), "not_canonical"),
+             carry(" " + record(), "not_canonical"), carry(record(zones="none"), "malformed"),
+             carry(record(), "device_mismatch", device=OTHER_DEVICE),
+             carry(record(), "projected")], "current")
+    rd_case("replaced_by_uncovering", "An enrolment that does not cover posture records still retires the key it replaces.",
+            [enrol("A"), carry(record(), "projected"), enrol("B", 2, covers=False),
+             carry(record(gen=2), "key_retired"), carry(record(key="B", gen=3), "key_not_enrolled")], "stale")
+    rd_case("uncovering_elsewhere", "A key whose enrolment does not cover posture records is not held, so no owner is judged.",
+            [enrol("A", covers=False), carry(record(), "key_not_enrolled", owner=OTHER_OWNER)], None)
+    rd_case("not_owned", "Forwarded for a site the key is not enrolled to, revoked or not.",
+            [enrol("A"), carry(record(), "not_owned", owner=OTHER_OWNER), revoke("A"),
+             carry(record(), "not_owned", owner=OTHER_OWNER)], None)
+    rd_case("signature_invalid", "A changed record, and one signed under another key or domain.",
+            [enrol("A"), carry(record().replace(NODE_1, NODE_2), "signature_invalid"),
+             carry(record(signer="B"), "signature_invalid"),
+             carry(record(domain=DOMAINS[1]), "signature_invalid"),
+             carry(record(domain=NODE_STATE_DOMAIN), "signature_invalid")], None)
+    rd_case("replay", "A lower record, or another at one pair, never replaces the projection.",
+            [enrol("A"), carry(record(gen=2, seq=5), "projected"), carry(record(gen=2, seq=4), "unchanged"),
+             carry(record(gen=1, seq=9), "unchanged"), carry(record(gen=2, seq=5, zones=None), "unchanged"),
+             carry(record(gen=2, seq=6), "projected"), carry(record(gen=3, seq=1), "projected")], "current")
+    rd_case("replacement", "A new revision retires the key; its lower pair still replaces the projection.",
+            [enrol("A"), carry(record(gen=7, seq=7), "projected"), enrol("B", 2),
+             carry(record(gen=8), "key_retired"), carry(record(key="B"), "projected"),
+             carry(record(gen=9), "key_retired")], "current")
+    rd_case("retired_projection", "A projection under a retired key never reads current.",
+            [enrol("A"), carry(record(), "projected"), enrol("B", 2)], "stale")
+    rd_case("revoked", "A revocation stops the key; the projection stays and never reads current.",
+            [enrol("A"), carry(record(), "projected"), revoke("A"), carry(record(gen=2), "key_revoked")], "stale")
+    rd_case("moved", "An enrolment to another owner retires no key of the earlier owner's.",
+            [enrol("A"), carry(record(), "projected"), enrol("C", 2, owner=OTHER_OWNER),
+             carry(record(gen=2), "projected"), carry(record(key="C"), "projected", owner=OTHER_OWNER),
+             carry(record(key="C", gen=2), "not_owned")], "current")
+    rd_case("ages", "Current at exactly 900000 ms, stale one millisecond later, current on the next record.",
+            [enrol("A"), carry(record(), "projected"), at(T0 + FRESH), at(T0 + FRESH + 1),
+             carry(record(), "unchanged", now=T0 + FRESH + 2),
+             carry(record(seq=2, at=T0 + FRESH), "projected", now=T0 + FRESH + 2)], "current")
+    rd_case("old_when_carried", "An old record is projected and reads stale: age decides currency, not the verdict.",
+            [enrol("A"), carry(record(), "projected", now=T0 + 10 * FRESH)], "stale")
+    rd_case("future", "At most 300000 ms ahead of the reader's clock.",
+            [enrol("A"), carry(record(at=T0 + SKEW + 1), "future_timestamp"),
+             carry(record(at=T0 + SKEW), "projected")], "current")
+    rd_case("precedence", "The first check that fails is the answer.",
+            [enrol("A"), enrol("B", 2),
+             carry(record(at=T0 + SKEW + 1, signer="C"), "signature_invalid"),
+             carry(record(at=T0 + SKEW + 1), "key_retired"),
+             carry(record(signer="C"), "not_owned", owner=OTHER_OWNER),
+             carry(record(key="C"), "device_mismatch", device=OTHER_DEVICE),
+             revoke("A"), carry(record(signer="C"), "key_revoked")], None)
+
+
+# --- zone readings ---------------------------------------------------------
+
+READINGS: list[dict] = []
+
+
+def reading_case(name: str, note: str, data: str | None, node: str | None, reading: str,
+                 currency: str | None = None, now: int = T0) -> None:
+    got: dict = {"reading": "not_reported"}
+    if data is not None:
+        _, o = shape(data)
+        zones = o.get("zones")
+        if zones is not None:
+            mine = [z for z in zones if z["node"] == node]
+            got = {"reading": "reported" if mine else "no_zone_named",
+                   "currency": "current" if now - int(o["issued_at_ms"]) <= FRESH else "stale"}
+            if mine:
+                got["zones"] = mine
+    declare(name, (got["reading"], got.get("currency")), (reading, currency))
+    READINGS.append({"name": name, "note": note, "projection": data, "reader_ms": now,
+                     "subject": {"node": node}, "expected": got})
+
+
+def build_readings() -> None:
+    late = T0 + FRESH + 1
+    reading_case("no_projection", "Nothing verified is held.", None, NODE_1, "not_reported")
+    reading_case("v1", "A v1 record has no zones.", record(v=1), NODE_1, "not_reported")
+    reading_case("zones_null", "The runtime could not state its zones.", record(zones=None), NODE_1, "not_reported")
+    reading_case("zones_null_host", "Nor the host's.", record(zones=None), None, "not_reported")
+    reading_case("node", "The node's one zone; the host's zone is not attributed to it.",
+                 record(), NODE_1, "reported", "current")
+    reading_case("host", "The runtime host's own zone; the node's is not attributed to it.",
+                 record(), None, "reported", "current")
+    reading_case("node_without_zone", "A node no zone names.", record(), NODE_2, "no_zone_named", "current")
+    reading_case("no_binding", "A runtime that holds no binding.",
+                 record(zones=[], commissioned_binding=None), NODE_1, "no_zone_named", "current")
+    reading_case("host_without_zone", "Every zone is a node's.",
+                 record(zones=[FW], commissioned_binding=None), None, "no_zone_named", "current")
+    reading_case("two_states", "A revision awaits its proof: both entries, never one.",
+                 record(zones=[zone("pump-house", node=NODE_1), FW]), NODE_1, "reported", "current")
+    reading_case("stale_node", "The last signed statement, not the present one.", record(), NODE_1, "reported",
+                 "stale", late)
+    reading_case("stale_no_zone", "A stale record names no zone for it.", record(), NODE_2, "no_zone_named",
+                 "stale", late)
+
+
+def main() -> int:
+    build_records()
+    build_gateway()
+    build_reader()
+    build_readings()
+    doc = {
+        "contract": "runtime-posture/v2",
+        "note": "Test keys only. Generated by scripts/generate-runtime-posture-vectors-v2.",
+        "test_keys": {n: {"seed_label": f"ori runtime-posture/v2 {n} test key", "public_key_hex": PUB[n].hex(),
+                          "key_identity": KID[n]} for n in KEYS},
+        "records": RECORDS, "gateway_sequences": GATEWAY, "reader_sequences": READER, "zone_readings": READINGS}
+    data = json.dumps(doc, indent=1, ensure_ascii=True) + "\n"
+    if "--check" in sys.argv[1:]:
+        if not OUT.exists() or OUT.read_text(encoding="utf-8") != data:
+            print("generate-runtime-posture-vectors-v2: the corpus does not reproduce", file=sys.stderr)
+            return 1
+        print("generate-runtime-posture-vectors-v2: the corpus reproduces byte for byte")
+        return 0
+    OUT.write_text(data, encoding="utf-8")
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(RECORDS)} records, {len(GATEWAY)} gateway sequences, "
+          f"{len(READER)} reader sequences, {len(READINGS)} zone readings; longest record {len(longest())} bytes")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
