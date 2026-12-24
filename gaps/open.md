@@ -727,6 +727,17 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   protected circuit instead is a commissioned property of the load, and no
   binding field or evaluator rule exists to say so.
 
+## safety-profile/v2 implementation targets
+
+- **Firmware readings do not reach the evaluator**
+  ([safety-profile/v2.md](../safety-profile/v2.md#reading-age),
+  `ori-runtime#780`): a zone bound to a firmware channel receives no reading
+  and reports measurement loss. The change that delivers signed device
+  telemetry to evaluation owes, in `ori-runtime`, the withholding of
+  [bridged readings](../safety-profile/v2.md#bridged-readings) at ingest and
+  the [Reading age](../safety-profile/v2.md#reading-age) conditions, with their
+  tests. No vector covers either.
+
 ## commissioned-safety-binding/v1 implementation targets
 
 - **No released producer**
