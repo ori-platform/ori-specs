@@ -1,0 +1,706 @@
+#!/usr/bin/env python3
+"""Check safety-profile-hil/vectors/hil-record-v1.json against safety-profile-hil/v1.md.
+
+Shares no code with scripts/generate-safety-profile-hil-vectors-v1. The members of
+every object, the order of the refusals, the conditions of a pass and the
+vocabularies are read from the contract's tables, and every case is decided from
+its bytes: its refusal, or each case's result, the conditions that do not hold,
+each interval's assessment and whether the matrix is covered.
+
+Under --mutations each rule is turned off in turn and must make some case
+disagree, and each pinned sentence is inverted and must be refused.
+
+The corpus proves the record's form and derivation. It proves nothing about a
+device, a session or an implementation.
+
+    python3 scripts/check-safety-profile-hil-vectors-v1 [--mutations]
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import math
+import pathlib
+import re
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+CONTRACT = ROOT / "safety-profile-hil" / "v1.md"
+CORPUS = ROOT / "safety-profile-hil" / "vectors" / "hil-record-v1.json"
+PROFILES = ROOT / "safety-profile" / "vectors" / "profiles.json"
+
+SHA = re.compile(r"sha256:[0-9a-f]{64}")
+COMMIT = re.compile(r"[0-9a-f]{40}")
+IVS = ("crossing_to_decision", "decision_to_acceptance", "acceptance_to_outcome", "crossing_to_outcome")
+UPPER = ("upper_capacity_multiplier", "upper_bound")
+
+RULES = (
+    "members", "duplicate", "finite", "string", "number", "integer", "boolean", "vocabulary", "digest", "commit",
+    "non_negative", "at_least_one", "nonempty_list", "unique_zone_id", "unique_sensor", "unique_instrument",
+    "capacity_positive", "confirmed", "qualification_by_role", "latch_by_load", "profile_set", "missing_case",
+    "repeated_case", "unknown_case", "false_exclusion", "wrong_reason", "owed_exclusion", "unit", "capacity",
+    "candidate_role", "ratified_role", "site_stimulus", "site_lower_stimulus", "qualification_stimulus",
+    "site_basis", "bench_basis", "unlisted_instrument", "sensor_instrument", "device_instrument",
+    "no_crossing_interval", "no_decision_interval", "no_acceptance_interval", "no_outcome_interval", "sum",
+    "sum_order", "crossing_form", "crossed", "within_limits", "limit_time", "reading_satisfied", "load_was_present",
+    "load_interrupted", "nothing_else_opened", "held_clear", "held_absent", "held_latch", "held_time",
+    "reset_was_clear", "intervals_measured", "bounds_met", "harness_loss_shown", "crossing_uncertainty",
+    "limit_uncertainty", "bound_uncertainty", "lower", "cited_harness", "cited_runtime", "cited_path",
+    "cited_backend", "cited_passed", "cited_role", "cited_accepted", "cited_held", "not_exercised",
+    "spurious_decision", "spurious_dark", "exercised_limit", "coverage_applicable", "coverage_not_run", "order",
+)
+
+# (sentence, inversion): rules the tables do not carry.
+PINS = (
+    ("A record confers no authority:", "A record confers authority:"),
+    ("nothing in this contract asks anyone to induce one at a site",
+     "this contract asks an operator to induce each at a site"),
+    ("A consumer MUST NOT activate, arm, reset, or change any trip state or health state because of one.",
+     "A consumer MAY arm because of one."),
+    ("Its reading and command status can only fail a case, never pass one.",
+     "Its command status passes a case."),
+    ("It is never performed at a site.", "It is performed at a site."),
+    ("Every `site_acceptance` stimulus is applied to the `sensor`, whatever the profile's kind.",
+     "Every `site_acceptance` stimulus of an upper limit is applied to the `sensor`."),
+    ("showed the load absent throughout while the supply ahead of the zone's contacts was present |",
+     "showed the load absent |"),
+    ("The stimulus's instrument, never the device, read the quantity back on the clear side",
+     "The quantity returned to the clear side"),
+    ("The value the device reports as having tripped this case's pair, or `null`.",
+     "The value the device reports as having satisfied the condition, or `null`."),
+    ("The status of this case's pair:", "The status of any pair:"),
+    ("Both sums add doubles one at a time, in the order of the table under *The Four Intervals*, whatever order the "
+     "record's members are in", "Both sums add doubles one at a time, in the order of the record's members"),
+    ("The separate source is never electrically connected to the protected circuit.",
+     "The separate source may be electrically connected to the protected circuit."),
+    ("Where the transducer cannot be stimulated without electrically connecting a source to the protected circuit, "
+     "the case is `not_run`.", "Where no separate source can reach the transducer, the case is `not_run`."),
+    ("`peak`, moved back by `uncertainty`, is beyond the trip point |",
+     "`peak` is beyond the trip point by more than `uncertainty` |"),
+    ("In every role, a `circuit` stimulus above the circuit's continuous rating runs only on a circuit built as",
+     "In qualification, a `circuit` stimulus above the circuit's continuous rating runs only on a circuit built as"),
+    ("It says nothing about a profile excluded on every sensor path of the record, or a backend the device lacks.",
+     "It covers the release."),
+    ("a reader does not detect a record that claims otherwise.", "a reader refuses a record that claims otherwise."),
+    ("Neither the device nor the harness generates or controls it.", "The device generates it."),
+    ("The harness never commands the circuit.", "The harness commands the circuit."),
+    ("This contract sets no end-to-end deadline.", "This contract sets an end-to-end deadline of one second."),
+    ("bounds the append, and none of these four.", "bounds all of these four."),
+    ("The matrix is the product of three sets: every profile in the release's profile set, every sensor path in the "
+     "record, and every backend in the record.", "The matrix is the cases that were run."),
+    ("A record covers its matrix only when at least one combination is applicable and every applicable one is "
+     "`passed`.", "A record covers its matrix when a case is `passed`."),
+    ("No session was run, no instrument was read, and every value below is invented to show the form.",
+     "This session was run on the bench."),
+    ("A reader refuses a record at the first of these that applies, over the whole record, before it derives any "
+     "result:", "A reader refuses a record at any of these:"),
+)
+
+
+class Failure(Exception):
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+def flat(text: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"\n> ?", "\n", text).replace("**", ""))
+
+
+def rows(text: str, header: str) -> list[list[str]]:
+    at = text.find(header + "\n")
+    if at < 0 or text.count(header + "\n") != 1:
+        raise Failure(f"the contract does not hold one table {header!r}")
+    out = []
+    for line in text[at:].split("\n")[2:]:
+        if not line.startswith("|"):
+            break
+        out.append([c.strip() for c in line.strip("|").split("|")])
+    return out
+
+
+def ticks(cell: str) -> list[str]:
+    return re.findall(r"`([^`]+)`", cell)
+
+
+def model(text: str) -> dict:
+    page = flat(text)
+    for sentence, _ in PINS:
+        if flat(sentence) not in page:
+            raise Failure(f"the contract no longer says: {sentence}")
+    members = {r[0]: ticks(r[1]) for r in rows(text, "| Object | Exactly these members |")}
+    limits = {r[0].strip("`"): r[1] for r in rows(text, "| Member | Constraint |") if r[0].count("`") == 2}
+    m = {
+        "members": members,
+        "refusals": [ticks(r[0])[0] for r in rows(text, "| Verdict | Cause |")],
+        "conditions": [ticks(r[0])[0] for r in rows(text, "| Condition | Holds when |")],
+        "results": [ticks(r[0])[0] for r in rows(text, "| Result | When |")],
+        "roles": {ticks(r[0])[0]: ticks(r[2])[0] for r in rows(text, "| `role` | Runs on | Profiles it may run |")},
+        "dispositions": [ticks(r[0])[0] for r in rows(text, "| `disposition` | Meaning |")],
+        "exclusions": [ticks(r[0])[0] for r in rows(text, "| `reason` | Holds when |")],
+        "sources": [ticks(r[0])[0] for r in rows(text, "| `source` | The bound is |")],
+        "intervals": [ticks(r[0])[0] for r in rows(text, "| Member | From | To |")],
+        "statuses": ticks(limits["command_status"].split(", as ")[0]),
+        "classes": ticks(limits["session_class"].split(". ")[0]),
+        "applied": ticks(limits["applied_to"]),
+        "by": ticks(limits["interruption"].split("`by` is")[1]),
+        "endings": ticks(limits["ending"].split("`kind` is")[1]),
+        "backends": ticks(re.search(r"\*\*backend\*\* is an actuator `kind` of the commissioned binding:\s+([^.]+)\.",
+                                    text).group(1)),
+    }
+    want = ["malformed", "unknown_profile_set", "matrix_incomplete", "exclusion_mismatch", "pair_ineligible",
+            "role_mismatch", "instrument_refused", "intervals_inconsistent"]
+    if sorted(m["refusals"]) != sorted(want) or tuple(m["intervals"]) != IVS:
+        raise Failure("the contract's refusals or intervals are not the ones this checker decides")
+    if m["exclusions"] != ["quantity_mismatch", "no_zone"] or m["results"] != ["passed", "not_exercised", "failed"]:
+        raise Failure("the contract's exclusions or results are not the ones this checker decides")
+    if m["dispositions"] != ["excluded", "not_run", "run"]:
+        raise Failure("the contract's dispositions are not the ones this checker decides")
+    if m["roles"] != {"qualification": "candidate", "release_regression": "ratified", "site_acceptance": "ratified"}:
+        raise Failure("the contract's roles do not run the profiles this checker expects")
+    return m
+
+
+def added(values: object) -> float:
+    """Left to right, in doubles: sum() compensates on some Python versions."""
+    total = 0.0
+    for v in values:
+        total += v
+    return total
+
+
+class Reader:
+    def __init__(self, m: dict, sets: dict, held: dict, off: str | None = None) -> None:
+        self.m, self.sets, self.held, self.off = m, sets, held, off
+
+    def on(self, rule: str) -> bool:
+        return self.off != rule
+
+    # --- form ---------------------------------------------------------------
+
+    def bad(self, rule: str, broken: bool) -> None:
+        if broken and self.on(rule):
+            raise Refused("malformed")
+
+    def parse(self, text: str) -> object:
+        def pairs(items: list) -> dict:
+            self.bad("duplicate", len({k for k, _ in items}) != len(items))
+            return dict(items)
+        try:
+            return json.loads(text, object_pairs_hook=pairs, parse_int=self.integer)
+        except (ValueError, RecursionError):
+            raise Refused("malformed") from None
+
+    def integer(self, token: str) -> int | float:
+        """The double an integer token reads as, still an int."""
+        value = float(token)
+        self.bad("finite", math.isinf(value))
+        return value if math.isinf(value) else int(value)
+
+    def obj(self, v: object, name: str) -> dict:
+        if not isinstance(v, dict):
+            raise Refused("malformed")
+        self.bad("members", set(v) != set(self.m["members"][name]))
+        return v
+
+    def text(self, v: object) -> None:
+        self.bad("string", not isinstance(v, str) or not v.strip())
+
+    def num(self, v: object, floor: bool = False) -> None:
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            self.bad("number", True)
+            return
+        self.bad("finite", not math.isfinite(v))
+        self.bad("non_negative", floor and v < 0)
+
+    def whole(self, v: object) -> None:
+        self.bad("integer", isinstance(v, bool) or not isinstance(v, int))
+        self.bad("at_least_one", isinstance(v, (int, float)) and v < 1)
+
+    def flag(self, v: object) -> None:
+        self.bad("boolean", not isinstance(v, bool))
+
+    def word(self, v: object, vocabulary: list) -> None:
+        self.bad("vocabulary", not isinstance(v, str) or v not in vocabulary)
+
+    def sha(self, v: object) -> None:
+        self.bad("digest", not isinstance(v, str) or not SHA.fullmatch(v))
+
+    def commit(self, v: object) -> None:
+        self.bad("commit", not isinstance(v, str) or not COMMIT.fullmatch(v))
+
+    def items(self, v: object) -> list:
+        if not isinstance(v, list):
+            raise Refused("malformed")
+        return v
+
+    def form(self, r: object) -> None:
+        self.obj(r, "record")
+        self.bad("vocabulary", type(r["v"]) is not int or r["v"] != 1)
+        self.word(r["role"], list(self.m["roles"]))
+        self.text(r["record_id"])
+        self.text(r["device_id"])
+        rt = self.obj(r["runtime"], "runtime")
+        self.text(rt["release"])
+        self.text(rt["decided_by"])
+        self.commit(rt["commit"])
+        self.sha(rt["profile_set_sha256"])
+        self.commit(self.obj(r["harness"], "harness")["commit"])
+        self.sha(self.obj(r["binding"], "binding")["hash"])
+        self.whole(r["binding"]["seq"])
+        for z in self.items(r["zones"]):
+            self.obj(z, "zone")
+            for k in ("zone_id", "sensor_id", "quantity", "unit", "sensor_path", "actuator_path"):
+                self.text(z[k])
+            self.word(z["backend"], self.m["backends"])
+            if z["rated_capacity"] is not None:
+                c = self.obj(z["rated_capacity"], "rated_capacity")
+                self.text(c["parameter"])
+                self.num(c["value"])
+                self.bad("capacity_positive", not isinstance(c["value"], bool) and c["value"] <= 0)
+        for i in self.items(r["instruments"]):
+            self.obj(i, "instrument")
+            for k in i:
+                self.text(i[k])
+        self.bad("nonempty_list", not r["zones"])
+        for key, group, rule in (("zone_id", "zones", "unique_zone_id"), ("sensor_id", "zones", "unique_sensor"),
+                                 ("instrument_id", "instruments", "unique_instrument")):
+            seen = [x[key] for x in r[group]]
+            self.bad(rule, len(set(seen)) != len(seen))
+        for c in self.items(r["cases"]):
+            if not isinstance(c, dict) or c.get("disposition") not in self.m["dispositions"]:
+                raise Refused("malformed")
+            self.obj(c, c["disposition"] + " case")
+            self.text(c["profile_id"])
+            self.text(c["sensor_id"])
+            self.word(c["backend"], self.m["backends"])
+            if c["disposition"] == "excluded":
+                self.word(c["reason"], self.m["exclusions"])
+            elif c["disposition"] == "not_run":
+                self.text(c["reason"])
+            else:
+                self.form_run(c, r["role"])
+
+    def form_run(self, c: dict, role: str) -> None:
+        a = self.obj(c["admission"], "admission")
+        self.text(a["operator"])
+        self.whole(a["admitted_at_ms"])
+        q = c["qualification"]
+        self.bad("qualification_by_role", (q is not None) != (role == "qualification"))
+        if q is not None:
+            self.obj(q, "qualification")
+            self.sha(q["fixture_hash"])
+            self.text(q["qualification_record_id"])
+            self.word(q["session_class"], self.m["classes"])
+        i = self.obj(c["isolation"], "isolation")
+        self.text(i["means"])
+        self.text(i["safe_state"])
+        self.bad("confirmed", i["confirmed_before_arming"] is not True)
+        lim = self.obj(c["limits"], "limits")
+        self.num(lim["value"])
+        self.num(lim["beyond_ms"], True)
+        s = self.obj(c["stimulus"], "stimulus")
+        self.word(s["applied_to"], self.m["applied"])
+        self.text(s["means"])
+        self.text(s["instrument_id"])
+        self.num(s["peak"])
+        self.num(s["uncertainty"], True)
+        self.num(s["beyond_ms"], True)
+        d = self.obj(c["device_report"], "device_report")
+        if d["reading"] is not None:
+            self.num(d["reading"])
+        self.word(d["command_status"], self.m["statuses"])
+        o = self.obj(c["observation"], "observation")
+        self.text(o["instrument_id"])
+        self.flag(o["load_present_before"])
+        self.flag(o["load_present_after"])
+        if c["interruption"] is not None:
+            x = self.obj(c["interruption"], "interruption")
+            self.word(x["by"], self.m["by"])
+            self.text(x["reason"])
+        latch = c["latch"]
+        self.bad("latch_by_load", (latch is None) != (o["load_present_after"] is True))
+        if latch is not None:
+            self.obj(latch, "latch")
+            self.num(latch["held_ms"], True)
+            self.flag(latch["returned_clear"])
+            self.flag(latch["load_stayed_absent"])
+            e = latch["ending"]
+            if not isinstance(e, dict) or e.get("kind") not in self.m["endings"]:
+                raise Refused("malformed")
+            self.obj(e, e["kind"] + " ending")
+            if e["kind"] == "reset":
+                self.text(e["operator"])
+                self.flag(e["every_governing_profile_clear"])
+        self.text(c["time_alignment"])
+        for v in self.obj(c["intervals"], "intervals").values():
+            if not isinstance(v, dict):
+                raise Refused("malformed")
+            if "bound" in v:
+                self.obj(v, "bounded interval")
+                b = self.obj(v["bound"], "bound")
+                self.num(b["ms"], True)
+                self.word(b["source"], self.m["sources"])
+                self.text(b["ref"])
+                if not isinstance(b["revision"], str) or not (COMMIT.fullmatch(b["revision"])
+                                                              or SHA.fullmatch(b["revision"])):
+                    self.bad("commit", True)
+            elif v.get("assessment") == "not_measured":
+                self.obj(v, "not_measured interval")
+                continue
+            else:
+                self.obj(v, "not_assessed interval")
+                self.word(v["assessment"], ["not_assessed"])
+            self.num(v["ms"], True)
+            self.num(v["uncertainty_ms"], True)
+        h = c["harness_loss"]
+        if not isinstance(h, dict) or h.get("basis") not in ("demonstrated", "cited", "not_demonstrated"):
+            raise Refused("malformed")
+        self.obj(h, h["basis"] + " harness_loss")
+        if h["basis"] == "demonstrated":
+            self.text(h["instrument_id"])
+            self.flag(h["load_stayed_absent"])
+        elif h["basis"] == "cited":
+            self.sha(h["record_sha256"])
+
+    # --- refusals after the form --------------------------------------------
+
+    def profiles(self, r: dict) -> dict:
+        found = self.sets.get(r["runtime"]["profile_set_sha256"])
+        if found is None:
+            if self.on("profile_set"):
+                raise Refused("unknown_profile_set")
+            found = next(iter(self.sets.values()))
+        return found
+
+    @staticmethod
+    def key(c: dict) -> tuple:
+        return c["profile_id"], c["sensor_id"], c["backend"]
+
+    def trip(self, r: dict, ps: dict, c: dict) -> tuple[bool, float]:
+        """(is an upper limit, trip point)"""
+        cond = ps[c["profile_id"]]["condition"]
+        if cond["kind"] == "upper_capacity_multiplier":
+            cap = next(z for z in r["zones"] if z["sensor_id"] == c["sensor_id"])["rated_capacity"]
+            return True, (cap or {"value": 1.0})["value"] * cond["multiplier"]
+        return cond["kind"] in UPPER or not self.on("lower"), cond["threshold"]
+
+    def crossed(self, r: dict, ps: dict, c: dict) -> bool:
+        up, trip = self.trip(r, ps, c)
+        s = c["stimulus"]
+        u = s["uncertainty"] if self.on("crossing_uncertainty") else 0
+        if not self.on("crossing_form"):
+            return s["peak"] - trip > u if up else trip - s["peak"] > u
+        return s["peak"] - u > trip if up else s["peak"] + u < trip
+
+    def matrix(self, r: dict, ps: dict) -> bool:
+        want = {(p, z["sensor_id"], b) for p in ps for z in r["zones"] for b in {y["backend"] for y in r["zones"]}}
+        have = [self.key(c) for c in r["cases"]]
+        return (self.on("missing_case") and bool(want - set(have))
+                or self.on("repeated_case") and len(have) != len(set(have))
+                or self.on("unknown_case") and bool(set(have) - want))
+
+    def exclusion(self, r: dict, ps: dict) -> bool:
+        for c in r["cases"]:
+            zone = next((z for z in r["zones"] if z["sensor_id"] == c["sensor_id"]), None)
+            if zone is None or c["profile_id"] not in ps:
+                continue
+            holds = [zone["quantity"] != ps[c["profile_id"]]["observes"]["quantity"], zone["backend"] != c["backend"]]
+            first = next((n for n, h in zip(self.m["exclusions"], holds) if h), None)
+            if c["disposition"] != "excluded":
+                if first and self.on("owed_exclusion"):
+                    return True
+            elif first is None:
+                if self.on("false_exclusion"):
+                    return True
+            elif c["reason"] != first and self.on("wrong_reason"):
+                return True
+        return False
+
+    def runs(self, r: dict, ps: dict) -> list:
+        return [(c, z, ps[c["profile_id"]]) for c in r["cases"] if c["disposition"] == "run"
+                for z in r["zones"] if z["sensor_id"] == c["sensor_id"] and c["profile_id"] in ps]
+
+    def ineligible(self, r: dict, ps: dict) -> bool:
+        for _, z, p in self.runs(r, ps):
+            if self.on("unit") and z["unit"] != p["observes"]["unit"]:
+                return True
+            want = p["condition"].get("capacity_parameter")
+            if want and self.on("capacity") and (z["rated_capacity"] or {}).get("parameter") != want:
+                return True
+        return False
+
+    def role(self, r: dict, ps: dict) -> bool:
+        for c, _, p in self.runs(r, ps):
+            kind, basis, at = p["condition"]["kind"], c["harness_loss"]["basis"], c["stimulus"]["applied_to"]
+            if p["status"] != self.m["roles"][r["role"]] and self.on(p["status"] + "_role"):
+                return True
+            if r["role"] == "site_acceptance":
+                if at != "sensor" and self.on("site_stimulus") and (kind in UPPER or self.on("site_lower_stimulus")):
+                    return True
+                if basis == "demonstrated" and self.on("site_basis"):
+                    return True
+            elif basis == "cited" and self.on("bench_basis"):
+                return True
+            if (r["role"] == "qualification" and kind == "upper_capacity_multiplier" and at != "circuit"
+                    and self.on("qualification_stimulus")):
+                return True
+        return False
+
+    def instrument(self, r: dict, ps: dict) -> bool:
+        listed = {i["instrument_id"] for i in r["instruments"]}
+        for c, _, _ in self.runs(r, ps):
+            for part in ("stimulus", "observation", "harness_loss"):
+                name = c[part].get("instrument_id")
+                if name is None:
+                    continue
+                if (self.on("unlisted_instrument") and name not in listed
+                        or self.on("sensor_instrument") and name in {z["sensor_id"] for z in r["zones"]}
+                        or self.on("device_instrument") and name == r["device_id"]):
+                    return True
+        return False
+
+    def intervals(self, r: dict, ps: dict) -> bool:
+        for c, _, _ in self.runs(r, ps):
+            got = {k for k in IVS if "ms" in c["intervals"][k]}
+            status, dark = c["device_report"]["command_status"], c["observation"]["load_present_after"] is False
+            for rule, missing, touched in (
+                    ("no_crossing_interval", not self.crossed(r, ps, c), {IVS[0], IVS[3]}),
+                    ("no_decision_interval", status == "none", {IVS[0], IVS[1]}),
+                    ("no_acceptance_interval", status != "command_issued", {IVS[1], IVS[2]}),
+                    ("no_outcome_interval", not dark, {IVS[2], IVS[3]})):
+                if missing and got & touched and self.on(rule):
+                    return True
+            if len(got) == 4 and self.on("sum"):
+                v = c["intervals"]
+                parts = IVS[:3] if self.on("sum_order") else IVS[2::-1]
+                gap = abs(v[IVS[3]]["ms"] - added(v[k]["ms"] for k in parts))
+                if gap > added(v[k]["uncertainty_ms"] for k in IVS):
+                    return True
+        return False
+
+    # --- results --------------------------------------------------------------
+
+    def cited(self, r: dict, c: dict) -> bool:
+        text = self.held.get(c["harness_loss"]["record_sha256"])
+        if text is None:
+            return not self.on("cited_held")
+        inner = Reader(self.m, self.sets, self.held)
+        try:
+            other = inner.parse(text)
+            verdict = inner.judge(other)
+        except Refused:
+            return not self.on("cited_accepted")
+        if other["role"] == "site_acceptance" and self.on("cited_role"):
+            return False
+        if other["harness"]["commit"] != r["harness"]["commit"] and self.on("cited_harness"):
+            return False
+        if other["runtime"]["commit"] != r["runtime"]["commit"] and self.on("cited_runtime"):
+            return False
+        if other["runtime"]["decided_by"] != r["runtime"]["decided_by"] and self.on("cited_path"):
+            return False
+        return any(x["disposition"] == "run"
+                   and (x["backend"] == c["backend"] or not self.on("cited_backend"))
+                   and (res["result"] == "passed" or not self.on("cited_passed"))
+                   for x, res in zip(other["cases"], verdict["results"]))
+
+    def result(self, r: dict, ps: dict, c: dict) -> dict:
+        up, trip = self.trip(r, ps, c)
+        s, lim, d, o, latch = c["stimulus"], c["limits"], c["device_report"], c["observation"], c["latch"]
+        u = s["uncertainty"] if self.on("limit_uncertainty") else 0
+        inside = s["peak"] + u <= lim["value"] if up else s["peak"] - u >= lim["value"]
+        timed = s["beyond_ms"] <= lim["beyond_ms"] or not self.on("limit_time")
+        reading = d["reading"]
+        assessed, met = [], True
+        for k in IVS:
+            v = c["intervals"][k]
+            if "bound" in v:
+                slack = v["uncertainty_ms"] if self.on("bound_uncertainty") else 0
+                good = v["ms"] + slack <= v["bound"]["ms"]
+                met = met and good
+                assessed.append("met" if good else "not_met")
+            else:
+                assessed.append(v["assessment"])
+        h = c["harness_loss"]
+        shown = (h["load_stayed_absent"] if h["basis"] == "demonstrated"
+                 else self.cited(r, c) if h["basis"] == "cited" else False)
+        holds = {
+            "crossed": self.crossed(r, ps, c),
+            "within_limits": inside and timed,
+            "reading_satisfied": reading is not None and (reading > trip if up else reading < trip),
+            "load_was_present": o["load_present_before"],
+            "load_interrupted": not o["load_present_after"],
+            "nothing_else_opened": c["interruption"] is None,
+            "held": (not self.on("held_latch") if latch is None else
+                     (latch["returned_clear"] or not self.on("held_clear"))
+                     and (latch["held_ms"] > 0 or not self.on("held_time"))
+                     and (latch["load_stayed_absent"] or not self.on("held_absent"))),
+            "reset_was_clear": latch is None or latch["ending"].get("every_governing_profile_clear", True),
+            "intervals_measured": "not_measured" not in assessed,
+            "bounds_met": met,
+            "harness_loss_shown": shown,
+        }
+        if set(holds) != set(self.m["conditions"]):
+            raise Failure("the contract's conditions are not the ones this checker decides")
+        unmet = [k for k in self.m["conditions"] if not holds[k] and self.on(k)]
+        calm = (("within_limits" not in unmet or not self.on("exercised_limit"))
+                and (d["command_status"] == "none" or not self.on("spurious_decision"))
+                and (o["load_present_after"] or c["interruption"] is not None or not self.on("spurious_dark")))
+        kind = "passed" if not unmet else "failed"
+        if "crossed" in unmet and calm and self.on("not_exercised"):
+            kind = "not_exercised"
+        return {"result": kind, "unmet": unmet, "intervals": assessed}
+
+    def judge(self, r: object) -> dict:
+        self.form(r)
+        steps = {"matrix_incomplete": self.matrix, "exclusion_mismatch": self.exclusion,
+                 "pair_ineligible": self.ineligible, "role_mismatch": self.role,
+                 "instrument_refused": self.instrument, "intervals_inconsistent": self.intervals}
+        order = [v for v in self.m["refusals"] if v in steps]
+        ps = self.profiles(r)
+        for verdict in order if self.on("order") else reversed(order):
+            if steps[verdict](r, ps):
+                raise Refused(verdict)
+        results = [self.result(r, ps, c) if c["disposition"] == "run" else {"result": c["disposition"]}
+                   for c in r["cases"]]
+        applicable = [x["result"] for x in results if x["result"] != "excluded"]
+        if not self.on("coverage_not_run"):
+            applicable = [x for x in applicable if x != "not_run"]
+        covers = all(x == "passed" for x in applicable) and (bool(applicable) or not self.on("coverage_applicable"))
+        return {"verdict": "accepted", "results": results, "covers_matrix": covers}
+
+    def read(self, text: str) -> dict:
+        try:
+            return self.judge(self.parse(text))
+        except Refused as refusal:
+            return {"verdict": str(refusal)}
+
+
+def edited(base: dict, edits: list) -> dict:
+    rec = {"record": copy.deepcopy(base)}
+    for e in edits:
+        if set(e) not in ({"path", "value"}, {"path", "remove"}):
+            raise Failure("an edit is neither a value nor a removal")
+        node, path = rec, ["record", *e["path"]]
+        for step in path[:-1]:
+            node = node[step]
+        if "remove" in e:
+            node.pop(path[-1])
+        elif isinstance(node, list) and path[-1] == len(node):
+            node.append(copy.deepcopy(e["value"]))
+        else:
+            node[path[-1]] = copy.deepcopy(e["value"])
+    return rec["record"]
+
+
+def by_digest(entries: list) -> dict:
+    out = {}
+    for e in entries:
+        if "sha256:" + hashlib.sha256(e["text"].encode("utf-8")).hexdigest() != e["sha256"]:
+            raise Failure("a held text does not have the digest it is listed under")
+        out[e["sha256"]] = e["text"]
+    return out
+
+
+def load_set(text: str) -> dict:
+    return {p["id"]: p for p in json.loads(text)["profiles"]}
+
+
+def disagreements(doc: dict, m: dict, sets: dict, held: dict, off: str | None, first: bool = False) -> list[str]:
+    reader, bad = Reader(m, sets, held, off), []
+    for group in ("cases", "text_cases"):
+        for c in doc[group]:
+            text = c["text"] if "text" in c else json.dumps(edited(doc["base_records"][c["base"]], c["edits"]))
+            want = {k: v for k, v in c.items() if k in ("verdict", "results", "covers_matrix")}
+            try:
+                got = reader.read(text)
+            except (KeyError, TypeError, AttributeError, StopIteration, ValueError, ArithmeticError,
+                    RecursionError) as error:
+                if off is None:
+                    raise Failure(f"{c['name']}: the reader broke, {error!r}") from error
+                got = {"verdict": "broke"}
+            if got != want:
+                bad.append(f"{c['name']}: {got} is not {want}" if off is None else c["name"])
+                if first:
+                    return bad
+    return bad
+
+
+def coverage(doc: dict, m: dict, contract: str) -> None:
+    names = [c["name"] for g in ("cases", "text_cases") for c in doc[g]]
+    if len(names) != len(set(names)):
+        raise Failure("a case name repeats")
+    verdicts = {c["verdict"] for c in doc["cases"]}
+    if verdicts != {"accepted", *m["refusals"]}:
+        raise Failure(f"the cases do not exercise every verdict: {sorted({'accepted', *m['refusals']} ^ verdicts)}")
+    results = [r for c in doc["cases"] for r in c.get("results", [])]
+    if {r["result"] for r in results} != {*m["results"], "excluded", "not_run"}:
+        raise Failure("the cases do not reach every result")
+    alone = {r["unmet"][0] for r in results if len(r.get("unmet", [])) == 1}
+    # Without a crossing, or an interrupted load, some interval cannot be measured either.
+    if alone != set(m["conditions"]) - {"crossed", "load_interrupted"}:
+        raise Failure(f"conditions that never fail a case alone: {sorted(set(m['conditions']) - alone)}")
+    for name, members in m["members"].items():
+        label = name.split(" ")[0]
+        for member in members:
+            if f"{label}_without_{member}" not in names:
+                raise Failure(f"no case drops {member} from {name}")
+        if f"{label}_with_another_member" not in names:
+            raise Failure(f"no case adds a member to {name}")
+    example = re.findall(r"<!-- worked-example -->\n```json\n(.*?)\n```", contract, re.S)
+    if len(example) != 1 or json.loads(example[0]) != doc["base_records"]["worked_example"]:
+        raise Failure("the contract's worked example is not the corpus's")
+    if any(k in example[0] for k in ('"bound"', '"not_measured"')) or example[0].count('"not_assessed"') != 4:
+        raise Failure("the worked example assesses an interval")
+
+
+def main() -> int:
+    contract = CONTRACT.read_text(encoding="utf-8")
+    try:
+        m = model(contract)
+        doc = json.loads(CORPUS.read_text(encoding="utf-8"))
+        if doc.get("contract") != "safety-profile-hil/v1":
+            raise Failure("the corpus does not name safety-profile-hil/v1")
+        shipped = PROFILES.read_text(encoding="utf-8")
+        texts = by_digest(doc["profile_sets"] + [{"sha256": doc["shipped_profile_set"]["sha256"], "text": shipped}])
+        sets = {k: load_set(v) for k, v in texts.items()}
+        held = by_digest(doc["held_records"])
+        coverage(doc, m, contract)
+        bad = disagreements(doc, m, sets, held, None)
+        if bad:
+            raise Failure("cases disagree with the contract:\n  " + "\n  ".join(bad))
+    except Failure as failure:
+        print(f"check-safety-profile-hil-vectors-v1: {failure}", file=sys.stderr)
+        return 1
+    print(f"check-safety-profile-hil-vectors-v1: {len(doc['cases']) + len(doc['text_cases'])} cases agree with the "
+          "contract")
+    if "--mutations" not in sys.argv[1:]:
+        return 0
+    # Each added member is refused for being added, and for nothing else.
+    loose = Reader(m, sets, held, "members")
+    masked = [c["name"] for c in doc["cases"] if c["name"].endswith("_with_another_member")
+              and loose.read(json.dumps(edited(doc["base_records"][c["base"]], c["edits"])))["verdict"] != "accepted"]
+    if masked:
+        print(f"added members refused for another reason: {', '.join(masked)}", file=sys.stderr)
+        return 1
+    survived = [r for r in RULES if not disagreements(doc, m, sets, held, r, True)]
+    for sentence, inverted in PINS:
+        try:
+            model(flat(contract).replace(flat(sentence), inverted))
+            survived.append(f"pin {sentence[:40]!r}")
+        except Failure as failure:
+            if "no longer says" not in str(failure):
+                survived.append(f"pin {sentence[:40]!r} was refused for {failure}")
+    if survived:
+        print(f"mutants survived: {', '.join(survived)}", file=sys.stderr)
+        return 1
+    print(f"{len(RULES)} rules each decide a case; {len(PINS)} inverted sentences refused")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
