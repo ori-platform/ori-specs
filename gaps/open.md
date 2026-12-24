@@ -73,11 +73,11 @@ New implementation gaps should be added here, naming the owning repository.
 - **LAN approval reply is on main but in no release**
   ([tier-c-approvers/v1.md](../tier-c-approvers/v1.md)): the signed LAN reply
   is defined, in `lan-app-api/v1` (PR #344, merged 2026-10-19) and its
-  successors `lan-app-api/v2` and `lan-app-api/v3`. `ori-runtime` decides a relayed reply under
-  lan-app-api/v2's pre-admission (`ori/security/approvers/lan_reply.py`, from
-  358918da) and records, hears and admits it (`ori/state/_lan_replies.py`, from
-  2c51e147); `ori-gateway` relays customer replies through a durable outbox
-  (7b91b9d). No release tag of either repository contains these commits, and
+  successors `lan-app-api/v2` and `lan-app-api/v3`. `ori-runtime` decides a
+  relayed reply under lan-app-api/v2's pre-admission
+  (`ori/security/approvers/lan_reply.py`, from 358918da) and records, hears and
+  admits it (`ori/state/_lan_replies.py`, from 2c51e147); `ori-gateway` relays
+  customer replies through a durable outbox (7b91b9d). No release tag of either repository contains these commits, and
   no lan-app-api status record records a runtime adoption, so a locally seeded
   or recovered registry cannot approve Tier C over a released runtime and
   gateway until both ship; the safe default remains non-actuating.
