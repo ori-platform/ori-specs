@@ -346,9 +346,9 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   `decision_state` or `expires_at_ms`. Exporting either needs gateway-api/v2 or
   a separately versioned export contract, and neither exists.
 - **Offline token versions** ([offline-tokens/v2.md](../offline-tokens/v2.md)):
-  the CLI issues no v2 token. The runtime verifies a v2 token against its open proposal, and
-  takes an [offline-tokens/v1.md](../offline-tokens/v1.md) token only for an
-  action that is neither physical nor Tier C. A v2 token is signed in the
+  the CLI issues no v2 token. The runtime verifies a v2 token against its open
+  proposal, and takes an [offline-tokens/v1.md](../offline-tokens/v1.md) token
+  only for an action that is neither physical nor Tier C. A v2 token is signed in the
   `ori.offline_token.v2` domain, so a shipped v1 verifier rejects its signature;
   that holds only for tokens an issuer signs in that domain, and a signed
   corpus in this repository is its only executable check. The domain-separated
@@ -359,8 +359,9 @@ detached metadata, and the signed digest read. No consumer implements it yet.
   the action record's table gives `null` for Tier B, and the text under the
   `action_log` columns gives NULL only for a flow with no approval. They
   disagree for a Tier B action with `requires_approval`. The runtime follows
-  the second and stores the operator's decision. events/v1 is frozen, so its
-  text stays.
+  the second and stores true for an approval and false for a refusal or no
+  answer. [tier-c-approval/v2](../tier-c-approval/v2.md) reads the first.
+  events/v1 is frozen, so its text stays.
 - **events/v2 consumer proof** ([events/v2.md](../events/v2.md)): the Tier C
   approval record is a proposal awaiting ratification, and no record producer
   or consumer implements it. `scripts/check-tier-c-approval-vectors` holds
